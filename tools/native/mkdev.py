@@ -51,8 +51,12 @@ TINY = ["cfprefsd.xpc.daemon", "cfprefsd.xpc.daemon.system", "notifyd", "syslogd
 UI_SLIM = ["backboardd", "SpringBoard", "TextInput.kbd", "FileCoordination", "InputUI", "assistantd", "campo",
            "corespeechd", "sleepd", "eligibilityd"]
 SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd", "InputUI"]
-# dev: sbp + app install (installcoordinationd, on demand) + isim's openurl host job (simctl-style install/launch)
-DEV = SB + ["PosterBoard", "installcoordinationd", "com.x86sim.openurl"]
+# On-demand app-backing daemons (MachServices, LaunchEvents stripped in lean): 0 boot/idle cost until opened
+APP_ONDEMAND = ["assetsd", "WebBookmarks.webbookmarksd", "accountsd", "financed", "passd", "calaccessd", "contactsd",
+                "healthd", "healthappd", "identityservicesd", "medialibraryd", "locationd", "geod", "Maps.mapssyncd",
+                "FileProvider", "DesktopServicesHelper"]
+# dev: sbp + app install (installcoordinationd, on demand) + app-backing on-demand daemons + isim openurl host job
+DEV = SB + ["PosterBoard", "installcoordinationd"] + APP_ONDEMAND + ["com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
          "distnoted.xpc.daemon", "sleepd"]
 EAGER = ["com.apple." + j for j in EAGER]
