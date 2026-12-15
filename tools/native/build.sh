@@ -360,6 +360,7 @@ start_mtlvk() {
 	[ -x "$bin" ] || die "the device uses Metal but mtlvk is not built (step mtlvk, or ISIM_MTLVK_BIN)"
 	sock=$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
 		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist")
+	mkdir -p "$W/run" "$W/runs"
 	stop_mtlvk
 	rm -f "$sock"
 	# Mesa's own shader cache (NIR/ISA, under the pipeline cache) goes next to it, so a golden carries both
@@ -381,7 +382,8 @@ start_mtlvk() {
 # cache, so wait for it (at most 5 s)
 stop_mtlvk() {
 	local p bin
-	read -r p bin < "$W/run/mtlvk.pid" 2>/dev/null || return 0
+	[ -f "$W/run/mtlvk.pid" ] || return 0
+	read -r p bin < "$W/run/mtlvk.pid" || return 0
 	bin=${bin:-$(realpath "$(mtlvk_bin)")}
 	if [ -n "$p" ] && [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$bin" ]; then
 		kill "$p" 2>/dev/null || true
