@@ -25,6 +25,10 @@
 #   with tools/native/run.sh --keep: a warm boot (--no-device) when the device already has the dev jobs, otherwise
 #   a new device of ISIM_JOBSET=dev (sbp + installcoordinationd + com.x86sim.openurl, from its golden when one exists).
 #   run.sh shuts down whatever runs in the holder first.
+#   An x86sim device (ISIM_DEVICE=<x86sim data>/var/device-a64-<name>, e.g. on pc's x86_64 reference) works too: its
+#   stock job set has openurl, installcoordinationd and installd; it is booted with the x86sim CLI (ISIM_X86SIM,
+#   default <data>/x86sim.AppImage; `start` + `wait home`, with X86SIM_DATA defaulting to <data> and X86SIM_CACHE
+#   passed through) and its frame ring is the SIMFB_RING of its sim.env.
 # Protocol (as x86sim's host CLI: core openurl.rs / apps.rs; host/openurl; docs/protocols/BRIDGE.md, SIMHID.md):
 #   - requests: one line staged in a file of its own and renamed to <data>/tmp/x86sim-openurl under <queue>.lock once
 #     the queue is empty; host/openurl (the in-device job com.x86sim.openurl, X86SIM_BRIDGE=own) takes it and answers
@@ -33,7 +37,7 @@
 #     -> installd -> LaunchServices; answer "install <path> (<bundle id>): ok"
 #   - launch: "req <id> {"cmd":"launch","bundle":..,"terminate":true}" -> FrontBoard; answer "result <id> {"ok":true,..}"
 #   - tap: host/indigohid's line protocol on <data>/simhid.sock ("ping" -> "pong hid=1", "touch down|up x y")
-#   - screenshot: tools/native/simfb2png.py on <device>/simfb.ring
+#   - screenshot: tools/native/simfb2png.py on <device>/simfb.ring (x86sim: the SIMFB_RING of <device>/sim.env)
 # Every run appends its times to $ISIM_WORK/devloop/times.tsv.
 # (Reconstructed from m3's /var/tmp/isim/work/devloop.sh; its `prep` step is gone: the dev job set has both jobs.)
 set -euo pipefail
@@ -43,6 +47,15 @@ W=${ISIM_WORK:-$HOME/isim-native}
 export ISIM_WORK=$W
 DEV=${ISIM_DEVICE:-$W/devices/iphone}
 TC=${ISIM_TC:-$W/toolchain}
+XDEV=	# an x86sim device: its name
+if [ "$(basename "$(dirname "$DEV")")" = var ] && [ -f "$DEV/name" ] && [ -f "$DEV/sim.env" ]; then
+	XDEV=$(cat "$DEV/name")
+fi
+ring() { # the device's frame ring
+	local r=
+	[ -z "$XDEV" ] || r=$(sed -n 's|^SIMFB_RING=\(/Volumes/SystemRoot\)\{0,1\}||p' "$DEV/sim.env")
+	echo "${r:-$DEV/simfb.ring}"
+}
 TRIPLE=arm64-apple-ios-simulator
 
 die() { echo "devloop: $*" >&2; exit 1; }
@@ -237,7 +250,7 @@ if [ "$sub" = build ]; then
 fi
 
 data=$DEV/data
-device_up() { [ -d "$data/tmp" ] && [ -e "$DEV/simfb.ring" ] && proto ping "$data" "${1:-3}" > /dev/null 2>&1; }
+device_up() { [ -d "$data/tmp" ] && [ -e "$(ring)" ] && proto ping "$data" "${1:-3}" > /dev/null 2>&1; }
 if [ "$sub" = check ]; then
 	[ -d "$data/tmp" ] || die "$DEV: no device"
 	proto ping "$data" 15
@@ -263,9 +276,16 @@ bid=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb")
 
 if ! device_up; then
 	[ $doboot = 1 ] || die "$DEV is not up (or its openurl job does not answer); drop --no-boot to boot it"
-	[ -x "$X/host/openurl/arm64/openurl" ] || die "no host/openurl/arm64/openurl: build.sh shims (build/mac-build-arm64-shims.sh openurl)"
 	t=$(now)
-	if [ -f "$DEV/LaunchDaemons/com.x86sim.openurl.plist" ] && [ -f "$DEV/LaunchDaemons/com.apple.installcoordinationd.plist" ]; then
+	if [ -n "$XDEV" ]; then
+		xroot=$(cd "$DEV/../.." && pwd)
+		xsim=${ISIM_X86SIM:-$xroot/x86sim.AppImage}
+		echo "==> device not up: x86sim start $XDEV ($xsim)"
+		X86SIM_DATA=${X86SIM_DATA:-$xroot} "$xsim" start "$XDEV" > /dev/null &&
+			X86SIM_DATA=${X86SIM_DATA:-$xroot} "$xsim" --phone "$XDEV" wait home 1200 > /dev/null || die "x86sim boot of $XDEV failed"
+	elif ! [ -x "$X/host/openurl/arm64/openurl" ]; then
+		die "no host/openurl/arm64/openurl: build.sh shims (build/mac-build-arm64-shims.sh openurl)"
+	elif [ -f "$DEV/LaunchDaemons/com.x86sim.openurl.plist" ] && [ -f "$DEV/LaunchDaemons/com.apple.installcoordinationd.plist" ]; then
 		echo "==> device not up: warm boot of $DEV (run.sh --keep --no-device)"
 		ISIM_MEASURE_SECS=1 "$N/run.sh" --keep --no-device 0
 	else
@@ -302,8 +322,8 @@ echo "==> launched $bid ($tl s)"
 
 shot() { # shot <name>
 	local p=$out/$stamp-$1.png
-	python3 "$N/simfb2png.py" "$DEV/simfb.ring" "$p" --wait 5 > /dev/null && echo "==> screenshot $p" \
-		|| echo "==> screenshot $1 failed ($DEV/simfb.ring)" >&2
+	python3 "$N/simfb2png.py" "$(ring)" "$p" --wait 5 > /dev/null && echo "==> screenshot $p" \
+		|| echo "==> screenshot $1 failed ($(ring))" >&2
 }
 sleep "$settle"
 shot launch
