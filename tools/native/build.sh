@@ -61,6 +61,12 @@
 #                       isim-<device>.slice (and the holder in isim.slice), so the whole device can be frozen,
 #                       thawed and reclaimed as one cgroup (steps suspend/resume/scope; tools/native/check-freeze.sh)
 #   ISIM_RECLAIM        at `suspend`: how much memory.reclaim to ask for (e.g. 512M, all)
+#   ISIM_MTLVK_BIN      at `boot`: the mtlvk to run (default linux/mtlvk/target/release/mtlvk)
+#   ISIM_MTLVK_CACHE    at `boot`: mtlvk's cache root (default <device>/data/var/isim/mtlvk, which goldens carry;
+#                       keyed inside by GPU driver and mtlvk build, plus Mesa's shader cache in mesa/); 0: no
+#                       mtlvk on-disk cache (Mesa then uses its default ~/.cache one)
+#   ISIM_MTLVK_EARLY    1: mtlvk listens before it opens the Vulkan device, so `boot` does not wait for Vulkan's start
+#                       (metalhostd's first connection waits in the backlog instead)
 set -euo pipefail
 X=$(cd "$(dirname "$0")/../.." && pwd)
 N=$X/tools/native
@@ -344,30 +350,42 @@ scoped() {
 	exec "$@"
 }
 # mtlvk, the Linux side of Metal, for a device made with ISIM_METAL set (mkdev.py adds metalhostd then); it runs
-# outside Darling and listens on the socket metalhostd's job names
+# outside Darling and listens on the socket metalhostd's job names. Its pipeline cache and lowerings go into the
+# device's data dir (ISIM_MTLVK_CACHE, keyed there by GPU driver and mtlvk build), so a golden carries them.
+mtlvk_bin() { echo "${ISIM_MTLVK_BIN:-$X/linux/mtlvk/target/release/mtlvk}"; }
 start_mtlvk() {
 	grep -q X86SIM_MTLVK_SOCKET "$DEV/LaunchDaemons/com.x86sim.metalhostd.plist" 2>/dev/null || return 0
-	local bin=$X/linux/mtlvk/target/release/mtlvk sock p
-	[ -x "$bin" ] || die "the device uses Metal but mtlvk is not built (step mtlvk)"
+	local bin sock p t0 cache=${ISIM_MTLVK_CACHE:-$DEV/data/var/isim/mtlvk}
+	bin=$(mtlvk_bin)
+	[ -x "$bin" ] || die "the device uses Metal but mtlvk is not built (step mtlvk, or ISIM_MTLVK_BIN)"
 	sock=$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
 		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist")
 	stop_mtlvk
 	rm -f "$sock"
-	(scoped setsid "$bin" "$sock") < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
+	# Mesa's own shader cache (NIR/ISA, under the pipeline cache) goes next to it, so a golden carries both
+	local env=(MTLVK_CACHE_ROOT="$cache" MESA_SHADER_CACHE_DIR="$cache/mesa")
+	[ "$cache" != 0 ] || env=(MTLVK_PIPELINE_CACHE=0)
+	[ "${ISIM_MTLVK_EARLY:-0}" != 1 ] || env+=(MTLVK_EARLY_LISTEN=1)
+	t0=$(date +%s.%N)
+	(scoped setsid env "${env[@]}" "$bin" "$sock") < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
 	p=$!
-	echo "$p" > "$W/run/mtlvk.pid"
-	for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
+	echo "$p $(realpath "$bin")" > "$W/run/mtlvk.pid"
+	for _ in $(seq 300); do [ -S "$sock" ] && break; sleep 0.05; done
 	[ -S "$sock" ] || die "mtlvk did not listen on $sock (see $W/runs/mtlvk.log)"
-	# the subshell, systemd-run and setsid exec in turn, so $! is mtlvk itself (setsid forks only for a group leader)
+	# the subshell, systemd-run, setsid and env exec in turn, so $! is mtlvk itself (setsid forks only for a group
+	# leader)
 	[ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$(realpath "$bin")" ] || echo "   (warning: pid $p is not mtlvk yet)"
-	echo "   mtlvk pid $p on $sock"
+	echo "   mtlvk pid $p on $sock, listening after $(python3 -c "import sys,time;print('%.2f' % (time.time() - float(sys.argv[1])))" "$t0") s (cache ${cache})"
 }
+# stop the mtlvk this script started (same pid, still that binary); it quiesces on SIGTERM, writing its pipeline
+# cache, so wait for it (at most 5 s)
 stop_mtlvk() {
-	local p
-	p=$(cat "$W/run/mtlvk.pid" 2>/dev/null) || return 0
-	# only the process this script started: same pid and still our mtlvk binary
-	if [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$(realpath "$X/linux/mtlvk/target/release/mtlvk")" ]; then
+	local p bin
+	read -r p bin < "$W/run/mtlvk.pid" 2>/dev/null || return 0
+	bin=${bin:-$(realpath "$(mtlvk_bin)")}
+	if [ -n "$p" ] && [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$bin" ]; then
 		kill "$p" 2>/dev/null || true
+		for _ in $(seq 50); do [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$bin" ] || break; sleep 0.1; done
 	fi
 	rm -f "$W/run/mtlvk.pid"
 }

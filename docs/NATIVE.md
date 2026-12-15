@@ -143,6 +143,45 @@ GPU results: on m3 (M3 Pro, Vulkan 1.4, Mesa 26.3 Honeykrisp), `mtlvk selftest` 
 needed. On Neo (A18 Pro), mtlvk starts, but `vkEnumeratePhysicalDevices` fails, and `vulkaninfo` fails as well.
 That is the trial kernel/Mesa pairing on that machine, not isim.
 
+### mtlvk startup and caches
+
+metal2vulkan's runtime already keeps two caches in `DeviceOptions::pipeline_cache_dir`. The first is the
+VkPipelineCache blob (`pipelines-<driver header>`, which includes pipelineCacheUUID). The second holds the
+AIR→SPIR-V lowerings (`g<N>/translations/<key>`), keyed by the translator's semantics and artifact versions. mtlvk
+used to put them in `$XDG_CACHE_HOME`, outside the device, and it exited without quiescing, so SIGTERM and idle exit
+dropped the blob. Now:
+
+- **Location:** `build.sh boot` passes `MTLVK_CACHE_ROOT=<dev>/data/var/isim/mtlvk` (`ISIM_MTLVK_CACHE`). Goldens
+  copy `data/`, so a seeded device inherits the cache. Inside that root, mtlvk uses
+  `<driverUUID>-<driverVersion>-<mtlvk build id>`, so a Mesa update or a new mtlvk build starts with an empty
+  directory and never reads stale data. It prunes everything except the newest `MTLVK_CACHE_KEEP` (2) directories of
+  its own. Mesa's shader cache goes into `mesa/` next to it (`MESA_SHADER_CACHE_DIR`). `ISIM_MTLVK_CACHE=0` turns
+  the mtlvk cache off. `MTLVK_PIPELINE_CACHE=<dir>` still overrides the location.
+- **Write-back:** SIGTERM, SIGINT, idle exit and the self-tests all quiesce the device (`MTLVK_QUIESCE`, 3 s by
+  default) before `_exit`, which writes the blob. `build.sh shutdown` waits up to 5 s for that.
+- **Timeline:** mtlvk logs `mtlvk startup: <mark> +<s> s` (to `$ISIM_WORK/runs/mtlvk.log`; `MTLVK_TIMES=0` turns
+  it off). The marks are main (with wall clock and exec→main), instance, devices, device, listening, and the first
+  conn, hello, lib, cps, rps, surface, commit and done. Counter lines follow at +1…300 s whenever the counters
+  change: pipelines made and ms in the driver, functions lowered and ms in the translator, and lowerings and render
+  records read from the cache.
+- **Early listen:** `start_mtlvk` blocks the boot until the socket exists, and mtlvk used to bind it only after
+  creating the Vulkan instance and device. `ISIM_MTLVK_EARLY=1` (`MTLVK_EARLY_LISTEN`) binds first, and metalhostd
+  waits in the backlog. It is opt-in until the Neo A/B confirms it.
+- **A/B:** `tools/native/mtlvk-ab.sh [--runs N] [--early] [--bin MTLVK]` runs warm boots of a Metal device
+  (`run.sh --no-device`) in five variants:
+  - cold (both caches emptied);
+  - warm ×N;
+  - coldv (only mtlvk's cache emptied, Mesa's kept);
+  - early ×N.
+
+  It tabulates `$ISIM_WORK/runs/mtlvk-ab-*/table.txt`, measured from the boot's t0: listening, first conn, first
+  render pipeline, first commit and completion, the first frame in simfb.ring, and home. It also records mtlvk's own
+  split and pipeline counters.
+
+On pc, with lavapipe on the CPU (pc has no GPU tests), `selftest-compute` takes 0.125 s cold and lowers 6 functions.
+Warm, it takes 0.040 s and reads all 6 from the cache. The device is ready 0.12 s after main (instance +0.02,
+devices +0.05). With early listen, the socket is up at +0.008 s.
+
 ## Measurements
 
 m3, mkdev `sb` job set (34 jobs), software CoreAnimation:
