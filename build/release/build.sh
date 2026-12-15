@@ -5,12 +5,22 @@
 #   execs $PREFIX/bin/darlingserver, darlingserver overlays $PREFIX/libexec/darling) and installed with DESTDIR into
 #   $OUT/destdir. The setup wizard's privileged step copies it to /opt/x86sim/darling-<version> (root-owned, bin/darling
 #   setuid) and points the /opt/x86sim/darling symlink at it.
-#   JOBS (default nproc), STEPS (default "darling arm64jit arm64host mtlvk launcher lavapipe dscbuilder")
+#   JOBS (default nproc), STEPS (default "darling arm64jit arm64host mtlvk launcher lavapipe dscbuilder"; on an aarch64
+#   host "darling mtlvk launcher lavapipe dscbuilder": native arm64 runs the simulator without the JIT, so arm64jit and
+#   arm64host are neither built nor allowed there, docs/NATIVE.md)
 set -e
 X=$(cd "$(dirname "$0")/../.." && pwd)
 OUT=$(mkdir -p "${OUT:-$X/build/release/out}" && cd "${OUT:-$X/build/release/out}" && pwd)
 JOBS=${JOBS:-$(nproc)}
-STEPS=${STEPS:-darling arm64jit arm64host mtlvk launcher lavapipe dscbuilder}
+HOSTARCH=$(uname -m)
+case $HOSTARCH in
+aarch64|arm64)
+	STEPS=${STEPS:-darling mtlvk launcher lavapipe dscbuilder}; I386=
+	for s in $STEPS; do case $s in arm64jit|arm64host)
+		echo "$s is the x86_64 JIT, not built on $HOSTARCH (native arm64, docs/NATIVE.md)" >&2; exit 1 ;;
+	esac; done ;;
+*) STEPS=${STEPS:-darling arm64jit arm64host mtlvk launcher lavapipe dscbuilder}; I386=-DTARGET_i386=OFF ;;
+esac
 PREFIX=/opt/x86sim/darling
 DB=$OUT/dbuild
 DEST=$OUT/destdir
@@ -34,7 +44,7 @@ darling)
 	EOF
 	[ -f "$DB/build.ninja" ] || cmake -S "$X/external/darling" -B "$DB" -G Ninja \
 		-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
-		-DCMAKE_INSTALL_PREFIX="$PREFIX" -DTARGET_i386=OFF -DENABLE_METAL=OFF \
+		-DCMAKE_INSTALL_PREFIX="$PREFIX" $I386 -DENABLE_METAL=OFF \
 		-DCMAKE_C_FLAGS=-fno-objc-constant-literals -DCMAKE_CXX_FLAGS=-fno-objc-constant-literals \
 		${CCACHE:+-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache} "$@" > "$OUT/dconfigure.log" 2>&1 \
 		|| { tail -40 "$OUT/dconfigure.log"; exit 1; }
