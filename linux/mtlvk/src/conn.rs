@@ -794,7 +794,40 @@ impl State {
     }
 }
 
-const PAGE: u64 = 4096;
+/// The host's page: 4 KiB on x86_64, 16 KiB on Apple-silicon Linux (Asahi), where mmap only takes offsets that are a
+/// multiple of 16 KiB.
+fn page() -> u64 {
+    static P: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    // SAFETY: sysconf has no preconditions.
+    *P.get_or_init(|| match unsafe { libc::sysconf(libc::_SC_PAGESIZE) } {
+        p if p > 0 => p as u64,
+        _ => 4096,
+    })
+}
+
+/// The alignment an address import (VK_EXT_external_memory_host) needs: the device's minImportedHostPointerAlignment
+/// (the page on NVIDIA and RADV, 16 KiB on Honeykrisp), never less than the page. Without the extension it is the
+/// page. Each mtlvk drives one GPU, so the first device's value holds for the whole process.
+fn import_align(device: &Device) -> u64 {
+    static A: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *A.get_or_init(|| {
+        let h = device.raw();
+        // SAFETY: read-only queries on the device's own physical device.
+        let exts = unsafe { h.instance.enumerate_device_extension_properties(h.physical_device) }.unwrap_or_default();
+        let has = exts.iter().any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == c"VK_EXT_external_memory_host"));
+        let mut align = 0;
+        if has {
+            let mut host = ash::vk::PhysicalDeviceExternalMemoryHostPropertiesEXT::default();
+            {
+                let mut props = ash::vk::PhysicalDeviceProperties2::default().push_next(&mut host);
+                // SAFETY: as above; the extension is there, so its structure is defined.
+                unsafe { h.instance.get_physical_device_properties2(h.physical_device, &mut props) };
+            }
+            align = host.min_imported_host_pointer_alignment;
+        }
+        align.max(page()).next_power_of_two()
+    })
+}
 static DUMPED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// x86Sim: smallest render target (in pixels) drawn in VRAM (MTLVK_VRAM_MIN_PIXELS, default 1,000,000: the screen
 /// and the compositor's full-size passes). Smaller surfaces stay in their host pages: iconservicesagent's icons
@@ -1344,9 +1377,26 @@ impl State {
                 self.buf_keys.insert(id, (st.st_dev as u64, st.st_ino as u64, off));
             }
         }
-        let map_off = off & !(PAGE - 1);
+        // Mapped by whole host pages. A shared buffer that will be imported by address is mapped by whole import
+        // blocks when the device needs more than a page (Honeykrisp: 16 KiB). Otherwise the import is refused and the
+        // buffer is mirrored. That is only done where those blocks stay within the memfd's pages (a page that lies
+        // wholly past its end would fault the import).
+        let mut align = page();
+        if shared && !self.no_import {
+            let ia = import_align(&self.device);
+            if ia > align {
+                // SAFETY: fstat of the fd we were given.
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                let size = if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } == 0 { st.st_size.max(0) as u64 } else { 0 };
+                let size = (size + align - 1) & !(align - 1);
+                if (off + length.max(1) + ia - 1) & !(ia - 1) <= size {
+                    align = ia;
+                }
+            }
+        }
+        let map_off = off & !(align - 1);
         let delta = off - map_off;
-        let map_len = ((delta + length.max(1) + PAGE - 1) & !(PAGE - 1)) as usize;
+        let map_len = ((delta + length.max(1) + align - 1) & !(align - 1)) as usize;
         // SAFETY: mapping a memfd we were given.
         let base = unsafe { libc::mmap(std::ptr::null_mut(), map_len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, fd.as_raw_fd(), map_off as libc::off_t) };
         if base == libc::MAP_FAILED {
@@ -1361,7 +1411,7 @@ impl State {
             }
         } else if shared {
             // The whole mapping (page-aligned, whole pages: NVIDIA's and RADV's minImportedHostPointerAlignment is the
-            // page) is imported as one block, the buffer placed at the plane's offset in it. By its address first
+            // page; on Honeykrisp, whole 16 KiB blocks, above) is imported as one block, the buffer placed at the plane's offset in it. By its address first
             // (VK_EXT_external_memory_host); where that is refused (amdgpu: libdrm asks USERPTR_ANONONLY, and these
             // pages are shmem), as a udmabuf of the same memfd range (issue #39). Once udmabuf took a buffer whose
             // address import was refused, udmabuf goes first.
