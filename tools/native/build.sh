@@ -481,8 +481,8 @@ do_golden() {
 	# only, so its 600 s boot-window deferral cannot hold the wallpaper snapshot back after a recent host reboot
 	ISIM_GOLDEN=0 ISIM_DEVICE=$tmp ISIM_SIMENV_SIMULATOR_ISIM_UPTIME_ADD=${ISIM_GOLDEN_UPTIME_ADD:-600} "$0" shutdown device boot home
 	# settled: the data dir stopped growing and the MTLCompilerServices stopped compiling (their CPU time is flat) for
-	# 10 s, at most ISIM_GOLDEN_WAIT s (each poster extension keeps its own MTLCompilerService alive, so waiting for
-	# none to be left never ends once PosterBoard renders);
+	# 10 s, at most ISIM_GOLDEN_WAIT s (each poster extension has its own MTLCompilerService, which only exits after
+	# simshim's idle time, ISIM_MTLC_IDLE: settling on none left would add that to every golden);
 	# when PosterBoard runs for the wallpaper snapshot (lean's wallpaper_once), also until the snapshot exists:
 	# PosterBoard defers its snapshot prewarm while the uptime is within its 600 s boot window, so on a freshly
 	# booted host this can take until 10 min of host uptime

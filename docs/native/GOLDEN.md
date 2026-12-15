@@ -66,7 +66,8 @@ On another Mac it simply misses and recompiles, so it isn't part of the key.
 
 1. `ISIM_GOLDEN=0 mkdev golden/<key>.tmp <set>`, then a cold boot to home.
 2. Wait until it has settled: the data dir's size has been unchanged for 10 s and no MTLCompilerService is
-   running (at most `ISIM_GOLDEN_WAIT`, default 300 s).
+   compiling (their CPU time is flat; each exits after 30 s idle, `ISIM_MTLC_IDLE`) (at most `ISIM_GOLDEN_WAIT`,
+   default 900 s).
 3. `darling shutdown`, then `sync`. The kill leaves sqlite databases with their WAL files, which is crash-consistent;
    sqlite replays the WAL on the next open. No SIGTERM choreography is needed.
 4. Strip what is volatile or history:

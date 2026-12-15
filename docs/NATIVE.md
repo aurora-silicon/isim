@@ -212,6 +212,11 @@ With the `sbp` set and Metal through mtlvk, a device's first boot takes 42–45 
 docs/native/GOLDEN.md describes seeding new devices from a golden device so that a first boot behaves like a warm
 one. mkdev parks Spotlight.app by default (`SIMULATOR_ISIM_PARK`, set from `ISIM_PARK`): libsimshim stops it before
 its initializers run, which saves about 190 MB PSS. This replaces the JIT's `X86SIM_A64_SLIM_PARK`.
+MTLCompilerService (Metal's compiler: `newLibraryWithSource`, function specialization, one service instance per
+Metal client) exits after 30 s idle: this simulator build compiles out Apple's own idle timer, so every poster
+extension or app that once compiled a shader kept one alive. libsimshim counts the requests in its connection
+handlers and calls `_exit` between them; the next compile relaunches it through Metal's retry path. `ISIM_MTLC_IDLE`
+(mkdev, `SIMULATOR_ISIM_MTLC_IDLE` in sim.env) sets the seconds, `0` turns it off; under the JIT it is off unless set.
 The default job set is `lean` (no PosterBoard once the device has its wallpaper snapshot, lazy LaunchEvents);
 docs/native/LEAN.md lists it, the other memory/CPU knobs and the tools in tools/native/lean/.
 

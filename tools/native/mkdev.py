@@ -15,7 +15,8 @@ simhost from host/simhost/simhost-arm64. Every path handed to Darling is the hos
 Environment: ISIM_RT (default runtime root), ISIM_METAL=all|<proc,...> (Metal through metalhostd -> mtlvk;
 unset: software CoreAnimation), ISIM_MTLVK_SOCKET, ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
 ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging,
-ISIM_PARK=<substr,...> executables simshim parks before their initializers (default Spotlight.app; empty: none).
+ISIM_PARK=<substr,...> executables simshim parks before their initializers (default Spotlight.app; empty: none),
+ISIM_MTLC_IDLE=<s> seconds an idle MTLCompilerService lives before it exits (simshim; unset: 30, 0: never).
 
 Lean (docs/native/LEAN.md):
   jobset lean = dev without PosterBoard. SpringBoard shows the wallpaper from the poster's saved snapshot
@@ -422,6 +423,9 @@ def main():
     park = os.environ.get("ISIM_PARK", "Spotlight.app")
     if ui and park:
         sim["SIMULATOR_ISIM_PARK"] = park
+    # lean: simshim makes an MTLCompilerService (one per Metal client) exit after 30 s idle; ISIM_MTLC_IDLE=0: never
+    if os.environ.get("ISIM_MTLC_IDLE"):
+        sim["SIMULATOR_ISIM_MTLC_IDLE"] = os.environ["ISIM_MTLC_IDLE"]
     for k, v in os.environ.items():
         if k.startswith("ISIM_SIMENV_"):
             sim[k[len("ISIM_SIMENV_"):]] = v

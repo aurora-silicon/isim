@@ -164,6 +164,66 @@ __attribute__((constructor)) static void shim_uptime_init(void)
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
 	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
 
+// isim (native, lean): MTLCompilerService exits once it has been idle for SIMULATOR_ISIM_MTLC_IDLE seconds (natively
+// 30 by default; 0: never; under the JIT only when set). Metal.framework's Info.plist makes it a _MultipleInstances
+// XPC service, one per Metal client, and this simulator build compiles out its own idle exit (MTLCompilerService's
+// createIdleTimer lambda only names the timer): every poster extension / app that once compiled a shader kept one
+// alive for good (Neo: 8 of them, ~210 MB RSS each; m3: 68 MB PSS, 14.7 MB private dirty each). The client copes with
+// the exit: Metal's MTLXPCCompilerConnection ignores the INTERRUPTED event and checks the connection before every
+// request, relaunching the service and retrying (the path Apple's own idle exit and jetsam take). The service handles
+// each request inside its connection's event handler (it replies there; no dispatch_async), so wrapping the handlers
+// it sets counts requests in flight; the timer exits only between requests. _exit, not exit: LLVM's static destructors.
+static pthread_mutex_t shim_mtlci_mu = PTHREAD_MUTEX_INITIALIZER;
+static long shim_mtlci_inflight;
+static uint64_t shim_mtlci_last, shim_mtlci_idle_ns;
+static bool shim_mtlci_on;
+static void shim_xpc_connection_set_event_handler(xpc_connection_t c, xpc_handler_t handler)
+{
+	if (!shim_mtlci_on || !handler) {
+		xpc_connection_set_event_handler(c, handler);
+		return;
+	}
+	xpc_connection_set_event_handler(c, ^(xpc_object_t ev) {
+		pthread_mutex_lock(&shim_mtlci_mu);
+		shim_mtlci_inflight++;
+		pthread_mutex_unlock(&shim_mtlci_mu);
+		handler(ev);
+		pthread_mutex_lock(&shim_mtlci_mu);
+		shim_mtlci_inflight--;
+		shim_mtlci_last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+		pthread_mutex_unlock(&shim_mtlci_mu);
+	});
+}
+DYLD_INTERPOSE(shim_xpc_connection_set_event_handler, xpc_connection_set_event_handler)
+
+__attribute__((constructor)) static void shim_mtlc_idle_init(void)
+{
+	char exe[1024];
+	uint32_t n = sizeof exe;
+	if (_NSGetExecutablePath(exe, &n) || !strstr(exe, "MTLCompilerService.xpc/"))
+		return;
+	const char* e = getenv("SIMULATOR_ISIM_MTLC_IDLE");
+	long s = e && *e ? atol(e) : shim_native_arm64() ? 30 : 0;
+	if (s <= 0)
+		return;
+	shim_mtlci_idle_ns = (uint64_t) s * NSEC_PER_SEC;
+	shim_mtlci_last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	shim_mtlci_on = true;
+	dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+		dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+	uint64_t every = shim_mtlci_idle_ns / 2 ? shim_mtlci_idle_ns / 2 : NSEC_PER_SEC;
+	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t) every), every, every / 4);
+	dispatch_source_set_event_handler(t, ^{
+		pthread_mutex_lock(&shim_mtlci_mu);
+		if (!shim_mtlci_inflight && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - shim_mtlci_last >= shim_mtlci_idle_ns) {
+			fprintf(stderr, "simshim: MTLCompilerService idle %lds, exiting\n", s);
+			_exit(0);
+		}
+		pthread_mutex_unlock(&shim_mtlci_mu);
+	});
+	dispatch_resume(t);
+}
+
 typedef void (*IOServiceInterestCallback)(void* refcon, io_service_t service, uint32_t messageType, void* messageArgument);
 extern io_connect_t IORegisterForSystemPower(void* refcon, IONotificationPortRef* thePortRef,
 	IOServiceInterestCallback callback, io_object_t* notifier);
