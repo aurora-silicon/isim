@@ -1065,6 +1065,7 @@ impl State {
             self.stats_seen = stats_req;
             self.print_stats();
         }
+        crate::startup::op(op);
         let mut r = Rd::new(p);
         let mut w = Wr::default();
         match op {
@@ -2318,6 +2319,7 @@ impl State {
             let mut w = Wr::default();
             w.u64(id).u32(if ok { 4 } else { 5 }).u32(if ok { 0 } else { 1 }).f64(cb.gpu_start_time() as f64 / 1e9).f64(cb.gpu_end_time() as f64 / 1e9);
             out(EV_CB_DONE, 0, w.0);
+            crate::startup::mark(crate::startup::Mark::Done);
         })
         .map_err(err("completed handler"))?;
         let _ = t_commit.set(std::time::Instant::now());

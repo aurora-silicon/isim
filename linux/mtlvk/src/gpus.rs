@@ -19,6 +19,10 @@ pub struct Gpu {
     pub kind: &'static str,
     pub driver: String,
     pub uuid: String,
+    /// VkPhysicalDeviceIDProperties::driverUUID (32 hex digits) and the driver's version: what the driver's compiled
+    /// output depends on (main.rs cache_dir keys the on-disk caches by it)
+    pub driver_uuid: String,
+    pub driver_version: u32,
     /// above metal2vulkan-runtime's floor
     pub usable: bool,
     /// Each item of the floor the device lacks, in the runtime's words (`floor::Missing`'s Display); empty when usable
@@ -191,6 +195,8 @@ pub fn describe(instance: &ash::Instance, physical: &[PhysicalDevice]) -> Vec<Gp
                 kind,
                 driver: if di.is_empty() || dn.contains(&di) { dn } else { format!("{dn} {di}") },
                 uuid: uuid_str(&id.device_uuid),
+                driver_uuid: id.driver_uuid.iter().map(|b| format!("{b:02x}")).collect(),
+                driver_version: pr.driver_version,
                 usable: missing.is_empty(),
                 missing,
             }
@@ -329,7 +335,7 @@ pub fn record(sock: &str, g: &Gpu) {
 mod tests {
     use super::*;
     fn g(index: usize, kind: &'static str, uuid: &str, v: u32, d: u32) -> Gpu {
-        Gpu { index, name: format!("g{index}"), vendor_id: v, device_id: d, kind, driver: String::new(), uuid: uuid.into(), usable: true, missing: Vec::new() }
+        Gpu { index, name: format!("g{index}"), vendor_id: v, device_id: d, kind, driver: String::new(), uuid: uuid.into(), driver_uuid: String::new(), driver_version: 0, usable: true, missing: Vec::new() }
     }
     #[test]
     fn names_what_a_device_lacks() {

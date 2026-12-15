@@ -14,6 +14,7 @@ mod gpus;
 mod hang;
 mod memstat;
 mod proto;
+mod startup;
 mod udmabuf;
 
 use metal2vulkan_runtime::Device;
@@ -34,6 +35,50 @@ extern "C" fn on_usr1(_: libc::c_int) {
     conn::STATS_REQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// isim: the device the stop paths quiesce (`stop`), once it is made.
+static DEVICE: std::sync::OnceLock<Device> = std::sync::OnceLock::new();
+
+/// isim: SIGTERM and SIGINT, blocked in main before any other thread starts (so every thread inherits the mask), are
+/// taken by this thread with sigwait and end mtlvk through `stop`: the runtime writes the pipeline cache's blob only
+/// where it doubled since its last write, at a quiesce or at the device's drop, and a plain kill or exit() did
+/// neither, so a boot's stop (build.sh shutdown, the golden's) lost up to half of what that boot compiled.
+fn block_term() -> libc::sigset_t {
+    // SAFETY: a zeroed sigset filled by sigemptyset/sigaddset, then the calling thread's mask.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, libc::SIGTERM);
+        libc::sigaddset(&mut set, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    }
+}
+
+fn start_term(set: libc::sigset_t) {
+    let _ = std::thread::Builder::new().name("term".into()).spawn(move || {
+        let mut sig = 0;
+        // SAFETY: waits for a signal of the set this process blocked.
+        while unsafe { libc::sigwait(&set, &mut sig) } != 0 {}
+        eprintln!("mtlvk: signal {sig}: stopping");
+        stop(0)
+    });
+}
+
+/// isim: the end of a serving mtlvk: quiesce the device (MTLVK_QUIESCE seconds, default 3: its pipeline cache's blob
+/// written where it changed), then _exit, as the runtime's README asks.
+pub fn stop(code: i32) -> ! {
+    if let Some(d) = DEVICE.get() {
+        startup::report(d);
+        let secs = std::env::var("MTLVK_QUIESCE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
+        if secs > 0.0 {
+            let t = std::time::Instant::now();
+            let ok = d.quiesce(std::time::Duration::from_secs_f64(secs));
+            eprintln!("mtlvk: quiesced in {:.3} s ({})", t.elapsed().as_secs_f64(), if ok { "caches written" } else { "past the deadline" });
+        }
+    }
+    quit(code)
+}
+
 /// The device mtlvk serves every phone on, among the Vulkan devices above metal2vulkan-runtime's floor:
 /// MTLVK_DEVICE_ID's (a GPU's "<deviceUUID>,<vendor>:<device>", or "cpu" for lavapipe; gpus.rs), else MTLVK_DEVICE=<n>'s
 /// (the n-th, in the loader's order), else a discrete GPU, an integrated one, the first, a CPU device last.
@@ -47,12 +92,16 @@ extern "C" fn on_usr1(_: libc::c_int) {
 /// - The in-memory memo (MTLVK_MEMO_MB): the new runtime keeps the last 1,024 compiled contents by its own rule, and
 ///   its lowerings on disk in `pipeline_cache_dir` (MTLVK_PIPELINE_CACHE, default $XDG_CACHE_HOME/metal2vulkan-rt;
 ///   MTLVK_PIPELINE_CACHE_MB caps the lowerings, default the runtime's 128).
+/// isim: MTLVK_CACHE_ROOT=<root> (MTLVK_PIPELINE_CACHE unset) keys the directory under root by the GPU driver and this
+/// mtlvk build (startup.rs cache_dir); build.sh points it into the device's data dir, so a golden carries it.
 pub fn open_device() -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
     let instance = Instance::new(&[]).map_err(|e| format!("Vulkan instance: {e}"))?;
+    startup::mark(startup::Mark::Instance);
     let mut physical = instance.physical_devices().map_err(|e| format!("physical devices: {e}"))?;
     let mut all = gpus::describe(instance.raw().1, &physical);
+    startup::mark(startup::Mark::Devices);
     for g in all.iter().filter(|g| !g.usable) {
         eprintln!("mtlvk: a Vulkan device below the runtime's floor: {} ({}): it lacks {}", g.name, g.kind, g.missing.join("; "));
     }
@@ -70,15 +119,22 @@ pub fn open_device() -> Result<(Device, gpus::Gpu), String> {
         eprintln!("mtlvk: colour attachment reads ([[color(n)]]): {}", fetch_form(&c));
     }
     let mut o = DeviceOptions::default();
+    let root = std::env::var_os("MTLVK_CACHE_ROOT").filter(|r| !r.is_empty() && std::env::var_os("MTLVK_PIPELINE_CACHE").is_none());
     let dir = std::env::var_os("MTLVK_PIPELINE_CACHE").map(std::path::PathBuf::from).or_else(|| {
+        if let Some(r) = &root {
+            return Some(startup::cache_dir(std::path::Path::new(r), &gpu.driver_uuid, gpu.driver_version));
+        }
         let base = std::env::var_os("XDG_CACHE_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".cache")))?;
         Some(base.join("metal2vulkan-rt"))
     });
     if dir.as_deref().is_some_and(|d| d.as_os_str() != "0") {
+        eprintln!("mtlvk: cache {}", dir.as_deref().unwrap().display());
+        let _ = startup::CACHE_DIR.set(dir.clone().unwrap());
         o.pipeline_cache_dir = dir;
     }
     o.pipeline_cache_cap = std::env::var("MTLVK_PIPELINE_CACHE_MB").ok().and_then(|v| v.parse::<u64>().ok()).map(|mb| mb << 20);
     let device = Device::new(&physical, o).map_err(|e| format!("device: {e}"))?;
+    startup::mark(startup::Mark::Device);
     conn::grant_indices(&device)?;
     Ok((device, gpu))
 }
@@ -217,7 +273,7 @@ fn start_idle_exit(sock: String) {
             std::thread::sleep(std::time::Duration::from_millis(300));
             if CONNS.load(std::sync::atomic::Ordering::SeqCst) == 0 {
                 eprintln!("mtlvk: no phone and no connection for {secs} s: exiting (MTLVK_IDLE_EXIT)");
-                std::process::exit(0);
+                stop(0);
             }
         }
     });
@@ -256,7 +312,7 @@ fn quit(code: i32) -> ! {
 
 /// A selftest's verdict on stdout and as the exit code.
 fn exit_with(what: &str, r: Result<(), String>) -> ! {
-    quit(match r {
+    stop(match r {
         Ok(()) => {
             println!("{what}: PASS");
             0
@@ -269,6 +325,7 @@ fn exit_with(what: &str, r: Result<(), String>) -> ! {
 }
 
 fn main() {
+    startup::init();
     tune_malloc();
     // x86Sim Speed 7: SIGUSR1 -> per-connection object counts on stderr (next request)
     // SAFETY: the handler only bumps an atomic.
@@ -296,14 +353,41 @@ fn main() {
             }
         });
     }
+    // isim: MTLVK_EARLY_LISTEN=1 binds the socket before the Vulkan device is opened, so whoever waits for the socket
+    // (build.sh's boot) goes on while the loader, the driver and the pipeline cache's seed load; a client that
+    // connects meanwhile waits in the listen backlog until the device is up and the accept loop takes it.
+    let serving = !matches!(arg.as_deref(), Some("selftest" | "selftest-compute"));
+    let path = arg.clone().filter(|_| serving).unwrap_or_else(|| DEFAULT_SOCKET.to_string());
+    let bind = |path: &str| {
+        let _ = std::fs::remove_file(path);
+        if let Some(dir) = std::path::Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let l = UnixListener::bind(path).unwrap_or_else(|e| {
+            eprintln!("mtlvk: bind {path}: {e}");
+            std::process::exit(1);
+        });
+        startup::mark(startup::Mark::Listening);
+        eprintln!("mtlvk: listening on {path}");
+        l
+    };
+    let early = (serving && std::env::var("MTLVK_EARLY_LISTEN").is_ok_and(|v| v == "1")).then(|| bind(&path));
+    let term = serving.then(block_term);
+    if let Some(set) = term {
+        start_term(set);
+    }
     let (device, gpu) = match open_device() {
         Ok(d) => d,
         Err(e) => {
             eprintln!("mtlvk: no Vulkan device: {e}");
+            if early.is_some() {
+                let _ = std::fs::remove_file(&path);
+            }
             std::process::exit(1);
         }
     };
     let (name, registry) = conn::device_identity(&device);
+    let _ = DEVICE.set(device.clone());
     eprintln!("mtlvk: device {name} (registryID {registry:#x})");
     if arg.as_deref() == Some("selftest-compute") {
         // the default: the bytes of the committed C array (probe.metallib itself is a build output)
@@ -324,22 +408,18 @@ fn main() {
     hang::start(device.clone());
     memstat::start(device.clone());
     start_trim(device.clone());
-    let path = arg.unwrap_or_else(|| DEFAULT_SOCKET.to_string());
-    let _ = std::fs::remove_file(&path);
-    if let Some(dir) = std::path::Path::new(&path).parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     gpus::record(&path, &gpu);
-    let listener = UnixListener::bind(&path).unwrap_or_else(|e| {
-        eprintln!("mtlvk: bind {path}: {e}");
-        std::process::exit(1);
-    });
-    eprintln!("mtlvk: listening on {path}");
+    let listener = match early {
+        Some(l) => l,
+        None => bind(&path),
+    };
+    startup::watch(device.clone());
     bufstate::init(&path, &name);
     start_idle_exit(path.clone());
     for (n, stream) in listener.incoming().enumerate() {
         match stream {
             Ok(s) => {
+                startup::mark(startup::Mark::Conn);
                 let device = device.clone();
                 // counted until the thread ends, a panic included (the guard drops on unwind or if spawn fails)
                 let guard = ConnGuard::new();
