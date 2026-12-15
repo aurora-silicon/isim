@@ -456,7 +456,7 @@ def main():
     if hid:
         sim["SIMULATOR_HID_SYSTEM_MANAGER"] = dv(hid)
     # lean: park Spotlight.app before its initializers (simshim SIMULATOR_ISIM_PARK; ~190 MB PSS). ISIM_PARK= parks nothing.
-    park = os.environ.get("ISIM_PARK", "Spotlight.app")
+    park = os.environ.get("ISIM_PARK", "")
     poster = os.environ.get("ISIM_POSTER", "")
     if ui and poster == "static" and has_snapshot(data, W, H):
         sim["SIMULATOR_ISIM_POSTER"] = "static"

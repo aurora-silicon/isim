@@ -447,7 +447,7 @@ do_boot() {
 	echo "$t0b" > "$W/runs/$T.t0"
 	# with ISIM_SCOPE=1 the container (darlingserver and every sim process descend from this darling shell) goes
 	# into $SLICE
-	(scoped setsid -f sh -c "timeout ${ISIM_BOOT_TIMEOUT:-1800} '$W/bin/darling' shell '/Volumes/SystemRoot$DEV/boot.sh' > '$W/runs/$T.log' 2>&1; echo rc=\$? >> '$W/runs/$T.log'") < /dev/null > /dev/null 2>&1
+	(scoped setsid -f sh -c "timeout ${ISIM_BOOT_TIMEOUT:-0} '$W/bin/darling' shell '/Volumes/SystemRoot$DEV/boot.sh' > '$W/runs/$T.log' 2>&1; echo rc=\$? >> '$W/runs/$T.log'") < /dev/null > /dev/null 2>&1
 	realpath "$DEV" > "$W/run/device"
 	rm -f "$W/run/frame.t" "$W/run/home.t"
 	for _ in $(seq 1200); do [ -e "$DEV/simfb.ring" ] && break; sleep 0.25; done
