@@ -1,0 +1,42 @@
+#!/bin/bash
+# isim: rootless Darling (docs/NATIVE.md "Rootless Darling").
+#
+# A holder process owns an unprivileged user + mount namespace in which the DESTDIR install's opt/ is bind-mounted
+# at /opt, so /opt/isim/darling is the Darling that was installed with DESTDIR=$ISIM_WORK/dinst. Each call joins it
+# with nsenter and runs Darling's own launcher there, so no setuid bit, no root and no system-wide install.
+#
+#   ISIM_WORK           work dir of tools/native/build.sh (default ~/isim-native)
+#   ISIM_DARLING_TREE   the tree mounted at /opt (default $ISIM_WORK/dinst/opt)
+#   ISIM_RUN            holder state: userns.pid, userns.lock, userns.log (default $ISIM_WORK/run)
+#   DPREFIX             the Darling prefix (default $ISIM_WORK/dprefix)
+#
+# usage: darling-holder.sh <darling args...>   e.g. `shell`, `shell /path/in/darwin`, `shutdown`
+#        darling-holder.sh --pid                prints the holder pid (starting it if needed), for nsenter
+set -e
+W=${ISIM_WORK:-$HOME/isim-native}
+TREE=${ISIM_DARLING_TREE:-$W/dinst/opt}
+C=${ISIM_RUN:-$W/run}
+mkdir -p "$C"
+PIDF=$C/userns.pid
+export DPREFIX=${DPREFIX:-$W/dprefix}
+[ -x "$TREE/isim/darling/bin/darling" ] || { echo "isim darling: no Darling install in $TREE (tools/native/build.sh install)" >&2; exit 1; }
+
+holder() {
+	local p
+	p=$(cat "$PIDF" 2>/dev/null) || return 1
+	[ -n "$p" ] && [ -e "/proc/$p/root/opt/isim/darling/bin/darling" ] && echo "$p"
+}
+
+exec 9> "$C/userns.lock"
+flock 9
+if ! p=$(holder); then
+	rm -f "$PIDF"
+	# The holder closes every inherited fd above 2, so it doesn't keep a caller's pipe open.
+	setsid unshare -r -m bash -c 'for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done
+		mount --bind "$1" /opt && echo $$ > "$2" && exec sleep 2147483647' sh "$TREE" "$PIDF" < /dev/null > "$C/userns.log" 2>&1 &
+	for _ in $(seq 50); do p=$(holder) && break; sleep 0.1; done
+	[ -n "$p" ] || { echo "isim darling: no namespace holder, see $C/userns.log" >&2; exit 1; }
+fi
+exec 9>&-
+[ "$1" = --pid ] && { echo "$p"; exit 0; }
+exec nsenter --preserve-credentials -t "$p" -U -m -- /opt/isim/darling/bin/darling "$@"
