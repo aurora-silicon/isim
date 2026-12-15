@@ -248,7 +248,8 @@ do_measure() {
 	nsenter --preserve-credentials -t "$p" -U -m -- python3 "$N/measure.py" "${ISIM_MEASURE_SECS:-10}"
 }
 do_shutdown() {
-	"$W/bin/darling" shutdown
+	# nothing running is fine (devloop.sh starts with a shutdown)
+	"$W/bin/darling" shutdown || true
 	stop_mtlvk
 }
 

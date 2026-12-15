@@ -189,6 +189,10 @@ tools/native/build.sh measure shutdown
 | `boot` | `darling shutdown`, rotates the device's logs, then runs `setsid timeout 1800 darling shell <dev>/boot.sh` (logs in `$ISIM_WORK/runs/`). Starts mtlvk if the device uses Metal, and waits for `simfb.ring` |
 | `screenshot`, `measure`, `shutdown` | simfb2png.py on the ring; measure.py inside the holder's namespaces (PSS/RSS/CPU of mldr and darlingserver); stop the container and mtlvk |
 
+For iterating on an already built setup, `tools/native/devloop.sh [--shims] [--mtlvk] [--keep]` chains `shutdown`,
+optional rebuilds, `device`, `boot`, `screenshot`, `measure` and `shutdown`, and saves the log and screenshot in
+`$ISIM_WORK/runs/<timestamp>/`.
+
 On aarch64, `make` and build/release/build.sh also leave the JIT out: no external/dynarmic, no arm64jit or
 arm64host steps, no `TARGET_i386=OFF`, and an arm64 simhost. The device's audio settings use volume 0, and no
 host audio socket is set.
