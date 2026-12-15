@@ -26,6 +26,8 @@
 #   ISIM_RUNTIME_BUILD  runtime build to fetch (default 24C64: iOS 27.3)
 #   ISIM_DEVICE         device dir (default $ISIM_WORK/devices/iphone)
 #   ISIM_JOBSET         launchd jobs (default sb: the base set + backboardd, SpringBoard; mkdev.py lists the sets)
+#   ISIM_METAL          at `device`: all (or process names) runs Metal through metalhostd and mtlvk on the host GPU
+#                       (Honeykrisp), which `boot` then starts; unset: software CoreAnimation, as the first m3 boots
 #   ISIM_BOOT_TIMEOUT   seconds before the booted container is stopped (default 1800)
 #   ISIM_SHOT_WAIT      seconds `screenshot` waits for a frame (default 300)
 #   CCACHE_DIR          used for Darling when ccache is installed (default $ISIM_WORK/ccache)
@@ -185,16 +187,44 @@ do_device() {
 }
 
 # --- boot / screenshot / measure / shutdown --------------------------------------------------------------------
+# mtlvk, the Linux side of Metal, for a device made with ISIM_METAL set (mkdev.py adds metalhostd then); it runs
+# outside Darling and listens on the socket metalhostd's job names
+start_mtlvk() {
+	grep -q X86SIM_MTLVK_SOCKET "$DEV/LaunchDaemons/com.x86sim.metalhostd.plist" 2>/dev/null || return 0
+	local bin=$X/linux/mtlvk/target/release/mtlvk sock p
+	[ -x "$bin" ] || die "the device uses Metal but mtlvk is not built (step mtlvk)"
+	sock=$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
+		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist")
+	stop_mtlvk
+	rm -f "$sock"
+	setsid "$bin" "$sock" < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
+	p=$!
+	echo "$p" > "$W/run/mtlvk.pid"
+	for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
+	[ -S "$sock" ] || die "mtlvk did not listen on $sock (see $W/runs/mtlvk.log)"
+	echo "   mtlvk pid $p on $sock"
+}
+stop_mtlvk() {
+	local p
+	p=$(cat "$W/run/mtlvk.pid" 2>/dev/null) || return 0
+	# only the process this script started: same pid and still our mtlvk binary
+	if [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$(realpath "$X/linux/mtlvk/target/release/mtlvk")" ]; then
+		kill "$p" 2>/dev/null || true
+	fi
+	rm -f "$W/run/mtlvk.pid"
+}
+
 do_boot() {
 	[ -x "$W/bin/darling" ] || die "no holder (step holder)"
 	[ -f "$DEV/boot.sh" ] || die "no device in $DEV (step device)"
 	local T
 	T=boot-$(date +%Y%m%d-%H%M%S)
-	mkdir -p "$W/runs"
+	mkdir -p "$W/runs" "$W/run"
 	"$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
 	rm -f "$DEV/simfb.ring"*
+	start_mtlvk
 	step "boot: $DEV (log $W/runs/$T.log)"
 	local t0b t1b
 	t0b=$(date +%s.%N)
@@ -219,6 +249,7 @@ do_measure() {
 }
 do_shutdown() {
 	"$W/bin/darling" shutdown
+	stop_mtlvk
 }
 
 STEPS=("$@")

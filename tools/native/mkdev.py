@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Device generator for native isim (a port of the launcher's mksimdevice.rs make()/prepare_data/runtime_job).
 
-usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|job,job,...]
+usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|sbp|job,job,...]
 
 Writes <devdir>/{LaunchDaemons,capabilities.plist,sim.env,boot.sh,direct.sh} and <devdir>/data/:
   - LaunchDaemons: the runtime's plists for the chosen jobs (per-job logs in data/var/log), plus isim's own jobs
@@ -12,7 +12,8 @@ Writes <devdir>/{LaunchDaemons,capabilities.plist,sim.env,boot.sh,direct.sh} and
 The guest pieces come from <repo>/host/<name>/arm64 (committed builds of build/mac-build-arm64-shims.sh) and
 simhost from host/simhost/simhost-arm64. Every path handed to Darling is the host path under /Volumes/SystemRoot.
 
-Environment: ISIM_RT (default runtime root), ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
+Environment: ISIM_RT (default runtime root), ISIM_METAL=all|<proc,...> (Metal through metalhostd -> mtlvk;
+unset: software CoreAnimation), ISIM_MTLVK_SOCKET, ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
 ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging.
 """
 import argparse, json, os, plistlib, shutil, hashlib
@@ -56,7 +57,7 @@ def main():
     SIMHOST = HOSTPFX + os.path.realpath(os.path.join(HOST, "simhost/simhost-arm64"))
     dev = os.path.realpath(a.devdir)
     which = a.jobs
-    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB}.get(which) or which.split(",")
+    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"]}.get(which) or which.split(",")
     jobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
     os.makedirs(dev, exist_ok=True)
     rtreal = os.path.realpath(RT)
@@ -130,9 +131,9 @@ def main():
         p = os.path.join(HOST, a, "arm64", rest)
         return p if os.path.exists(p) else None
 
-    def ourjob(label, prog, mach=(), env=None, keep=False):
+    def ourjob(label, prog, mach=(), env=None, keep=False, run=None):
         p = {"Label": label, "ProgramArguments": [climb + dv(prog)], "ThrottleInterval": 10,
-             "RunAtLoad": not mach, "KeepAlive": keep,
+             "RunAtLoad": (not mach) if run is None else run, "KeepAlive": keep,
              "EnvironmentVariables": dict(env or {}, OS_ACTIVITY_DT_MODE="1"),
              "StandardOutPath": home + "/var/log/" + label + ".log", "StandardErrorPath": home + "/var/log/" + label + ".log"}
         if mach:
@@ -144,6 +145,19 @@ def main():
     iosurfaced = hostp("iosurfaced/iosurfaced") if ui and os.environ.get("ISIM_IOSURFACE", "1") != "0" else None
     if iosurfaced:
         ourjob("com.x86sim.iosurfaced", iosurfaced, ["com.apple.IOSurface.Remote"], keep=True)
+    # Metal through metalhostd -> mtlvk (Linux Vulkan). ISIM_METAL=all: every process; a list of process names: those
+    # (and iconservicesagent); unset/0: software CoreAnimation. mtlvk itself runs on Linux, outside Darling, listening
+    # on <dev>/mtlvk.sock (ISIM_MTLVK_SOCKET overrides); metalhostd reaches it with Linux syscalls, so it is a host path.
+    metal = os.environ.get("ISIM_METAL", "")
+    mhd = hostp("metalhostd/metalhostd") if ui and metal not in ("", "0") else None
+    if mhd:
+        procs = [m for m in metal.split(",") if m and m != "all"]
+        if "all" not in metal.split(",") and "iconservicesagent" not in procs:
+            procs.append("iconservicesagent")
+        names = ["com.apple.metal.simulator." + m for m in procs] + (["com.apple.metal.simulator"] if "all" in metal.split(",") else [])
+        sock = os.environ.get("ISIM_MTLVK_SOCKET", os.path.join(dev, "mtlvk.sock"))
+        ourjob("com.x86sim.metalhostd", mhd, names, env={"X86SIM_METAL_NAMES": ",".join(names), "X86SIM_MTLVK_SOCKET": sock},
+               keep=True, run=True)
     hid = hostp("simhid/SimulatorHID.framework") if ui and os.environ.get("ISIM_HID", "1") != "0" else None
     if hid and hostp("indigohid/indigohid"):
         ourjob("com.x86sim.indigohid", hostp("indigohid/indigohid"), ["IndigoHIDRegistrationPort", "com.x86sim.indigohid.port"])
