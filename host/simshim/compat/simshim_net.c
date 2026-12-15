@@ -39,11 +39,36 @@ static int g_connfd = -1;
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static unsigned long g_nconn;
 
+// isim: natively (Darling on an arm64 Linux kernel, no JIT) "svc #0xfffe" is an ordinary arm64 Linux system call (the
+// kernel ignores the immediate), so x8 takes the arm64 number, not the x86_64 one. Probed once: 178 is gettid on arm64
+// (> 0) and the long-removed query_module on x86_64 (-ENOSYS under libarm64jit).
+static long isim_linux_nr(long n) {
+	static int native = -1;
+	if (native < 0) {
+		register long p0 __asm__("x0") = 0;
+		register long p8 __asm__("x8") = 178;
+		__asm__ volatile("svc #0xfffe" : "+r"(p0) : "r"(p8) : "memory");
+		native = p0 > 0;
+	}
+	if (!native) return n;
+	switch (n) {
+	case 0: return 63;     // read
+	case 16: return 29;    // ioctl
+	case 28: return 233;   // madvise
+	case 55: return 209;   // getsockopt
+	case 202: return 98;   // futex
+	case 254: return 27;   // inotify_add_watch
+	case 255: return 28;   // inotify_rm_watch
+	case 294: return 26;   // inotify_init1
+	default: return -1;    // not mapped: -ENOSYS
+	}
+}
+
 // a Linux system call (Darling processes are Linux processes): under libarm64jit "svc #0xfffe" is one, x8 = the
 // x86_64 system call number (as in simfb / openurl)
 static long linux_syscall5(long n, long a, long b, long c, long d, long e) {
 	register long x0 __asm__("x0") = a, x1 __asm__("x1") = b, x2 __asm__("x2") = c, x3 __asm__("x3") = d, x4 __asm__("x4") = e;
-	register long x8 __asm__("x8") = n;
+	register long x8 __asm__("x8") = isim_linux_nr(n);
 	__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x8) : "memory");
 	return x0;
 }
