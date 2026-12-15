@@ -52,11 +52,13 @@ if [ "$1" = --bind-dev ]; then
 	# joining the holder's user namespace gives full capabilities in it, so this may mount in its mount namespace
 	# (plain nsenter -U would fail at setgroups); the mount points live in the install tree bound at /opt
 	exec nsenter --preserve-credentials -t "$p" -U -m -- sh -c 'set -e
-		for m in /opt/isim/dev /opt/isim/RuntimeRoot; do
-			mkdir -p "$m"
-			while mountpoint -q "$m"; do umount "$m"; done
+		RT=/opt/isim/iOS.simruntime/Contents/Resources/RuntimeRoot
+		for m in /opt/isim/dev "$RT" /opt/isim/RuntimeRoot; do
+			while mountpoint -q "$m" 2>/dev/null; do umount "$m"; done
 		done
+		mkdir -p /opt/isim/dev "$RT"
+		[ -L /opt/isim/RuntimeRoot ] || { rmdir /opt/isim/RuntimeRoot 2>/dev/null || true; ln -sfn iOS.simruntime/Contents/Resources/RuntimeRoot /opt/isim/RuntimeRoot; }
 		mount --bind "$1" /opt/isim/dev
-		mount --bind "$2" /opt/isim/RuntimeRoot' sh "$(realpath "$2")" "$(realpath "$3")"
+		mount --bind "$2" "$RT"' sh "$(realpath "$2")" "$(realpath "$3")"
 fi
 exec nsenter --preserve-credentials -t "$p" -U -m -- /opt/isim/darling/bin/darling "$@"

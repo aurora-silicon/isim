@@ -114,7 +114,9 @@ STABLE_DEV = "/opt/isim/dev"
 # The name must contain "/RuntimeRoot/": Darling csops reports CS_PLATFORM_BINARY only for executables under such a
 # path, and RunningBoard strips restricted entitlements (primitiveattribute, ...) of anything else, so SpringBoard
 # cannot launch poster extensions and the wallpaper stays black.
-STABLE_RT = "/opt/isim/RuntimeRoot"
+# Must end in .simruntime/Contents/Resources/RuntimeRoot: dyld_sim strips the root only when it matches that shape,
+# which CFBundle needs to find cache-only bundles (WebKit.framework in WebContent/Networking, accessibility bundles).
+STABLE_RT = "/opt/isim/iOS.simruntime/Contents/Resources/RuntimeRoot"
 GOLDEN_STRIP = ["var/log", "tmp", "var/run", "Library/Logs", "var/db/diagnostics", "var/db/uuidtext"]
 
 
