@@ -458,8 +458,18 @@ golden_snapshot() {
 	python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkdev; s = mkdev.SCALE
 sys.exit(0 if mkdev.has_snapshot(sys.argv[2], 1206 * s // 3, 2622 * s // 3) else 1)' "$N" "$1"
 }
+# total CPU ticks of the MTLCompilerService processes (empty when there are none)
+mtlc_cpu() {
+	local f t=0 n=0
+	for f in /proc/[0-9]*/cmdline; do
+		grep -qs MTLCompilerService "$f" || continue
+		set -- $(cut -d" " -f14,15 "${f%/cmdline}/stat" 2>/dev/null) && [ $# -eq 2 ] || continue
+		t=$((t + $1 + $2)) n=$((n + 1))
+	done
+	[ $n -eq 0 ] || echo "$n:$t"
+}
 do_golden() {
-	local set=${ISIM_JOBSET:-lean} key G tmp ts last= now same=0 udid
+	local set=${ISIM_JOBSET:-lean} key G tmp ts last= now same=0 udid cpu lastcpu=
 	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
 	G=$W/golden/$key tmp=$W/golden/$key.tmp
 	step "golden: $G ($set)"
@@ -468,7 +478,9 @@ do_golden() {
 	# ISIM_GOLDEN_UPTIME_ADD (default 600; 0: off): simshim adds that much to PosterBoard's systemUptime in this boot
 	# only, so its 600 s boot-window deferral cannot hold the wallpaper snapshot back after a recent host reboot
 	ISIM_GOLDEN=0 ISIM_DEVICE=$tmp ISIM_SIMENV_SIMULATOR_ISIM_UPTIME_ADD=${ISIM_GOLDEN_UPTIME_ADD:-600} "$0" shutdown device boot home
-	# settled: the data dir stopped growing for 10 s and no MTLCompilerService is left (at most ISIM_GOLDEN_WAIT s);
+	# settled: the data dir stopped growing and the MTLCompilerServices stopped compiling (their CPU time is flat) for
+	# 10 s, at most ISIM_GOLDEN_WAIT s (each poster extension keeps its own MTLCompilerService alive, so waiting for
+	# none to be left never ends once PosterBoard renders);
 	# when PosterBoard runs for the wallpaper snapshot (lean's wallpaper_once), also until the snapshot exists:
 	# PosterBoard defers its snapshot prewarm while the uptime is within its 600 s boot window, so on a freshly
 	# booted host this can take until 10 min of host uptime
@@ -478,12 +490,13 @@ do_golden() {
 	while [ $(( $(date +%s) - ts )) -lt "${ISIM_GOLDEN_WAIT:-900}" ]; do
 		sleep 2
 		now=$(du -s --apparent-size "$tmp/data" 2>/dev/null | cut -f1)
-		if [ "$now" = "$last" ] && ! grep -qs MTLCompilerService /proc/[0-9]*/cmdline && "$snap" "$tmp/data"; then
+		cpu=$(mtlc_cpu)
+		if [ "$now" = "$last" ] && [ "$cpu" = "$lastcpu" ] && "$snap" "$tmp/data"; then
 			same=$((same + 2)); [ $same -lt 10 ] || break
 		else
 			same=0
 		fi
-		last=$now
+		last=$now lastcpu=$cpu
 	done
 	echo "   settled $(( $(date +%s) - ts )) s after home"
 	[ "$snap" = : ] || golden_snapshot "$tmp/data" || echo "   (warning: no wallpaper snapshot yet; lean devices seeded from this run PosterBoard again)"
