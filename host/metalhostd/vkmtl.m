@@ -2801,8 +2801,10 @@ int VKMTLRebind(const char* image_name_part, void* real, void* ours) {
 				size_t n = sect[s].size / sizeof(void*);
 				for (size_t k = 0; k < n; k++) {
 					if (p[k] != real) continue;
-					uintptr_t page = (uintptr_t)&p[k] & ~(uintptr_t)4095;
-					mprotect((void*)page, 8192, PROT_READ | PROT_WRITE);
+					// a 16 KiB page (cache regions and arm64 segments are 16 KiB-aligned): on a native arm64 Linux host (Apple
+					// silicon) a 4 KiB-aligned mprotect is EINVAL, and the store below would fault
+					uintptr_t page = (uintptr_t)&p[k] & ~(uintptr_t)16383;
+					mprotect((void*)page, 16384, PROT_READ | PROT_WRITE);
 					p[k] = ours;
 					patched++;
 				}
