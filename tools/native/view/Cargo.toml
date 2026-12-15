@@ -1,0 +1,34 @@
+[package]
+name = "isim-view"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "isim's device window: a lean Wayland viewer of a simulator's simfb ring, with touch, keys and buttons over simhid"
+
+# its own workspace: built on its own, for the host (x86_64 or aarch64)
+[workspace]
+
+[[bin]]
+name = "isim-view"
+path = "src/main.rs"
+
+# test tool: drives a headless compositor (virtual pointer) and watches the output (screencopy), for tap->frame latency
+[[bin]]
+name = "isim-view-probe"
+path = "src/bin/probe.rs"
+
+[dependencies]
+# the pure Rust protocol backend: no libwayland-client to link (cross-builds need no aarch64 sysroot libraries)
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+# the probe's virtual keyboard
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = true
