@@ -31,7 +31,8 @@ import os
 import re
 import sys
 
-TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+) ")
+# launchd: "2026-12-15 08:07:07.523993 (...)"; os_log DT mode (backboardd): "... 08:05:46.727419-0500 backboardd"
+TS = re.compile(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+)(?:[+-]\d{4})? ")
 WHO = r"\((?:user/\d+|pid/\d+|system|gui/\d+)/([^ )]+)(?: \[(\d+)\])?\) <\w+>: "
 SCHED = re.compile(WHO + r"service state: spawn scheduled")
 SPAWN = re.compile(WHO + r"Successfully spawned (\S+) because (.+)")
@@ -51,13 +52,15 @@ def epoch(v):
     return float(v) if v else None
 
 
-def parse(path):
+def parse(path, since=None):
     jobs, order, first = {}, [], None
     for line in open(path, errors="replace"):
         m = TS.match(line)
         if not m:
             continue
         t = ts(m.group(1))
+        if since is not None and t < since:
+            continue
         first = first if first is not None else t
         for kind, rx in (("sched", SCHED), ("exec", SPAWN), ("checkin", CHECKIN), ("exit", EXIT)):
             s = rx.search(line)
@@ -115,14 +118,25 @@ def main():
     src, dev = a[0], None
     if os.path.isdir(src):
         dev = src
-        logs = sorted(glob.glob(os.path.join(src, "data/**/launchd*.log"), recursive=True), key=os.path.getmtime)
+        logs = glob.glob(os.path.join(src, "data/**/launchd*.log"), recursive=True)
+        # launchd_sim writes its flat log to $TMPDIR/com.apple.CoreSimulator.SimDevice.<UDID>/launchd.log, which under
+        # Darling is /private/var/tmp in the prefix; the UDID is the second line of golden.key (mkdev.py)
+        try:
+            udid = open(os.path.join(src, "golden.key")).read().split()[1]
+            pfx = os.environ.get("DPREFIX") or os.path.join(
+                os.environ.get("ISIM_WORK", os.path.expanduser("~/isim-native")), "dprefix")
+            logs += glob.glob(os.path.join(pfx, "private/var/tmp/com.apple.CoreSimulator.SimDevice.%s/launchd*.log" % udid))
+        except (OSError, IndexError):
+            pass
+        logs.sort(key=os.path.getmtime)
         if not logs:
-            sys.exit("bootline: no launchd log under %s/data (LogToFlatFile off, ISIM_QUIET?)" % src)
+            sys.exit("bootline: no launchd log for %s (LogToFlatFile off, ISIM_QUIET? ISIM_WORK/DPREFIX?)" % src)
         src = logs[-1]
-    jobs, first = parse(src)
+    t0 = epoch(opt.get("--t0"))
+    # the flat log is appended to across boots: with --t0, only this boot's lines
+    jobs, first = parse(src, t0 - 1 if t0 is not None else None)
     if first is None:
         sys.exit("bootline: no timestamped lines in %s" % src)
-    t0 = epoch(opt.get("--t0"))
     frame = epoch(opt.get("--frame"))
     home = epoch(opt.get("--home"))
     if home is None and dev:

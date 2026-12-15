@@ -436,7 +436,7 @@ do_shutdown() {
 # pipelines, migration), stop, strip logs/runtime state, record the files that hold the UDID. `device` then seeds
 # every new device of that key from it.
 do_golden() {
-	local set=${ISIM_JOBSET:-lean} key G tmp t0 last= now same=0 udid
+	local set=${ISIM_JOBSET:-lean} key G tmp ts last= now same=0 udid
 	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
 	G=$W/golden/$key tmp=$W/golden/$key.tmp
 	step "golden: $G ($set)"
@@ -444,8 +444,8 @@ do_golden() {
 	rm -rf "$tmp"
 	ISIM_GOLDEN=0 ISIM_DEVICE=$tmp "$0" shutdown device boot home
 	# settled: the data dir stopped growing for 10 s and no MTLCompilerService is left (at most ISIM_GOLDEN_WAIT s)
-	t0=$(date +%s)
-	while [ $(( $(date +%s) - t0 )) -lt "${ISIM_GOLDEN_WAIT:-300}" ]; do
+	ts=$(date +%s)
+	while [ $(( $(date +%s) - ts )) -lt "${ISIM_GOLDEN_WAIT:-300}" ]; do
 		sleep 2
 		now=$(du -s --apparent-size "$tmp/data" 2>/dev/null | cut -f1)
 		if [ "$now" = "$last" ] && ! grep -qs MTLCompilerService /proc/[0-9]*/cmdline; then
@@ -455,7 +455,7 @@ do_golden() {
 		fi
 		last=$now
 	done
-	echo "   settled $(( $(date +%s) - t0 )) s after home"
+	echo "   settled $(( $(date +%s) - ts )) s after home"
 	ISIM_DEVICE=$tmp "$0" shutdown
 	sync
 	udid=$(sed -n 2p "$tmp/golden.key")
