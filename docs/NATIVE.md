@@ -10,6 +10,20 @@ Status (2026-12-15, M3 Pro "m3", Asahi kernel, Honeykrisp Vulkan): SpringBoard r
 software CoreAnimation. mtlvk's GPU self-tests pass on Honeykrisp with zero-copy buffer imports. Metal for the
 booted device (metalhostd → mtlvk) is wired up and is the next step.
 
+## Quick start
+
+After a build (`tools/native/build.sh`, see "Building and running"), on the aarch64 Mac:
+
+```sh
+tools/native/isim doctor                    # what is missing: Darling, holder, runtime, Vulkan, audio muted, disk
+tools/native/isim boot                      # warm boot of ~/isim-native/devices/iphone (made from the golden if new)
+tools/native/isim view                      # the device in a window: mouse = touch, keyboard, Home/Lock/rotate keys
+tools/native/isim dev watch                 # build, install, launch tools/native/apps/hello, again on every save
+tools/native/isim stop
+```
+
+`ln -s "$PWD/tools/native/isim" ~/.local/bin/isim` puts it on the PATH. "The isim command" lists the rest.
+
 ## Layout
 
 ```
@@ -246,8 +260,9 @@ To reproduce with the test kit:
    through a virtual keyboard.
 
 Limits:
-- The clipboard goes one way only, host → phone, typed as US keys. Natively there is no simctl pasteboard helper yet,
-  and characters outside US ASCII are left out of a paste.
+- Ctrl+Shift+V types the host clipboard as US keys, so characters outside US ASCII are left out. `isim pbcopy
+  --host` / `isim pbpaste --host` move text through the phone's pasteboard instead (openurl's `pasteboard`
+  request, UIPasteboard), in either direction and in full Unicode.
 - There is no device artwork beyond the drawn bezel.
 - On a GPU compositor, each new frame is a 12.6 MB texture upload. A dmabuf path (udmabuf over the ring) would
   remove even that.
@@ -323,6 +338,44 @@ screenshots go to `$ISIM_WORK/runs/<timestamp>/`.
 mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, SpringBoard and what they need), `sbp`
 (sb + PosterBoard), and `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch). A
 comma-separated list of labels also works.
+
+### The isim command
+
+`tools/native/isim` is a thin shell front-end over build.sh, run.sh, devloop.sh and isim-view. It has no daemon and
+no state of its own. It works on one device: `~/isim-native/devices/iphone`, or `-d NAME|PATH` / `$ISIM_DEVICE`. An
+x86sim device (`<data>/var/device-a64-<name>`) works too, through its x86sim CLI.
+
+| Command | What it does |
+|---|---|
+| `isim boot [DEVICE] [--jobset SET]` | `build.sh boot home` (`device boot home` for a new device, seeded from its job set's golden). It returns at once if the device is up, waits if it is booting and resumes it if it is suspended. No time limit (`ISIM_BOOT_TIMEOUT=0`), and in the systemd user slice when the manager runs (`ISIM_SCOPE=1`) |
+| `isim view [ARGS]` | isim-view on the device |
+| `isim shot [OUT.png]` | simfb2png.py on the ring, to `$ISIM_WORK/shots/` by default; prints the path |
+| `isim install APP` | an app dir (built with `devloop.sh build`) or a built .app, through openurl's `install` (installcoordinationd → installd) |
+| `isim launch APP\|BUNDLEID` | openurl's `launch`, terminating a running copy |
+| `isim dev [watch\|build\|check] [APP] [OPTIONS]` | devloop.sh with the device; `watch` reruns the loop on every save |
+| `isim pbpaste [--host]`, `isim pbcopy [--host\|TEXT]` | the phone's pasteboard, to stdout or the host clipboard, and from TEXT, stdin or the host clipboard (wl-clipboard, xclip or xsel) |
+| `isim suspend [--reclaim[=SIZE]]`, `isim resume`, `isim stop` | build.sh suspend / resume / shutdown |
+| `isim status [--cpu]` | up, booting, suspended or down; the container's processes (everything in darlingserver's mount namespace), PSS and CPU (`--cpu`: a 1 s sample), mtlvk, the last frame, boot times |
+| `isim doctor [--fix] [--du]` | the Darling install, holder, user namespaces, runtime, goldens, device, guest shims, Vulkan ICDs and devices (Honeykrisp), render nodes, mtlvk, isim-view, Wayland, audio, free disk, systemd user manager and app toolchain. Audio must be 0 % and muted on every sink; `--fix` mutes, and nothing in isim ever unmutes |
+
+The no-op paths are plain bash, with no python and no systemctl. `tools/native/test-isim.sh` runs every command
+against a stand-in Darling (fakesim.py as the device, with its openurl queue) through the real build.sh, holder and
+openurl paths, on any Linux host. On pc (x86_64, loaded) it measured these medians over 20 runs:
+
+| Command | Time |
+|---|---|
+| `isim help` | 1.2 ms |
+| `isim status`, nothing running | 1.4 ms |
+| `isim boot`, already up | 2.0 ms |
+| `isim status`, up | 7.9 ms |
+| `isim shot` | 14 ms |
+| `isim install` of a built .app | 73 ms |
+| `isim launch` | 68 ms |
+| `isim pbcopy` / `isim pbpaste` | 37 / 57 ms |
+| `isim suspend` / `isim resume` | 25 / 23 ms |
+
+Against pc's x86sim device nat17 (84 processes, 1.7 GB PSS), `isim status` took 87 ms and `isim pbpaste` took
+0.44 s, which is the real openurl round trip.
 
 ### App dev loop
 

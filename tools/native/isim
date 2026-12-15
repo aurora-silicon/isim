@@ -1,0 +1,521 @@
+#!/usr/bin/env bash
+# isim: the native iOS simulator in one command (docs/NATIVE.md "Quick start"). A thin front-end over build.sh,
+# run.sh, devloop.sh and isim-view: no daemon and no state of its own.
+#
+# usage: isim [-d DEVICE] COMMAND [ARGS]
+#   boot [DEVICE] [--jobset SET]   boot the device and wait for its home screen: a warm boot when the device exists, else
+#                   a new device of SET (default lean) first, seeded from that set's golden when there is one. Returns
+#                   at once when the device is up; resumes it when it is suspended
+#   view [ARGS]     the device in a window (isim-view: --bezel, --fullscreen, --size WxH, --stats)
+#   shot [OUT.png]  a screenshot (default $ISIM_WORK/shots/<device>-<time>.png); prints its path
+#   install APP     install an app: an xtool/SwiftPM app dir (built first, as `devloop.sh build`) or a built .app
+#   launch APP|BUNDLEID   launch it, terminating a running copy
+#   dev [watch|build|check] [APP] [OPTIONS]   the dev loop (devloop.sh): build, install, launch, tap, screenshots;
+#                   watch: on every save (devloop.sh watch). Boots the device first (isim boot) unless --no-boot
+#   pbpaste [--host]   the device's pasteboard on stdout (--host: into the host clipboard instead)
+#   pbcopy [--host | TEXT]   TEXT, stdin, or (--host) the host clipboard into the device's pasteboard
+#   suspend [--reclaim[=SIZE]] | resume   freeze / thaw the whole device (docs/native/RESUME.md)
+#   stop            shut the device down (the namespace holder stays)
+#   status [--cpu]  up or down, processes, PSS, CPU (--cpu: a 1 s sample too), frames, boot times
+#   doctor [--fix] [--du]   what this host has and lacks: Darling install and holder, user namespaces, runtime, golden,
+#                   Vulkan (ICD and device), mtlvk, isim-view and Wayland, audio (every sink 0 % and muted; --fix mutes
+#                   them), free disk (--du: the work dir's size too), page size, systemd user manager, toolchain
+#   help
+#
+# DEVICE: a name under $ISIM_WORK/devices (default iphone, or $ISIM_DEVICE) or a path. An x86sim device
+# (<x86sim data>/var/device-a64-<name>, as on the x86_64 reference) works too: boot / stop / suspend / resume go
+# through its x86sim CLI (ISIM_X86SIM, default <data>/x86sim.AppImage); the rest is the same.
+# Environment: ISIM_WORK (default ~/isim-native), ISIM_DEVICE, ISIM_JOBSET, ISIM_VIEW_BIN, and build.sh's.
+# Boots through isim have no time limit (ISIM_BOOT_TIMEOUT=0) and run in a systemd --user slice when the user
+# manager runs (ISIM_SCOPE=1, so suspend works; ISIM_SCOPE=0: not).
+set -eu
+S=${BASH_SOURCE[0]}
+[ ! -L "$S" ] || S=$(readlink -f "$S")
+case $S in */*) N=${S%/*} ;; *) N=. ;; esac
+N=$(cd "$N" && pwd)
+W=${ISIM_WORK:-$HOME/isim-native}
+export ISIM_WORK=$W
+TREE=${ISIM_DARLING_TREE:-$W/dinst/opt}
+
+die() { echo "isim: $*" >&2; exit 1; }
+setdev() {
+	case $1 in */*) DEV=${1%/} ;; *) DEV=$W/devices/$1 ;; esac
+	case $DEV in /*) ;; *) DEV=$PWD/$DEV ;; esac
+}
+setdev "${ISIM_DEVICE:-$W/devices/iphone}"
+while [ $# -gt 0 ]; do
+	case $1 in
+	-d | --device) setdev "${2:?-d DEVICE}"; shift 2 ;;
+	--device=*) setdev "${1#--device=}"; shift ;;
+	*) break ;;
+	esac
+done
+CMD=${1:-help}
+[ $# -eq 0 ] || shift
+
+usage() { sed -n '2,/^set -eu/{/^set -eu/d;s/^# \{0,1\}//;p}' "$S"; }
+case $CMD in help | -h | --help) usage; exit 0 ;; esac
+
+# ------------------------------------------------------------------ the device
+XDEV= XROOT=
+NAME=${DEV##*/}
+dev_kind() {
+	XDEV=
+	local p=${DEV%/*}
+	if [ "${p##*/}" = var ] && [ -f "$DEV/name" ] && [ -f "$DEV/sim.env" ]; then
+		read -r XDEV < "$DEV/name"
+		XROOT=${p%/var}
+		NAME=$XDEV
+	fi
+}
+dev_kind
+DATA=$DEV/data
+ring() { # RING: the device's frame ring (x86sim: its sim.env's SIMFB_RING)
+	RING=$DEV/simfb.ring
+	[ -n "$XDEV" ] || return 0
+	local k v
+	while IFS='=' read -r k v; do
+		[ "$k" != SIMFB_RING ] || RING=${v#/Volumes/SystemRoot}
+	done < "$DEV/sim.env"
+}
+xsim() { X86SIM_DATA=${X86SIM_DATA:-$XROOT} "${ISIM_X86SIM:-$XROOT/x86sim.AppImage}" "$@"; }
+build() { ISIM_DEVICE=$DEV "$N/build.sh" "$@"; }
+
+# nanoseconds of a "seconds.fraction" time (as date +%s.%N and $EPOCHREALTIME write them) -> $NS
+ns() {
+	local s=${1%.*} f=${1#*.}000000000
+	[ "$s" != "$1" ] || f=000000000
+	f=${f:0:9}
+	NS=$((s * 1000000000 + 10#$f))
+}
+# NS nanoseconds as seconds with one decimal -> $SEC
+sec() { local d=$(($1 / 100000000)); SEC=$((d / 10)).$((d % 10)); }
+now_ns() { ns "${EPOCHREALTIME/,/.}"; }
+
+holder() { # HP: the namespace holder's pid (tools/native/darling-holder.sh), if it lives
+	HP=
+	local p
+	[ -r "$W/run/userns.pid" ] && read -r p < "$W/run/userns.pid" || return 1
+	[ -n "$p" ] && [ -e "/proc/$p/root/opt/isim/darling/bin/darling" ] && HP=$p
+}
+last_boot() { # BL: the latest boot's log (build.sh boot)
+	BL=
+	local f
+	for f in "$W"/runs/boot-*.log; do [ ! -e "$f" ] || BL=$f; done
+}
+SLICE_CG=
+slice_cg() { # the device's systemd slice cgroup (build.sh ISIM_SCOPE=1 boots)
+	case $NAME in
+	*[!A-Za-z0-9_]*) SLICE_CG=/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value "isim-$(systemd-escape "$NAME").slice" 2>/dev/null) ;;
+	*) SLICE_CG=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/isim.slice/isim-$NAME.slice ;;
+	esac
+}
+frozen() {
+	slice_cg
+	local k v
+	[ -r "$SLICE_CG/cgroup.events" ] || return 1
+	while read -r k v; do [ "$k" != frozen ] || [ "$v" != 1 ] || return 0; done < "$SLICE_CG/cgroup.events"
+	return 1
+}
+DS=
+find_ds() { # DS: the device's darlingserver (its mount namespace holds every process of the device)
+	DS=
+	local d c a
+	if [ -z "$XDEV" ]; then
+		for d in /proc/[0-9]*; do
+			[ "$d/exe" -ef "$TREE/isim/darling/bin/darlingserver" ] && { DS=${d#/proc/}; return 0; }
+		done
+	else
+		for d in /proc/[0-9]*; do
+			read -r c 2>/dev/null < "$d/comm" || continue
+			[ "$c" = darlingserver ] || continue
+			mapfile -d '' -t a 2>/dev/null < "$d/cmdline" || continue
+			case " ${a[*]-} " in *"/a64prefix-$XDEV "*) DS=${d#/proc/}; return 0 ;; esac
+		done
+	fi
+	return 1
+}
+# ST: up | booting | suspended | down | none (no such device)
+state() {
+	ST=down
+	if [ -n "$XDEV" ]; then
+		find_ds || return 0
+		ring
+		ST=booting
+		[ ! -e "$RING" ] || ST=up
+		return 0
+	fi
+	[ -f "$DEV/boot.sh" ] || { ST=none; return 0; }
+	holder || return 0
+	local bd= l
+	[ -r "$W/run/device" ] && read -r bd < "$W/run/device"
+	[ -n "$bd" ] && [ "$bd" = "$(cd "$DEV" && pwd -P)" ] || return 0
+	last_boot
+	[ -n "$BL" ] || return 0
+	l=$(tail -n 1 "$BL")
+	case $l in rc=*) return 0 ;; esac
+	if frozen; then ST=suspended; return 0; fi
+	ST=booting
+	[ -e "$DEV/simfb.ring" ] || return 0
+	if [ -e "$W/run/home.t" ] || grep -qs "Dismissing boot logo" "$DATA/var/log/com.apple.backboardd.log"; then ST=up; fi
+}
+
+# ------------------------------------------------------------------ commands
+cmd_boot() {
+	local set=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--jobset) set=${2:?--jobset SET}; shift ;;
+		--jobset=*) set=${1#--jobset=} ;;
+		-*) die "boot: unknown option $1" ;;
+		*) setdev "$1"; NAME=${DEV##*/}; dev_kind; DATA=$DEV/data ;;
+		esac
+		shift
+	done
+	state
+	case $ST in
+	up) echo "isim: $NAME is up"; return 0 ;;
+	suspended) cmd_resume; return 0 ;;
+	esac
+	if [ -n "$XDEV" ]; then
+		[ "$ST" = booting ] || xsim start "$XDEV" > /dev/null || die "x86sim start $XDEV failed"
+		xsim --phone "$XDEV" wait home 1200 > /dev/null || die "$XDEV: no home screen"
+		echo "isim: $NAME is up"
+		return 0
+	fi
+	export ISIM_BOOT_TIMEOUT=${ISIM_BOOT_TIMEOUT:-0}
+	if [ -z "${ISIM_SCOPE+x}" ] && command -v systemd-run > /dev/null &&
+		[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/systemd/private" ]; then
+		export ISIM_SCOPE=1
+	fi
+	[ -z "$set" ] || export ISIM_JOBSET=$set
+	if [ "$ST" = booting ]; then
+		echo "isim: $NAME is booting; waiting for its home screen"
+		build home
+	elif [ -f "$DEV/boot.sh" ]; then
+		build boot home
+	else
+		echo "isim: no device $DEV yet: making one (${ISIM_JOBSET:-lean})"
+		build device boot home
+	fi
+}
+# the device is up (booting it if needed) and its openurl job answers
+ensure_up() {
+	state
+	[ "$ST" = up ] || (cmd_boot) || exit 1
+	python3 "$N/openurl.py" "$DATA" ping 60 > /dev/null ||
+		die "$NAME: its openurl job does not answer (is com.x86sim.openurl in its job set? see $DATA/var/log/x86sim-openurl.log)"
+}
+need_up() {
+	state
+	[ "$ST" = up ] || die "$NAME is $ST (isim boot)"
+}
+cmd_view() {
+	local bin=${ISIM_VIEW_BIN:-}
+	if [ -z "$bin" ]; then
+		for bin in "$N/view/target/release/isim-view" "$W/bin/isim-view" "$(command -v isim-view || true)"; do
+			[ ! -x "$bin" ] || break
+		done
+	fi
+	[ -x "$bin" ] || die "no isim-view (tools/native/build.sh viewer, or ISIM_VIEW_BIN)"
+	[ -n "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/wayland-0" ] || die "no Wayland session"
+	[ -d "$DEV" ] || die "no device $DEV (isim boot)"
+	exec "$bin" "$DEV" "$@"
+}
+cmd_shot() {
+	local out=${1:-}
+	ring
+	[ -e "$RING" ] || die "$NAME has no frame ring ($RING): not booted"
+	if [ -z "$out" ]; then
+		mkdir -p "$W/shots"
+		out=$W/shots/$NAME-$(printf '%(%Y%m%d-%H%M%S)T').png
+	fi
+	python3 "$N/simfb2png.py" "$RING" "$out" --wait "${ISIM_SHOT_WAIT:-10}" > /dev/null || die "no frame in $RING"
+	echo "$out"
+}
+plist_bid() { python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$1/Info.plist"; }
+app_of() { # APP: the .app of an app dir's last build, or the .app itself
+	APP=${1%/}
+	if [ -f "$APP/Package.swift" ]; then
+		local a n=
+		for a in "$APP"/xtool/*.app "$W/devloop/build/$(basename "$(realpath "$APP")")"/xtool/*.app; do
+			if [ -f "$a/Info.plist" ] && { [ -z "$n" ] || [ "$a" -nt "$n" ]; }; then n=$a; fi
+		done
+		[ -n "$n" ] || die "$1: not built yet (isim install $1)"
+		APP=$n
+	fi
+	[ -f "$APP/Info.plist" ] || die "$1: not an .app or an app dir"
+}
+cmd_install() {
+	local src=${1:?usage: isim install APP-DIR|APP.app} rel rc=0
+	if [ -f "$src/Package.swift" ]; then
+		"$N/devloop.sh" build "$src" | tee /dev/stderr | grep '^==> built ' > /dev/null || die "build failed"
+	fi
+	app_of "$src"
+	ensure_up
+	rel=tmp/isim-install/$(printf '%(%Y%m%d-%H%M%S)T')-$$
+	mkdir -p "$DATA/$rel"
+	cp -a --reflink=auto "$APP" "$DATA/$rel/"
+	python3 "$N/openurl.py" "$DATA" install "$rel/${APP##*/}" || rc=$?
+	rm -rf "${DATA:?}/$rel"
+	rmdir "$DATA/tmp/isim-install" 2>/dev/null || true
+	[ $rc = 0 ] || die "install failed (see $DATA/var/log/x86sim-openurl.log, com.apple.mobile.installd.log)"
+}
+cmd_launch() {
+	local t=${1:?usage: isim launch BUNDLEID|APP} bid
+	if [ -e "$t" ]; then app_of "$t"; bid=$(plist_bid "$APP"); else bid=$t; fi
+	ensure_up
+	python3 "$N/openurl.py" "$DATA" launch "$bid"
+}
+cmd_dev() {
+	export ISIM_DEVICE=$DEV ISIM_BOOT_TIMEOUT=${ISIM_BOOT_TIMEOUT:-0}
+	case ${1:-} in
+	watch) grep -q 'devloop.sh watch' "$N/devloop.sh" || die "this devloop.sh has no watch yet (git pull)" ;;
+	build | check) exec "$N/devloop.sh" "$@" ;;
+	esac
+	case " $* " in *" --no-boot "*) ;; *) state; [ "$ST" = up ] || (cmd_boot) || exit 1 ;; esac
+	exec "$N/devloop.sh" "$@"
+}
+host_copy() {
+	if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy > /dev/null; then wl-copy > /dev/null 2>&1
+	elif [ -n "${DISPLAY:-}" ] && command -v xclip > /dev/null; then xclip -selection clipboard > /dev/null 2>&1
+	elif [ -n "${DISPLAY:-}" ] && command -v xsel > /dev/null; then xsel -bi
+	else die "no host clipboard (wl-copy, xclip or xsel in a graphical session)"; fi
+}
+host_paste() {
+	if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-paste > /dev/null; then wl-paste --no-newline
+	elif [ -n "${DISPLAY:-}" ] && command -v xclip > /dev/null; then xclip -o -selection clipboard
+	elif [ -n "${DISPLAY:-}" ] && command -v xsel > /dev/null; then xsel -bo
+	else die "no host clipboard (wl-paste, xclip or xsel in a graphical session)"; fi
+}
+cmd_pbpaste() {
+	need_up
+	if [ "${1:-}" = --host ]; then
+		python3 "$N/openurl.py" "$DATA" pbpaste | host_copy
+		echo "isim: the device's pasteboard is on the host clipboard" >&2
+	else
+		python3 "$N/openurl.py" "$DATA" pbpaste
+	fi
+}
+cmd_pbcopy() {
+	need_up
+	case ${1:-} in
+	--host) host_paste | python3 "$N/openurl.py" "$DATA" pbcopy ;;
+	"") python3 "$N/openurl.py" "$DATA" pbcopy ;;
+	*) printf %s "$*" | python3 "$N/openurl.py" "$DATA" pbcopy ;;
+	esac
+}
+cmd_suspend() {
+	if [ -n "$XDEV" ]; then exec xsim pause "$XDEV"; fi
+	local a
+	for a in "$@"; do
+		case $a in
+		--reclaim) export ISIM_RECLAIM=all ;;
+		--reclaim=*) export ISIM_RECLAIM=${a#--reclaim=} ;;
+		*) die "usage: isim suspend [--reclaim[=SIZE]]" ;;
+		esac
+	done
+	state
+	[ "$ST" != suspended ] || { echo "isim: $NAME is suspended"; return 0; }
+	[ "$ST" = up ] || [ "$ST" = booting ] || die "$NAME is $ST"
+	build suspend
+}
+cmd_resume() {
+	if [ -n "$XDEV" ]; then exec xsim resume "$XDEV"; fi
+	frozen || { echo "isim: $NAME is not suspended"; return 0; }
+	build resume
+}
+cmd_stop() {
+	if [ -n "$XDEV" ]; then exec xsim stop "$XDEV"; fi
+	state
+	case $ST in
+	down | none) echo "isim: $NAME is not running"; return 0 ;;
+	esac
+	build shutdown
+}
+
+# --- status
+# processes in the darlingserver's mount namespace: PN, PSS (kB), TICKS
+scan() {
+	PN=0 PSS=0 TICKS=0
+	local d
+	for d in /proc/[0-9]*; do
+		[ "$d/ns/mnt" -ef "/proc/$DS/ns/mnt" ] || continue
+		PN=$((PN + 1))
+		proc_use "$d"
+	done
+}
+proc_use() { # adds /proc/<pid>'s PSS and CPU ticks
+	local k v rest line
+	if [ -r "$1/smaps_rollup" ]; then
+		while read -r k v rest; do
+			[ "$k" != Pss: ] || { PSS=$((PSS + v)); break; }
+		done 2>/dev/null < "$1/smaps_rollup" || true
+	fi
+	read -r line 2>/dev/null < "$1/stat" || return 0
+	# shellcheck disable=SC2086 # the fields after "(comm) "
+	set -- ${line##*") "}
+	TICKS=$((TICKS + ${12} + ${13}))
+}
+ring_info() { # RW RH RSEQ RAGE (s): the ring's latest frame
+	RW= RSEQ=
+	ring
+	[ -r "$RING" ] || return 1
+	local latest
+	# shellcheck disable=SC2046
+	set -- $(od -An -tu4 -N28 "$RING") && [ "${1:-}" = 1380075091 ] || return 1
+	RSEQ=$(od -An -tu8 -j32 -N8 "$RING")
+	latest=$(od -An -tu4 -j40 -N4 "$RING")
+	# shellcheck disable=SC2046
+	set -- $(od -An -tu8 -j$((64 + 32 * latest + 8)) -N8 "$RING") $(od -An -tu4 -j$((64 + 32 * latest + 16)) -N8 "$RING")
+	RW=$2 RH=$3
+	now_ns
+	sec $((NS - $1))
+	RAGE=$SEC
+	RSEQ=${RSEQ// /}
+}
+cmd_status() {
+	local cpu= t0 t1 n0 tk0 pid bin
+	[ "${1:-}" != --cpu ] || cpu=1
+	state
+	local kind=native
+	[ -z "$XDEV" ] || kind="x86sim $XDEV"
+	if [ "$ST" = none ]; then echo "$NAME: no device at $DEV (isim boot makes one)"; return 0; fi
+	if [ "$ST" = down ]; then echo "$NAME: down ($kind, $DEV)"; return 0; fi
+	local line="$NAME: $ST ($kind, $DEV)"
+	if [ -z "$XDEV" ]; then
+		local f tf=
+		for f in "$W"/runs/boot-*.t0; do [ ! -e "$f" ] || tf=$f; done
+		if [ -n "$tf" ]; then
+			read -r t0 < "$tf"; ns "$t0"; t0=$NS
+			now_ns; sec $((NS - t0)); line+=", booted ${SEC} s ago"
+			[ ! -r "$W/run/frame.t" ] || { read -r t1 < "$W/run/frame.t"; ns "$t1"; sec $((NS - t0)); line+="; first frame ${SEC} s"; }
+			[ ! -r "$W/run/home.t" ] || { read -r t1 < "$W/run/home.t"; ns "$t1"; sec $((NS - t0)); line+=", home ${SEC} s"; }
+		fi
+	fi
+	echo "$line"
+	if find_ds; then
+		scan
+		line="  container: $PN processes, PSS $((PSS / 1024)) MB, CPU $((TICKS / 100)).$((TICKS % 100 / 10)) s"
+		if [ -n "$cpu" ]; then
+			n0=$PN tk0=$TICKS
+			now_ns; t0=$NS
+			sleep 1
+			scan
+			now_ns
+			line+=", now $(((TICKS - tk0) * 1000000000 / (NS - t0)))% of a core"
+		fi
+		echo "$line"
+	fi
+	if [ -z "$XDEV" ] && [ -r "$W/run/mtlvk.pid" ] && read -r pid bin < "$W/run/mtlvk.pid" && [ -e "/proc/$pid" ]; then
+		PSS=0 TICKS=0
+		proc_use "/proc/$pid"
+		echo "  mtlvk: pid $pid, PSS $((PSS / 1024)) MB, CPU $((TICKS / 100)) s"
+	fi
+	if ring_info; then echo "  frames: ${RW}x$RH, seq $RSEQ, last published $RAGE s ago ($RING)"; fi
+	[ "$ST" != suspended ] || echo "  suspended: isim resume"
+	[ -n "$XDEV" ] || { holder && echo "  holder: pid $HP" || true; }
+}
+
+# --- doctor
+FAILS=0
+ok() { echo "ok    $*"; }
+warn() { echo "warn  $*"; }
+fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
+cmd_doctor() {
+	local fix= du= a m p s v f icds= free mute
+	for a in "$@"; do
+		case $a in --fix) fix=1 ;; --du) du=1 ;; *) die "usage: isim doctor [--fix] [--du]" ;; esac
+	done
+	m=$(uname -m) p=$(getconf PAGESIZE)
+	case $m in
+	aarch64 | arm64) [ "$p" = 16384 ] && ok "host: $m, 16 KiB pages" || warn "host: $m, $p-byte pages (isim is tested on 16 KiB kernels)" ;;
+	*) warn "host: $m: native isim runs on aarch64 (here: x86sim devices, the viewer, cross-builds)" ;;
+	esac
+	if [ -n "$XDEV" ]; then
+		[ -x "${ISIM_X86SIM:-$XROOT/x86sim.AppImage}" ] && ok "device: x86sim $XDEV ($DEV)" || fail "device: x86sim $XDEV, but no ${ISIM_X86SIM:-$XROOT/x86sim.AppImage}"
+	else
+		[ -x "$TREE/isim/darling/bin/darling" ] && ok "darling: $TREE/isim/darling" || fail "darling: no install in $TREE (tools/native/build.sh darling install, or --cross aarch64 on a build host)"
+		[ -x "$W/bin/darling" ] && ok "holder script: $W/bin/darling" || fail "holder script: none (tools/native/build.sh holder)"
+		if holder; then ok "holder: pid $HP"; else ok "holder: not running (starts with the first boot)"; fi
+		unshare -r -m true 2>/dev/null && ok "user namespaces: allowed" || fail "user namespaces: off (sysctl kernel.unprivileged_userns_clone / user.max_user_namespaces)"
+		[ -d "$W/rt/System/Library/Caches/com.apple.dyld" ] && ok "runtime: $(readlink "$W/rt" || echo "$W/rt")" || fail "runtime: none at $W/rt (tools/native/build.sh launcher runtime, or ISIM_RT)"
+		s=$(ls "$W"/golden/*/meta.json 2>/dev/null | wc -l)
+		[ "$s" -gt 0 ] && ok "goldens: $s ($W/golden)" || warn "goldens: none: a new device's first boot is a cold one (tools/native/build.sh golden)"
+		if [ -f "$DEV/boot.sh" ]; then
+			v=$(ls "$DEV/LaunchDaemons" 2>/dev/null | wc -l)
+			[ -f "$DEV/LaunchDaemons/com.x86sim.openurl.plist" ] && ok "device: $DEV ($v jobs, with openurl)" || warn "device: $DEV has no openurl job: install / launch / dev / pb* need the dev or lean set"
+		else
+			ok "device: none yet at $DEV (isim boot makes one)"
+		fi
+		[ -x "$N/../../host/openurl/arm64/openurl" ] && ok "guest shims: host/*/arm64" || fail "guest shims: no host/openurl/arm64/openurl (tools/native/build.sh shims)"
+	fi
+	# Vulkan
+	for f in ${VK_DRIVER_FILES:-${VK_ICD_FILENAMES:-}} /usr/share/vulkan/icd.d/*.json /etc/vulkan/icd.d/*.json \
+		/usr/local/share/vulkan/icd.d/*.json "${XDG_DATA_HOME:-$HOME/.local/share}"/vulkan/icd.d/*.json; do
+		if [ -f "$f" ]; then icds+=" ${f##*/}"; fi
+	done
+	[ -n "$icds" ] && ok "vulkan ICDs:$icds" || fail "vulkan: no ICD (Mesa's Vulkan drivers: vulkan-asahi / mesa-vulkan-drivers)"
+	if command -v vulkaninfo > /dev/null; then
+		v=$(timeout 15 vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*\(deviceName\|driverName\)[[:space:]]*= \(.*\)/\2/p' | paste -sd' ' -)
+		case $v in
+		"") fail "vulkan: vulkaninfo finds no device" ;;
+		*[Hh]oneykrisp* | *[Aa]sahi*) ok "vulkan devices: $v" ;;
+		*) case $m in aarch64 | arm64) warn "vulkan devices: $v (no Honeykrisp: Metal runs on the CPU or not at all)" ;; *) ok "vulkan devices: $v" ;; esac ;;
+		esac
+	else
+		warn "vulkan: no vulkaninfo to list the devices"
+	fi
+	ls /dev/dri/renderD* > /dev/null 2>&1 && ok "render nodes: $(cd /dev/dri && echo renderD*)" || warn "render nodes: none in /dev/dri"
+	f=${ISIM_MTLVK_BIN:-$N/../../linux/mtlvk/target/release/mtlvk}
+	[ -x "$f" ] && ok "mtlvk: $f" || warn "mtlvk: not built (tools/native/build.sh mtlvk; needed by ISIM_METAL devices)"
+	f=${ISIM_VIEW_BIN:-$N/view/target/release/isim-view}
+	[ -x "$f" ] || f=$(command -v isim-view || echo "$W/bin/isim-view")
+	[ -x "$f" ] && ok "isim-view: $f" || warn "isim-view: not built (tools/native/build.sh viewer)"
+	[ -n "${WAYLAND_DISPLAY:-}" ] && ok "wayland: $WAYLAND_DISPLAY" || warn "wayland: no WAYLAND_DISPLAY here (isim view needs a session)"
+	# audio: every sink at 0 % and muted (a lab rule: nothing may play sound)
+	if command -v pactl > /dev/null && pactl info > /dev/null 2>&1; then
+		local bad=0 n=0
+		for s in $(pactl list short sinks | cut -f2); do
+			n=$((n + 1))
+			v=$(pactl get-sink-volume "$s" | sed -n '1s/.* \([0-9]*\)%.*/\1/p')
+			case "$(pactl get-sink-mute "$s")" in *yes) mute=yes ;; *) mute=no ;; esac
+			if [ "$mute" = yes ] && [ "${v:-1}" = 0 ]; then continue; fi
+			if [ -n "$fix" ]; then
+				pactl set-sink-volume "$s" 0% && pactl set-sink-mute "$s" 1 && warn "audio: muted $s (was ${v}%, mute $mute)" && continue
+			fi
+			fail "audio: $s is at ${v}% (mute $mute): isim doctor --fix sets it to 0 % and muted"
+			bad=1
+		done
+		[ "$bad" = 1 ] || ok "audio: $n sink(s), all 0 % and muted"
+	elif command -v wpctl > /dev/null; then
+		v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)
+		case $v in
+		"") ok "audio: no sink" ;;
+		*"0.00 [MUTED]"*) ok "audio: default sink $v" ;;
+		*) if [ -n "$fix" ]; then wpctl set-volume @DEFAULT_AUDIO_SINK@ 0 && wpctl set-mute @DEFAULT_AUDIO_SINK@ 1 && warn "audio: muted the default sink (was $v)"
+			else fail "audio: default sink $v: isim doctor --fix sets it to 0 and muted"; fi ;;
+		esac
+	else
+		ok "audio: no audio server"
+	fi
+	# disk
+	f=$W
+	while [ ! -e "$f" ]; do f=${f%/*}; f=${f:-/}; done
+	free=$(df -Pk "$f" | awk 'NR==2{print $4}')
+	if [ "$free" -lt $((5 * 1024 * 1024)) ]; then fail "disk: $((free / 1024)) MB free under $W (needs 5 GB)"
+	else ok "disk: $((free / 1024 / 1024)) GB free under $W"; fi
+	[ -z "$du" ] || ok "work dir: $(du -sxh "$W" 2>/dev/null | cut -f1) in $W"
+	# suspend / resume, the dev loop
+	[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/systemd/private" ] && ok "systemd --user: running (suspend / resume)" ||
+		warn "systemd --user: not running: boots are not in a slice, so no suspend / resume"
+	if [ -f "${ISIM_TC:-$W/toolchain}/env.sh" ]; then ok "toolchain: ${ISIM_TC:-$W/toolchain} (isim dev builds here)"
+	elif [ -n "${ISIM_BUILD_HOST:-}" ]; then ok "toolchain: builds on $ISIM_BUILD_HOST (ISIM_BUILD_HOST)"
+	else warn "toolchain: none (tools/native/toolchain.sh), and no ISIM_BUILD_HOST: isim dev cannot build"; fi
+	[ "$FAILS" = 0 ] || { echo "$FAILS problem(s)"; return 1; }
+}
+
+case $CMD in
+boot | view | shot | install | launch | dev | pbpaste | pbcopy | suspend | resume | stop | status | doctor) "cmd_$CMD" "$@" ;;
+*) die "unknown command $CMD (isim help)" ;;
+esac

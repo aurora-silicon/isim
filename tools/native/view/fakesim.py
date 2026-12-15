@@ -10,11 +10,15 @@ Creates <dev>/simfb.ring (a version-2 simfb ring, docs/protocols/SIMFB.md) and s
   * `rotate left|right` / `orientation <name>` write <dev>/data/orientation as simhid does;
   * a static screen republishes its latest slot (header seq and slot time only) at most once a second, and only
     while a reader keeps want_ns ahead, like simfb;
-  * --animate HZ publishes a new frame HZ times a second (a moving bar) for a busy-screen measurement.
+  * --animate HZ publishes a new frame HZ times a second (a moving bar) for a busy-screen measurement;
+  * --openurl answers <dev>/data/tmp/x86sim-openurl the way host/openurl does (tools/native/openurl.py, devloop.sh):
+    `install <rel>` copies the .app into data/Containers/Bundle/Application, `req` takes launch (paints a new
+    colour), pasteboard get/set/count and answers anything else as unknown, in data/var/log/x86sim-openurl.log;
+  * --home-log writes backboardd's "Dismissing boot logo" line once the ring is up (build.sh home waits for it).
 
-Usage: fakesim.py DEV [--size WxH] [--scale S] [--animate HZ]
+Usage: fakesim.py DEV [--size WxH] [--scale S] [--animate HZ] [--openurl] [--home-log]
 """
-import argparse, ctypes, mmap, os, platform, select, socket, struct, sys, time
+import argparse, ctypes, json, mmap, os, platform, plistlib, select, shutil, socket, struct, sys, time, uuid
 
 MAGIC = 0x52424653  # 'SFBR' little-endian
 HDR = 4096
@@ -109,12 +113,69 @@ class Ring:
 ROT = ["portrait", "landscapeLeft", "portraitUpsideDown", "landscapeRight"]
 
 
+class OpenUrl:
+    """host/openurl's queue: one request file at a time, answers appended to its log"""
+    def __init__(self, data, on_launch):
+        self.data, self.on_launch, self.pb, self.count = data, on_launch, "", 0
+        self.q = os.path.join(data, "tmp/x86sim-openurl")
+        os.makedirs(os.path.join(data, "tmp"), exist_ok=True)
+        os.makedirs(os.path.join(data, "var/log"), exist_ok=True)
+        self.log = os.path.join(data, "var/log/x86sim-openurl.log")
+
+    def answer(self, line):
+        with open(self.log, "a") as f:
+            f.write(line + "\n")
+
+    def req(self, q):
+        c = q.get("cmd")
+        if c == "launch":
+            self.on_launch()
+            return {"ok": True, "bundle": q.get("bundle"), "pid": 4242}
+        if c == "pasteboard":
+            a = q.get("action")
+            if a == "set":
+                self.pb, self.count = q.get("string", ""), self.count + 1
+            elif a not in ("get", "count"):
+                return {"ok": False, "error": "pasteboard: get, set or count"}
+            r = {"ok": True, "changeCount": self.count}
+            if a != "count":
+                r["string"] = self.pb
+            return r
+        return {"ok": False, "error": "unknown command %s" % c}
+
+    def poll(self):
+        try:
+            lines = open(self.q).read().splitlines()
+            os.unlink(self.q)
+        except FileNotFoundError:
+            return
+        for l in lines:
+            p = l.split(" ", 2)
+            if p[0] == "req" and len(p) == 3:
+                self.answer("result %s %s" % (p[1], json.dumps(self.req(json.loads(p[2])))))
+            elif p[0] == "install" and len(p) >= 2:
+                rel = l[len("install "):]
+                src = os.path.join(self.data, rel)
+                try:
+                    bid = plistlib.load(open(os.path.join(src, "Info.plist"), "rb"))["CFBundleIdentifier"]
+                    dst = os.path.join(self.data, "Containers/Bundle/Application", str(uuid.uuid4()).upper())
+                    os.makedirs(dst)
+                    shutil.copytree(src, os.path.join(dst, os.path.basename(src)), symlinks=True)
+                    self.answer("install %s (%s): ok" % (rel, bid))
+                except Exception as e:
+                    self.answer("install %s (?): failed: %s" % (rel, e))
+            elif p[0] == "uninstall" and len(p) >= 2:
+                self.answer("uninstall %s: ok" % p[1])
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("dev")
     ap.add_argument("--size", default="1206x2622")
     ap.add_argument("--scale", type=float, default=3.0)
     ap.add_argument("--animate", type=float, default=0.0)
+    ap.add_argument("--openurl", action="store_true")
+    ap.add_argument("--home-log", action="store_true")
     a = ap.parse_args()
     w, h = map(int, a.size.split("x"))
     data = os.path.join(a.dev, "data")
@@ -127,6 +188,18 @@ def main():
     ci = 0
     ring.paint(0, COLORS[0])
     ring.publish(0)
+    if a.home_log:
+        os.makedirs(os.path.join(data, "var/log"), exist_ok=True)
+        with open(os.path.join(data, "var/log/com.apple.backboardd.log"), "a") as f:
+            f.write("fakesim: Dismissing boot logo\n")
+    state = {"ci": 0}
+
+    def launched():
+        state["ci"] = (state["ci"] + 1) % len(COLORS)
+        slot = ring.free_slot()
+        ring.paint(slot, COLORS[state["ci"]])
+        ring.publish(slot)
+    ou = OpenUrl(data, launched) if a.openurl else None
     log = open(os.path.join(a.dev, "fakesim.log"), "a", buffering=1)
     sp = os.path.join(data, "simhid.sock")
     try:
@@ -149,7 +222,11 @@ def main():
             timeout = max(0.0, next_anim - now)
         else:
             timeout = max(0.0, last_pub + 1.0 - now)
+        if ou:
+            timeout = min(timeout, 0.02)
         r, _, _ = select.select([srv] + list(clients), [], [], timeout)
+        if ou:
+            ou.poll()
         for s in r:
             if s is srv:
                 c, _ = srv.accept()
