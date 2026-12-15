@@ -50,13 +50,13 @@ launchd_sim's bootstrap plist):
 | # | Symptom | Cause | Fix |
 |---|---|---|---|
 | 1 | "Library not loaded: /usr/lib/libSystem.B.dylib … incompatible platform" | dyld_sim silently skipped the shared cache. Its `F_ADDFILESIGS_RETURN` / `_FOR_DYLD_SIM` fcntl must report coverage up to the cache's code signature, which darlingserver can't parse | The isim-darling-xnu fork answers `F_ADDFILESIGS*` itself and covers the file up to its signature blob |
-| 2 | SIGSEGV in dyld_sim right after `mrs Xt, TPIDRRO_EL0` | On Linux that register reads 0, but Darwin keeps its TSD base there | dyld patch 0001: dyld's mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Darwin TSD reads become `mrs tpidr_el0; ldr <native slot>`, lone reads become a UDF trap that is emulated, and CPU-number reads become rseq loads |
-| 3 | Every sim process spent 0.5 s starting | 95% of samples were in `simScanSites`, which scanned the 1.5 GB of cache text in every process | dyld patch 0002: sites are recorded per mapping in `/private/var/db/dyld/isim-tsd/<cacheUUID>-<fileoff>-<size>` and checked, not rescanned. Only pages that hold a site are made writable. The key includes the size because dyld_sim also maps 0x4000-byte probes at offset 0 |
-| 4 | dyld_sim TSD reads still trapped | dyld_sim masks with `and x8, x8, #0xfffffffffff8` (imms 44), not `#~7` | dyld patch 0003 accepts N=1, immr=61, imms 44..60 |
-| 5 | launchd_sim SIGTRAP: "BUG IN LIBDISPATCH: QoS Maintenance support required" | Upstream Darling's `bsdthread_register` reports no workqueue features. Darling's own libdispatch has that check removed, but Apple's sim libdispatch does not | The forks' `isim` branches: workqueue features plus XNU-style async kevent workqueues for "foreign libSystem" processes (`darling_foreign_libsystem()`), and about 180 other runtime fixes from x86Sim. Their x86_64-only parts build for aarch64 with xnu patch 0001 |
-| 6 | darlingserver abort after "simhost: sent service port" | `bank.c:1093` asserts `ba_thread_group != NULL`, but Darling has no thread groups | darlingserver patch 0002 |
-| 7 | backboardd showed no frames: "failed to query region 0xffff3c08c000 … Failed to decode shmem" | `dtape_region_lookup` cut user addresses off at the x86 limit 0x800000000000, but arm64 Linux user VAs reach 2^48 | darlingserver patch 0003 (`DTAPE_USER_VA_END`, also used for `map->max_offset`) |
-| 8 | SpringBoard SIGTRAP every ~23 s | sqlite checks each FTS tokenizer pointer with `mincore(ptr, 8)` and runs `brk #1` on failure. A 4 KiB-aligned mincore gets EINVAL on 16 KiB pages | xnu patch 0002 aligns to `vm_page_size` and retries at 16K/64K |
+| 2 | SIGSEGV in dyld_sim right after `mrs Xt, TPIDRRO_EL0` | On Linux that register reads 0, but Darwin keeps its TSD base there | dyld 5a19fd7a: dyld's mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Darwin TSD reads become `mrs tpidr_el0; ldr <native slot>`, lone reads become a UDF trap that is emulated, and CPU-number reads become rseq loads |
+| 3 | Every sim process spent 0.5 s starting | 95% of samples were in `simScanSites`, which scanned the 1.5 GB of cache text in every process | dyld 67b222b9: sites are recorded per mapping in `/private/var/db/dyld/isim-tsd/<cacheUUID>-<fileoff>-<size>` and checked, not rescanned. Only pages that hold a site are made writable. The key includes the size because dyld_sim also maps 0x4000-byte probes at offset 0 |
+| 4 | dyld_sim TSD reads still trapped | dyld_sim masks with `and x8, x8, #0xfffffffffff8` (imms 44), not `#~7` | dyld 7d37250c accepts N=1, immr=61, imms 44..60 |
+| 5 | launchd_sim SIGTRAP: "BUG IN LIBDISPATCH: QoS Maintenance support required" | Upstream Darling's `bsdthread_register` reports no workqueue features. Darling's own libdispatch has that check removed, but Apple's sim libdispatch does not | The forks' `isim` branches: workqueue features plus XNU-style async kevent workqueues for "foreign libSystem" processes (`darling_foreign_libsystem()`), and about 180 other runtime fixes from x86Sim. Their x86_64-only parts build for aarch64 with xnu 5f8563d9 |
+| 6 | darlingserver abort after "simhost: sent service port" | `bank.c:1093` asserts `ba_thread_group != NULL`, but Darling has no thread groups | darlingserver ad949be |
+| 7 | backboardd showed no frames: "failed to query region 0xffff3c08c000 … Failed to decode shmem" | `dtape_region_lookup` cut user addresses off at the x86 limit 0x800000000000, but arm64 Linux user VAs reach 2^48 | darlingserver 0503cda (`DTAPE_USER_VA_END`, also used for `map->max_offset`) |
+| 8 | SpringBoard SIGTRAP every ~23 s | sqlite checks each FTS tokenizer pointer with `mincore(ptr, 8)` and runs `brk #1` on failure. A 4 KiB-aligned mincore gets EINVAL on 16 KiB pages | xnu 17610576 aligns to `vm_page_size` and retries at 16K/64K |
 | 9 | The boot overlay stayed up for ~2.5 min ("Accessibility ready in 52 s") | libAccessibility checks `geteuid() == 0`, and Darling returns euid 0. That sent backboardd's main thread into an AX IPC to its own blocked AX server, which then timed out | simshim (be2fc96f): a dyld interpose of `geteuid` returns 501 for callers inside libAccessibility's `__TEXT` and for fileproviderd. It replaces the JIT's `h_geteuid` hook |
 | 10 | Shims made raw `svc` calls with x86_64 Linux syscall numbers | Under the JIT the host was x86_64 | `host: map Linux syscall numbers to arm64` (8f78e4b3): a runtime probe picks the arm64 numbers (gettid, memfd_create, ftruncate, …) in simfb, openurl, fseventsd, bluetoothsim and simshim_net |
 
@@ -66,14 +66,17 @@ Darwin arm64 already uses 16 KiB pages, but a few places assumed 4 KiB pages fro
 
 | Where | Fix |
 |---|---|
-| darlingserver: guest memfd imports (syscall 599, zero-copy Metal buffers), region compare at 4 KiB offsets, frozen-copy copyout over 4 KiB-multiple destinations | darlingserver patch 0004 rounds by the host page |
-| `hw.pagesize` sysctl was hard-coded to 4096 (getpagesize()/sysconf in guests) | xnu patch 0003 answers `vm_page_size` |
-| `mincore` alignment | xnu patch 0002 |
+| darlingserver: guest memfd imports (syscall 599, zero-copy Metal buffers), region compare at 4 KiB offsets, frozen-copy copyout over 4 KiB-multiple destinations | darlingserver ca43a6fe rounds by the host page |
+| `hw.pagesize` sysctl was hard-coded to 4096 (getpagesize()/sysconf in guests) | xnu 2f095ad5 answers `vm_page_size` |
+| `mincore` alignment | xnu 17610576 |
 | mtlvk host-pointer import: Honeykrisp's `minImportedHostPointerAlignment` is 0x4000, so 4 KiB-multiple buffers were mirrored | mtlvk (319a4541) takes the page size from sysconf and maps and imports by max(page, import alignment) when the memfd covers it |
 | simfb ring slots: the `MADV_REMOVE` trim got EINVAL | simfb (7abb15af) trims inward to whole host pages, learning the granule on EINVAL |
 | 4 KiB-aligned `mprotect` in the simshim, metalhostd and vkmtl code patches | 38bc2244: `shim_patch_bytes` does a host-page mprotect, then write, then R-X, then `sys_icache_invalidate` |
 
-The Darling patches are in `tools/native/patches/` (README there) until they land on the forks' `isim` branches.
+These Darling fixes are on the forks' `isim-native` branches. The isim-darling `isim-native` commit that
+`external/darling` pins also pins those branches (docs/REPOS.md lists the SHAs), so a plain submodule update gets
+them all. isim-darling 9f29f870 builds `sourcekitdInProc` only when the toolchain has an x86_64 slice, which an
+aarch64 configure needs.
 
 ## Rootless Darling
 
@@ -184,7 +187,7 @@ tools/native/build.sh measure shutdown
 
 | Step | What it does |
 |---|---|
-| `fetch` | `external/darling` (aurora-silicon/isim-darling, branch `isim`) through build/submodules.sh, then `git am` of tools/native/patches. Patches already applied are skipped |
+| `fetch` | `external/darling` (aurora-silicon/isim-darling, branch `isim-native`) and its submodules at the pinned commits, through build/submodules.sh |
 | `darling` | configure once with the m3 flags (build/darling-options.sh, `-DCMAKE_INSTALL_PREFIX=/opt/isim/darling -DENABLE_METAL=OFF -fno-objc-constant-literals`, RelWithDebInfo, clang), then `nice ninja` |
 | `install` | `DESTDIR=$ISIM_WORK/dinst ninja install` plus `private/var/{tmp,log}` |
 | `holder` | writes `$ISIM_WORK/bin/darling` (darling-holder.sh with this work dir) and starts the holder |
@@ -196,10 +199,14 @@ tools/native/build.sh measure shutdown
 | `home` | waits for backboardd's "Dismissing boot logo" and prints the time since boot |
 | `screenshot`, `measure`, `shutdown` | simfb2png.py on the ring; measure.py inside the holder's namespaces (PSS/RSS/CPU of mldr and darlingserver); stop the container and mtlvk |
 
-For iterating on an already built setup, use `tools/native/devloop.sh [--shims] [--mtlvk] [--no-device] [--keep]
+To boot and measure an already built setup, use `tools/native/run.sh [--shims] [--mtlvk] [--no-device] [--keep]
 [SECONDS...]`. It runs `shutdown`, optional rebuilds, `device` (left out with `--no-device` for a warm boot), `boot`
 and `home`, takes screenshots at home+SECONDS (default 0 3 10), then runs `measure` and `shutdown`. The log and
 screenshots go to `$ISIM_WORK/runs/<timestamp>/`.
+
+`tools/native/devloop.sh` is reserved for the app loop: install, launch, tap and screenshot, using the openurl
+queue and simhid taps. TODO: copy it from m3 (`/var/tmp/isim/work/devloop.sh`) once that Mac is free, drop its
+`prep` step (the `dev` job set covers it), and have it call run.sh to boot when the device isn't up.
 
 mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, SpringBoard and what they need), `sbp`
 (sb + PosterBoard), and `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch). A

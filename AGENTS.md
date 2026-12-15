@@ -14,9 +14,9 @@ change anything on the native path. In short:
 - **Loader:** Darling's own arm64 dyld (`useSimulatorDyld`) execs the runtime's `usr/lib/dyld_sim` with
   `DYLD_ROOT_PATH` set to the runtime root. dyld_sim maps `dyld_sim_shared_cache_arm64*`. The cache links the host's,
   meaning Darling's, `libsystem_{kernel,platform,pthread}` through the `libsystem_sim_*_host` dylibs.
-- **Darling patches that make that work** live in the `isim` branches of the aurora-silicon Darling forks
-  (`external/darling` = aurora-silicon/isim-darling, branch `isim`). Not yet upstreamed patches are kept as series
-  under `tools/native/patches/` and applied by `tools/native/build.sh`. They cover TSD-read rewriting in dyld_sim,
+- **Darling patches that make that work** live in the `isim-native` branches of the aurora-silicon Darling forks
+  (`external/darling` = aurora-silicon/isim-darling, branch `isim-native`, which pins the forks' `isim-native`
+  branches: the `isim` branches plus the arm64 / 16 KiB fixes). They cover TSD-read rewriting in dyld_sim,
   per-cache-UUID site records, F_ADDFILESIGS coverage, and 16 KiB page fixes.
 - **Rootless:** no setuid `bin/darling`. A holder process owns an unprivileged user and mount namespace with the
   Darling install bind-mounted at its prefix (`tools/native/darling-holder.sh`).
@@ -129,8 +129,8 @@ Paths are relative to `tools/launcher/core/src` (written "core/") unless they st
 | Hub, web page | `tools/launcher/web` (Dioxus → wasm; API types in `web/hubapi`), built by `build/web.sh` into core/`share/dist` | UI only. Follow `.claude/skills/hub-ui` |
 | Guest-side code | `host/<name>/` (simshim, simfb, indigohid, simhid, openurl, metalhostd+vkmtl, iosurfaced, simax, simnet, simaudio, simbridge, simhost, ...) | Mach-O that runs in the simulator or in Darling. Binaries are committed under `host/<name>/arm64*/` and are only ever made by `build/mac-build-arm64-shims.sh` (simhost: `mac-build-simhost.sh`, diag: `mac-build-diag.sh`). These scripts **run on Linux** despite their names (`build/mac-env.sh` → `linux-env.sh`). Never commit a hand-built binary |
 | Native Linux pieces | `linux/mtlvk` (Metal command server, `make mtlvk`, built for the host arch); x86_64 only: `linux/arm64jit` (libarm64jit, a64hugecopy; `install.sh`) | GPU host process; the JIT exists only on x86_64 hosts |
-| Native arm64 setup | `tools/native/` (`build.sh` end to end, `darling-holder.sh`, `mkdev.py`, `patches/`) and `docs/NATIVE.md` | Everything an aarch64 host needs that x86Sim's x86_64 path does not |
-| Submodules | `external/darling` (aurora-silicon/isim-darling, branch `isim`), `external/metal2vulkan`, and on x86_64 only `external/dynarmic` | A fix to their code goes into the fork (docs/REPOS.md has the push order). Example: a Metal translation or command-ordering fix belongs in metal2vulkan's runtime, not as a workaround in `linux/mtlvk` |
+| Native arm64 setup | `tools/native/` (`build.sh` end to end, `darling-holder.sh`, `mkdev.py`, `run.sh`, `debug/`) and `docs/NATIVE.md` | Everything an aarch64 host needs that x86Sim's x86_64 path does not |
+| Submodules | `external/darling` (aurora-silicon/isim-darling, branch `isim-native`), `external/metal2vulkan`, and on x86_64 only `external/dynarmic` | A fix to their code goes into the fork (docs/REPOS.md has the push order). Example: a Metal translation or command-ordering fix belongs in metal2vulkan's runtime, not as a workaround in `linux/mtlvk` |
 | Configuration | `cli/lib/config.sh` (the one implementation) → core/`config.rs` (`config::get`, `load`, `apply`) | Every `X86SIM_*` setting. Rust never re-implements the defaults |
 | Build scripts | `build/` (`linux-env.sh`, `linux-swiftc.sh`, `linux-metal.sh`, `linux-bin/`, `sdk/`, `release/`), `Makefile` | Everything builds on Linux (rule 1) |
 | Tests | Rust unit tests in core (`cargo test -p x86sim-core` in tools/launcher); `tests/cli` (offline CLI checks), `tests/ax`, `tests/dev`, `tests/mcp`, `tests/pool` (e2e through MCP/CLI), `tests/apps` (app regression), `tests/hub-web` (`run.mjs`, `a11y.mjs`), `tests/metal`, `tests/arm64` | Add a check next to the code it covers |

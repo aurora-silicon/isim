@@ -3,7 +3,7 @@
 # Runs on an Apple-silicon Mac running Linux (aarch64, 16 KiB pages); no root, no JIT, no system-wide install.
 #
 # usage: tools/native/build.sh [STEP...]       default: fetch darling install holder mtlvk launcher runtime device
-#   fetch        external/darling (isim-darling, branch isim) and its submodules, then tools/native/patches/ on top
+#   fetch        external/darling (isim-darling, branch isim-native) and its submodules at the pinned commits
 #   darling      configure (once) and build Darling in $ISIM_WORK/build (prefix /opt/isim/darling)
 #   install      DESTDIR install into $ISIM_WORK/dinst (the holder mounts dinst/opt at /opt)
 #   holder       $ISIM_WORK/bin/darling: rootless Darling (tools/native/darling-holder.sh)
@@ -53,36 +53,17 @@ die() { echo "build.sh: $*" >&2; exit 1; }
 case $(uname -m) in aarch64|arm64) ;; *) [ -n "${ISIM_ANY_ARCH:-}" ] || die "native isim runs on aarch64 hosts (ISIM_ANY_ARCH=1 to go on anyway)" ;; esac
 
 # --- fetch -----------------------------------------------------------------------------------------------------
-# apply_series <checkout> <patch dir>: git am each patch whose subject is not in the checkout's history yet
-apply_series() {
-	local repo=$1 dir=$2 p subj
-	for p in "$dir"/*.patch; do
-		[ -e "$p" ] || continue
-		subj=$(git mailinfo /dev/null /dev/null < "$p" | sed -n 's/^Subject: //p')
-		if git -C "$repo" log --format=%s -n 200 | grep -qxF -- "$subj"; then
-			echo "   $(basename "$p"): already in $(basename "$repo")"
-			continue
-		fi
-		git -C "$repo" -c user.name="${GIT_AUTHOR_NAME:-isim}" -c user.email="${GIT_AUTHOR_EMAIL:-isim@localhost}" \
-			am -q --3way --keep-cr "$p" || die "$p does not apply in $repo (git -C $repo am --abort)"
-		echo "   $(basename "$p"): applied"
-	done
-}
-
+# The native fixes are on the forks' isim-native branches; this repo's external/darling gitlink pins an isim-darling
+# isim-native commit, which pins dyld, darlingserver and xnu (docs/REPOS.md lists the SHAs). A plain submodule update
+# is all it takes.
 do_fetch() {
-	step "fetch: external/darling"
+	step "fetch: external/darling (isim-darling isim-native) and its submodules"
 	git -C "$X" submodule sync external/darling >/dev/null
 	"$X/build/submodules.sh" external/darling
-	local D=$X/external/darling
-	step "fetch: native patches"
-	# Patches only ever stack on a submodule's checked-out commit: the first run leaves each fork detached at
-	# isim + series, and a rerun skips what is there. `git submodule update` resets them to the gitlinks.
-	# The patches are for one Darling revision (the gitlink of this repo): a short subject match keeps a rerun safe
-	# after a submodule moved on, as long as it moved on with them.
-	apply_series "$D" "$N/patches/darling"
-	apply_series "$D/src/external/darlingserver" "$N/patches/darlingserver"
-	apply_series "$D/src/external/xnu" "$N/patches/xnu"
-	apply_series "$D/src/external/dyld" "$N/patches/dyld"
+	local D=$X/external/darling s
+	for s in . src/external/dyld src/external/darlingserver src/external/xnu; do
+		echo "   ${s#src/external/}: $(git -C "$D/$s" log -1 --format='%h %s')"
+	done
 }
 
 # --- darling ---------------------------------------------------------------------------------------------------
@@ -259,7 +240,7 @@ do_measure() {
 	nsenter --preserve-credentials -t "$p" -U -m -- python3 "$N/measure.py" "${ISIM_MEASURE_SECS:-10}"
 }
 do_shutdown() {
-	# nothing running is fine (devloop.sh starts with a shutdown)
+	# nothing running is fine (run.sh starts with a shutdown)
 	"$W/bin/darling" shutdown || true
 	stop_mtlvk
 }

@@ -1,10 +1,10 @@
 #!/bin/bash
-# isim native: one development iteration on an already built setup (tools/native/build.sh has run once).
+# isim native: boot and measure an already built setup (tools/native/build.sh has run once).
 # Stops the device, optionally rebuilds the guest shims and/or mtlvk, recreates the device, boots it, prints the
 # times to first frame and to the home screen, takes screenshots at home+N s, measures the container and stops it.
 # Output (log, screenshots) goes to $ISIM_WORK/runs/<timestamp>/.
 #
-# usage: tools/native/devloop.sh [--shims] [--mtlvk] [--no-device] [--keep] [SECONDS...]
+# usage: tools/native/run.sh [--shims] [--mtlvk] [--no-device] [--keep] [SECONDS...]
 #   --shims      rebuild host/<name>/arm64 first (after changing host/)
 #   --mtlvk      rebuild linux/mtlvk first (after changing linux/mtlvk)
 #   --no-device  boot the existing device as it is (a warm boot) instead of recreating it (a first boot)
@@ -31,8 +31,8 @@ done
 [ ${#shots[@]} -gt 0 ] || shots=(0 3 10)
 run=$W/runs/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$run"
-exec > >(tee "$run/devloop.log") 2>&1
-echo "devloop: $run"
+exec > >(tee "$run/run.log") 2>&1
+echo "run: $run"
 "$N/build.sh" shutdown "${pre[@]}" $mk boot home
 th=$(cat "$W/run/home.t")
 for s in "${shots[@]}"; do
@@ -47,4 +47,4 @@ EOF
 done
 "$N/build.sh" measure
 [ -n "$keep" ] || "$N/build.sh" shutdown
-echo "devloop: done, log $run/devloop.log"
+echo "run: done, log $run/run.log"
