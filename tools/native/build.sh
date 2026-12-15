@@ -425,8 +425,16 @@ do_boot() {
 	"$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
-	local ring_t=
+	local ring_t= rt fw
 	if [ -r "$DEV/sim.env" ]; then
+		# CoreSpotlight loads localized strings by absolute host path. Without them the
+		# first typed character in Spotlight creates a nil suggestion and aborts.
+		rt=$(sed -n 's|^SIMULATOR_ROOT=||p' "$DEV/sim.env")
+		fw=${DPREFIX:-$W/dprefix}/System/Library/Frameworks/CoreSpotlight.framework
+		if [ -n "$rt" ] && { [ -L "$fw" ] || [ ! -e "$fw" ]; }; then
+			mkdir -p "${fw%/*}"
+			ln -sfnT "$rt/System/Library/Frameworks/CoreSpotlight.framework" "$fw"
+		fi
 		ring_t=$(sed -n 's|^SIMFB_RING=||p' "$DEV/sim.env" | head -1)
 		ring_t=${ring_t#/Volumes/SystemRoot}
 	fi

@@ -294,7 +294,9 @@ whole 2.1 GB cache resident.
 With the `sbp` set and Metal through mtlvk, a device's first boot takes 42–45 s to reach home, and icons fill in
 10–15 s after that. A warm boot of the same device reaches home in 10.0 s with everything drawn by home+1 s.
 docs/native/GOLDEN.md describes seeding new devices from a golden device so that a first boot behaves like a warm
-one. Spotlight runs normally. Setting `ISIM_PARK=Spotlight.app` prevents its initializers from running
+one. The `lean` and `dev` sets include the Spotlight index and query services on demand. At boot,
+Darling's prefix links CoreSpotlight to the selected runtime so search suggestions can load localized strings.
+Setting `ISIM_PARK=Spotlight.app` prevents its initializers from running
 and leaves Search unresponsive. The static poster option parks only the wallpaper extension once a snapshot exists.
 MTLCompilerService (Metal's compiler: `newLibraryWithSource`, function specialization, one service instance per
 Metal client) exits after 30 s idle: this simulator build compiles out Apple's own idle timer, so every poster

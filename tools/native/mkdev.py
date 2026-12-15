@@ -55,7 +55,8 @@ SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd"
 APP_ONDEMAND = ["assetsd", "WebBookmarks.webbookmarksd", "accountsd", "financed", "passd", "calaccessd", "contactsd",
                 "healthd", "healthappd", "identityservicesd", "medialibraryd", "locationd", "geod", "Maps.mapssyncd",
                 "FileProvider", "DesktopServicesHelper", "nanoregistryd", "navd",
-                "chronod", "weatherd", "newsd", "biomed", "siriactionsd"]
+                "chronod", "weatherd", "newsd", "biomed", "siriactionsd",
+                "searchd", "corespotlightservice", "assistant_cdmd"]
 # dev: sbp + app install (installcoordinationd, on demand) + app-backing on-demand daemons + isim openurl host job
 DEV = SB + ["PosterBoard", "installcoordinationd"] + APP_ONDEMAND + ["com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",

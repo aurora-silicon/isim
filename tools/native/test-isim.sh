@@ -16,6 +16,7 @@ T=$(mktemp -d "${TMPDIR:-/tmp}/isim-test.XXXXXX")
 W=$T/work
 DEVN=isimtest$$
 export ISIM_WORK=$W ISIM_ANY_ARCH=1 ISIM_DEVICE=$W/devices/$DEVN
+export DPREFIX=$W/dprefix
 unset ISIM_SCOPE
 I=$N/isim
 fails=0
@@ -77,6 +78,10 @@ esac
 EOF
 chmod +x "$D/darling"
 echo "#!/bin/sh" > "$ISIM_DEVICE/boot.sh"
+echo "SIMULATOR_ROOT=/Volumes/SystemRoot/fake runtime" > "$ISIM_DEVICE/sim.env"
+fw=System/Library/Frameworks/CoreSpotlight.framework
+mkdir -p "$DPREFIX/${fw%/*}"
+ln -s /old/runtime/"$fw" "$DPREFIX/$fw"
 touch "$ISIM_DEVICE/LaunchDaemons/com.x86sim.openurl.plist"
 mkdir -p "$T/Hello.app"
 python3 -c 'import plistlib,sys; plistlib.dump({"CFBundleIdentifier": "org.aurorasilicon.isim.test", "CFBundleExecutable": "Hello"}, open(sys.argv[1], "wb"))' "$T/Hello.app/Info.plist"
@@ -88,6 +93,7 @@ timeit "status (no device running)" "$I" status
 check "status: down" "$I" status
 expect "status says down" "$DEVN: down"
 check "boot" "$I" boot
+check "Spotlight uses this runtime" test "$(readlink "$DPREFIX/$fw")" = "/Volumes/SystemRoot/fake runtime/$fw"
 check "status: up" "$I" status
 expect "status says up" "$DEVN: up"
 expect "status counts the container" "container: 3 processes"
