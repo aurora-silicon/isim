@@ -29,7 +29,7 @@ KNOBS = dict(IDLE=30.0, IDLE_HOT=600.0, APP=30.0, LAST=90.0, UISVC=60.0, WARN_EV
 HOT = set("containermanagerd containermanagerd_system trustd securityd iconservicesagent fontservicesd pkd appprotectiond "
           "tccd systemstatusd usernotificationsd sleepd diagnosticd mobilegestalt UserEventAgent nsurlsessiond cloudd".split())
 DEMAND = set("passd financed locationd geod accountsd healthd healthappd calaccessd contactsd assetsd "
-             "webbookmarksd medialibraryd identityservicesd assistant_cdmd ContextService STExtractionService "
+             "webbookmarksd medialibraryd identityservicesd nanoregistryd navd assistant_cdmd ContextService STExtractionService "
              "localspeechrecognition com.apple.datamigrator siriactionsd assetsubscriptiond AppIntentsLiveEntityService".split())
 RESIDENT = set("UserFontManager fontservicesd nsurlsessiond axassetsd assistantd".split())
 NEVER = ("SpringBoard.app/", "PosterBoard.app/", "InputUI.app/", "Campo.app/", "WidgetRenderer_Default.app/",

@@ -54,7 +54,7 @@ SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd"
 # On-demand app-backing daemons (MachServices, LaunchEvents stripped in lean): 0 boot/idle cost until opened
 APP_ONDEMAND = ["assetsd", "WebBookmarks.webbookmarksd", "accountsd", "financed", "passd", "calaccessd", "contactsd",
                 "healthd", "healthappd", "identityservicesd", "medialibraryd", "locationd", "geod", "Maps.mapssyncd",
-                "FileProvider", "DesktopServicesHelper"]
+                "FileProvider", "DesktopServicesHelper", "nanoregistryd", "navd"]
 # dev: sbp + app install (installcoordinationd, on demand) + app-backing on-demand daemons + isim openurl host job
 DEV = SB + ["PosterBoard", "installcoordinationd"] + APP_ONDEMAND + ["com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
