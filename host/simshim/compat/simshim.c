@@ -276,6 +276,43 @@ static uid_t shim_xpc_connection_get_euid(xpc_connection_t c)
 	return u;
 }
 DYLD_INTERPOSE(shim_xpc_connection_get_euid, xpc_connection_get_euid)
+// isim (native arm64): geteuid() as libAccessibility and fileproviderd see it: the Mac user (501), not root. Darling
+// answers 0 for every process. libAccessibility reads its preferences directly unless the caller is root; then it asks
+// the AX server in backboardd over IPC with a timeout. backboardd is "root" too, so it waited on its own server: its
+// startup's Accessibility step took 52 s, and SpringBoard's boot overlay stayed up ~2.5 min. fileproviderd denies
+// every IPC as euid 0. Only those callers change: launchd_sim's domain is uid 0, and a non-root launchd bootstraps no job.
+static uintptr_t shim_ax_lo, shim_ax_hi;
+static bool shim_euid_all;
+static uid_t shim_geteuid(void)
+{
+	uid_t u = SHIM_REAL(geteuid)();
+	if (u != 0)
+		return u;
+	if (shim_euid_all)
+		return 501;
+	uintptr_t r = (uintptr_t) __builtin_return_address(0);
+	uintptr_t lo = __atomic_load_n(&shim_ax_lo, __ATOMIC_RELAXED);
+	if (lo)
+		return r >= lo && r < __atomic_load_n(&shim_ax_hi, __ATOMIC_RELAXED) ? 501 : u;
+	Dl_info d;
+	if (!dladdr((void*) r, &d) || !d.dli_fname || !d.dli_fbase)
+		return u;
+	size_t n = strlen(d.dli_fname);
+	if (n < 23 || strcmp(d.dli_fname + n - 23, "/libAccessibility.dylib"))
+		return u;
+	unsigned long size = 0;
+	uint8_t* text = getsegmentdata((const struct mach_header_64*) d.dli_fbase, "__TEXT", &size);
+	if (!text)
+		return u;
+	__atomic_store_n(&shim_ax_hi, (uintptr_t) text + size, __ATOMIC_RELAXED);
+	__atomic_store_n(&shim_ax_lo, (uintptr_t) text, __ATOMIC_RELAXED);
+	return 501;
+}
+DYLD_INTERPOSE(shim_geteuid, geteuid)
+__attribute__((constructor)) static void shim_euid_init(void)
+{
+	shim_euid_all = !strcmp(getprogname(), "fileproviderd");
+}
 extern void container_query_set_uid(void* query, uid_t uid) __attribute__((weak_import));
 static void shim_container_query_set_uid(void* query, uid_t uid)
 {
