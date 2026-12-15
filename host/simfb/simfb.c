@@ -509,8 +509,28 @@ static uint64_t wall_ns(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME
 // hidden screen) the other slots go back to the system (MADV_REMOVE frees a shared tmpfs range; a later write takes new
 // zeroed pages): idle cost one frame per display. SIMFB_RING_IDLE_MS (default 1500; 0 = never trim).
 #define RING_IDLE_MS_DEFAULT 1500
-static long ring_madvise_remove(void* addr, size_t len) {
-	return linux_syscall3(28 /* madvise */, (long)addr, (long)len, 9 /* MADV_REMOVE */);
+// MADV_REMOVE only takes whole host pages. The slots sit at RING_HDR + k * slot_bytes (4 KiB multiples, the ring's
+// format), so on a 16 KiB-page host (Linux on Apple silicon, the native arm64 port) the slot edges aren't page-aligned
+// and every call returned EINVAL. The range is shrunk inward to whole pages, so a page shared with a neighbouring slot
+// (the latest one, still being read) is never given back. The host's page isn't the guest's vm_page_size, so it is
+// found by trying: 4 KiB first (x86_64: same calls as before), then 16 KiB and 64 KiB on EINVAL. The first one that
+// works is kept.
+static long ring_madvise_remove(void* addr, size_t len) {   // on dump_q
+	static size_t page = 4096;
+	long first = 0;
+	for (size_t g = page; g <= 65536; g <<= 2) {
+		uintptr_t a = ((uintptr_t)addr + g - 1) & ~(uintptr_t)(g - 1);
+		uintptr_t e = ((uintptr_t)addr + len) & ~(uintptr_t)(g - 1);
+		if (e <= a) return 0;
+		long r = linux_syscall3(28 /* madvise */, (long)a, (long)(e - a), 9 /* MADV_REMOVE */);
+		if (r == 0) {
+			page = g;
+			return 0;
+		}
+		if (g == page) first = r;
+		if (r != -22 /* EINVAL */) break;
+	}
+	return first;
 }
 static uint64_t ring_idle_ns;
 static dispatch_source_t ring_trim_timer;
