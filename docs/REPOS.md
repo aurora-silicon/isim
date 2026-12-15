@@ -21,10 +21,10 @@ plain submodule update.
 
 | Repo | `isim-native` commit | On top of `isim` |
 |---|---|---|
-| isim-darling | `2c9b0aa3` | `9f29f870` sourcekitdInProc only with an x86_64 slice; 8a667c15 submodule bump; 82f127e5 isim component set and DARLING_SWIFT; fbc1bf5b cross-build fixes (clang_version_check, DARLING_BUILD_CC); 2f4543c3 darlingserver bump; 2c9b0aa3 darlingserver bump |
+| isim-darling | `6db10aa3` | `9f29f870` sourcekitdInProc only with an x86_64 slice; 8a667c15 submodule bump; 82f127e5 isim component set and DARLING_SWIFT; fbc1bf5b cross-build fixes (clang_version_check, DARLING_BUILD_CC); 2f4543c3 darlingserver bump; 2c9b0aa3 darlingserver bump; d46720e7 launcher passes DSERVER_SPIN_MIN_BATCHES; 93dc978b shellspawn waits on SIGCHLD (no 20 Hz poll); 6db10aa3 darlingserver and xnu bump |
 | isim-darling-dyld | `7d37250c` | 5a19fd7a, 67b222b9, 7d37250c: dyld_sim TSD/CPU-number rewrites and site records |
-| isim-darlingserver | `9fd40a57` | aa89a64, ad949be, 0503cda, ca43a6fe, e2be641c, 9fd40a57: arm64 copyinmsg, bank assert, arm64 VA range, 16K memfd/frozen copy, target-arch exception codes (cross builds), kernel async runners free their stacks (no 64 KiB leak per thread that dies in a suspended call) |
-| isim-darling-xnu | `2f095ad5` | 5f8563d9, 17610576, 2f095ad5: aarch64 emulation build, mincore, hw.pagesize |
+| isim-darlingserver | `ca956b26` | aa89a64, ad949be, 0503cda, ca43a6fe, e2be641c, 9fd40a57, ee0429a, ca956b2: arm64 copyinmsg, bank assert, arm64 VA range, 16K memfd/frozen copy, target-arch exception codes (cross builds), kernel async runners free their stacks (no 64 KiB leak per thread that dies in a suspended call), env-gated RPC statistics (`$X86SIM_SCRATCH/ds-rpcstats.on`), main loop spins only while calls keep coming (`DSERVER_SPIN_MIN_BATCHES`) |
+| isim-darling-xnu | `380234be` | 5f8563d9, 17610576, 2f095ad5, 380234be: aarch64 emulation build, mincore, hw.pagesize, own executable path and csops status cached per process |
 `external/dynarmic` belongs to the x86_64 JIT and is not fetched on aarch64 hosts.
 
 The rest of this file describes the x86_64 (JIT) reference setup isim grew out of. Its `external/darling` row
