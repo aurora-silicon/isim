@@ -5,6 +5,12 @@
 # usage: tools/native/devloop.sh [APP] [options]     build + (boot if needed) + install + launch + shot + tap + shot
 #        tools/native/devloop.sh build [APP]         build only
 #        tools/native/devloop.sh check               does the device's openurl job answer?
+#        tools/native/devloop.sh watch [APP] [opts]  run once, then again on every save under APP (inotify, no polling:
+#                                                    ~0% CPU idle): build -> install -> relaunch -> settled screenshot,
+#                                                    one line per run (`[time] changed files` / `build .. -> ready S s ->
+#                                                    <png>`), compile errors as file:line: error lines; saves within
+#                                                    WATCH_QUIET s (default 0.15) are one change, saves during a run make
+#                                                    one more run; no tap unless --tap; times from the save; Ctrl-C ends
 #   APP            an xtool/SwiftPM app dir (default tools/native/apps/hello: "Tap me" at the screen center, "Count: N"
 #                  above it) or an already built .app (no build step)
 #   --no-build     use APP's last build (APP/xtool/*.app, or the copy fetched from ISIM_BUILD_HOST)
@@ -28,7 +34,10 @@
 #   target with nothing but .swift files, no package dependencies), the executable is rebuilt with one swiftc
 #   invocation (the SDK, Xcode resource dir, macro plugins, linker and entitlements xtool uses) and replaces the one
 #   in APP/xtool/<name>.app: ~0.5 s (lld signs it ad hoc; _CodeSignature/CodeResources stays the xtool build's, which
-#   the simulator's installd does not check). Anything else, or --full, takes the xtool build.
+#   the simulator's installd does not check). Anything else, or --full, takes the xtool build: a new or removed .swift
+#   file (then a delta install: the bundle's files stay the same), any other file under Sources or a changed
+#   Package.swift (a new resource bundle: the full install). Asset catalogs need actool, which the Linux xtool toolset
+#   does not have (xtool fails: "actool ... is not an executable file").
 # Install: the full path is openurl's install (below). When the bundle id is installed and the new .app has the same
 #   files and the same Info.plist as the installed copy (a code-only change), the changed files are written into the
 #   installed bundle instead (each through a temp file and a rename, so a running copy keeps its inode): as Xcode's
@@ -42,6 +51,11 @@
 #   the screen also changed after that answer, and after a full install (installd killed the app) the "before" screen is
 #   taken once the kill animation is over. DEVLOOP_DEBUG=1 prints each wait's frame timeline (s from the request; b:
 #   blank, =: the before screen).
+# Animations: the ~1 s from the launch answer to the settled frame is SpringBoard's (the old copy's close, the zoom from
+#   the icon, the app's fade in). There is no supported knob to shorten it on the shipped runtime: Reduce Motion (simctl
+#   ui reduce_motion) swaps the zoom for a fade of the same length, and UIAnimationDragCoefficient is a UIKit internal
+#   preference (_UIAnimationDragCoefficient reads it through _UIInternalPreferenceUsesDefault, which keeps the default
+#   unless the OS variant has internal content), so `defaults write` of it is ignored in every domain (measured, 24C64).
 # Device: $ISIM_DEVICE (default $ISIM_WORK/devices/iphone). When its openurl job does not answer, the device is booted
 #   with tools/native/run.sh --keep: a warm boot (--no-device) when the device already has the dev jobs, otherwise
 #   a new device of ISIM_JOBSET=dev (sbp + installcoordinationd + com.x86sim.openurl, from its golden when one exists).
@@ -460,11 +474,131 @@ last_build() { # the .app of an earlier build of <app dir>
 	echo "$app"
 }
 
+# ------------------------------------------------------------------ watch
+# Blocks in read(2) on an inotify fd (no polling: ~0% CPU while idle) and prints one line per batch of source changes:
+# "<epoch of the batch's last event> <changed paths>", once WATCH_QUIET s passed without another event (debounce: an
+# editor's save is several events, a formatter or a branch switch many). Watches APP minus build outputs and editor temp
+# files; directories created later are watched too.
+WATCHPY=$(cat <<'PY'
+import ctypes, ctypes.util, os, select, signal, struct, sys, time
+signal.signal(signal.SIGINT, signal.SIG_DFL)   # Ctrl-C: end quietly with the loop
+root, quiet = os.path.realpath(sys.argv[1]), float(sys.argv[2])
+libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+IN_MODIFY, IN_CLOSE_WRITE, IN_MOVED_FROM, IN_MOVED_TO, IN_CREATE, IN_DELETE = 0x2, 0x8, 0x40, 0x80, 0x100, 0x200
+IN_DELETE_SELF, IN_MOVE_SELF, IN_IGNORED, IN_ISDIR, IN_Q_OVERFLOW = 0x400, 0x800, 0x8000, 0x40000000, 0x4000
+MASK = IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF
+SKIP_DIRS = {"xtool", ".build", ".bsp", ".swiftpm", ".git", ".vscode", ".idea", "node_modules"}
+fd = libc.inotify_init1(os.O_CLOEXEC)
+if fd < 0:
+    sys.exit("watch: inotify_init1: %s" % os.strerror(ctypes.get_errno()))
+wds = {}
+def skipped(name):
+    return (name.startswith(".") or name.endswith(("~", ".swp", ".swx", ".tmp")) or name == "4913"
+            or (name.startswith("#") and name.endswith("#")))
+def add(d):
+    for top, dirs, _ in os.walk(d):
+        dirs[:] = [x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")]
+        wd = libc.inotify_add_watch(fd, os.fsencode(top), MASK)
+        if wd >= 0:
+            wds[wd] = top
+        elif top == root:
+            sys.exit("watch: %s: %s" % (root, os.strerror(ctypes.get_errno())))
+add(root)
+print("ready %d" % len(wds), flush=True)
+changed, last = {}, 0.0                       # path -> "w" written / "d" removed in this batch
+while True:
+    r, _, _ = select.select([fd], [], [], quiet if last else None)   # None: sleep until an event
+    if not r:
+        # a file written and removed again within the batch (an editor's or sed's temp file) is not listed
+        shown = sorted(p if s == "w" else "-" + p for p, s in changed.items() if s)
+        if shown:
+            print("%.3f %s" % (last, " ".join(shown)), flush=True)
+        changed, last = {}, 0.0
+        continue
+    buf = os.read(fd, 65536)
+    i = 0
+    while i < len(buf):
+        wd, mask, _, n = struct.unpack_from("iIII", buf, i)
+        name = buf[i + 16: i + 16 + n].rstrip(b"\0").decode("utf-8", "replace")
+        i += 16 + n
+        if mask & IN_Q_OVERFLOW:
+            changed["(overflow)"] = "w"; last = time.time(); continue
+        if mask & IN_IGNORED:
+            wds.pop(wd, None); continue
+        top = wds.get(wd)
+        if top is None or (name and skipped(name)):
+            continue
+        p = os.path.join(top, name) if name else top
+        if mask & IN_ISDIR:
+            if name in SKIP_DIRS:
+                continue
+            if mask & (IN_CREATE | IN_MOVED_TO):
+                add(p)                            # files already in it count as changed through the dir
+        elif mask & IN_CREATE:
+            continue                              # its IN_CLOSE_WRITE follows
+        rel = os.path.relpath(p, root)
+        if mask & (IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF):
+            changed[rel] = None if changed.get(rel) == "w" else "d"
+        else:
+            changed[rel] = "w"
+        last = time.time()
+PY
+)
+# watch: rerun the dev loop ("$0 APP --no-boot? ..." with the given options) on each batch of changes; changes that
+# land during a run make one more run when it ends (coalesced)
+watch_loop() {
+	local src=$1; shift
+	src=$(realpath "$src")
+	[ -f "$src/Package.swift" ] || die "watch: $src: no Package.swift (an xtool app dir)"
+	local log=$W/devloop/watch.log fd line t0= files=
+	mkdir -p "$W/devloop"
+	coproc WATCH { exec python3 -c "$WATCHPY" "$src" "${WATCH_QUIET:-0.15}"; }
+	fd=${WATCH[0]}
+	# shellcheck disable=SC2064
+	trap "kill $WATCH_PID 2>/dev/null; exit 130" INT TERM
+	read -r line <&"$fd" || die "watch: the inotify watcher did not start"
+	echo "==> watching $src (${line#ready } dirs; Ctrl-C to stop; log $log)"
+	cycle() { # cycle <t0> <files> [options]: one run, a one-line result
+		local rc=0 out t=$1
+		printf '[%s] %s\n' "$(date +%T)" "${2:-initial run}"
+		shift 2
+		DEVLOOP_T0=$t "$N/$(basename "$0")" "$src" --no-tap "$@" > "$log" 2>&1 || rc=$?
+		if [ $rc = 0 ]; then
+			out=$(sed -n 's/^==> done in .*(\(build [^;]*\); ready \([^ ]*\) s.*/\1 -> ready \2 s/p' "$log")
+			echo "    ${out:-done} -> $(sed -n 's/^==> screenshot //p' "$log" | tail -1)"
+		else   # compile errors: their file:line: error lines, relative to APP; another build error: its last error
+			# lines (the end of each: xtool's are long); anything else: the log's tail
+			local errs
+			errs=$(grep -E ':[0-9]+:([0-9]+:)? error:' "$log" | sed "s|$src/||" | awk '!s[$0]++' | head -20) || true
+			if [ -n "$errs" ]; then
+				sed 's/^/    /' <<<"$errs"
+				echo "    build failed (log $log); watching"
+			elif grep -qE 'swiftc failed|build( on [^ ]*)? failed' "$log"; then
+				{ grep -E 'error|Error|failed' "$log" | grep -v '^devloop: ' | awk '!s[$0]++' | tail -4 |
+					awk '{ if (length($0) > 200) $0 = "..." substr($0, length($0) - 196); print "    " $0 }'; } || true
+				echo "    build failed (log $log); watching"
+			else
+				tail -5 "$log" | sed 's/^/    /' || true
+				echo "    run failed (rc $rc, log $log); watching"
+			fi
+		fi
+	}
+	local opts=("$@")
+	cycle "$(now)" "" "${opts[@]}"
+	while read -r t0 files <&"$fd"; do
+		# coalesce: batches that queued during the last run make one run, timed from the newest
+		while read -r -t 0.01 line <&"$fd"; do t0=${line%% *}; files="$files ${line#* }"; done
+		cycle "$t0" "$(tr ' ' '\n' <<<"$files" | awk 'NF && !s[$0]++' | paste -sd' ')" "${opts[@]}"
+	done
+	die "watch: the inotify watcher ended"
+}
+
 # ------------------------------------------------------------------ arguments
 sub=run
-case ${1:-} in build|check) sub=$1; shift ;; esac
+case ${1:-} in build|check|watch) sub=$1; shift ;; esac
 src=$N/apps/hello
 if [ $# -gt 0 ] && [ "${1#--}" = "$1" ]; then src=$1; shift; fi
+wargs=("$@")	# watch: passed on to each run
 dobuild=1 doboot=1 tap=0.5,0.5 settle=0 quiet=350 out=$W/devloop/shots uninstall=0 full=0
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -482,6 +616,9 @@ while [ $# -gt 0 ]; do
 	shift
 done
 
+if [ "$sub" = watch ]; then
+	watch_loop "$src" "${wargs[@]}"
+fi
 if [ "$sub" = build ]; then
 	t=$(now)
 	app=$(build "$src" | tail -1)
@@ -498,7 +635,7 @@ if [ "$sub" = check ]; then
 fi
 
 # ------------------------------------------------------------------ run
-T0=$(now)
+T0=${DEVLOOP_T0:-$(now)}	# watch: the save that started this run
 tb=- tboot=- how=-
 mkdir -p "$W/devloop"
 if [ "${src%.app}" != "$src" ] || [ "${src%.app/}" != "$src" ]; then
