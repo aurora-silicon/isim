@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Device generator for native isim (a port of the launcher's mksimdevice.rs make()/prepare_data/runtime_job).
 
-usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|sbp|dev|job,job,...]
+usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|sbp|dev|lean|job,job,...]
 
 Writes <devdir>/{LaunchDaemons,capabilities.plist,sim.env,boot.sh,direct.sh} and <devdir>/data/:
   - LaunchDaemons: the runtime's plists for the chosen jobs (per-job logs in data/var/log), plus isim's own jobs
@@ -16,6 +16,21 @@ Environment: ISIM_RT (default runtime root), ISIM_METAL=all|<proc,...> (Metal th
 unset: software CoreAnimation), ISIM_MTLVK_SOCKET, ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
 ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging,
 ISIM_PARK=<substr,...> executables simshim parks before their initializers (default Spotlight.app; empty: none).
+
+Lean (docs/native/LEAN.md):
+  jobset lean = dev without PosterBoard. SpringBoard shows the wallpaper from the poster's saved snapshot
+    (RuntimeSnapshot-*-home, rendered by the MercuryPoster extension it hosts), so the home screen looks the same. A
+    device with no snapshot for its screen size (a new device, not from a golden) gets PosterBoard for that one boot so
+    it makes one (x86sim's wallpaper_once). syslogd starts on demand, and non-eager on-demand jobs lose their
+    LaunchEvents (ISIM_LAUNCHEVENTS=lean, the lean set's default; ISIM_LAUNCHEVENTS_KEEP=job,... keeps them).
+  ISIM_QUIET=1: no OS_ACTIVITY_DT_MODE (os_log stays in the firehose buffers instead of being formatted onto every
+    job's stderr) and no launchd lifecycle/flat-file log; jobs in ISIM_LOGJOBS (default backboardd, whose "Dismissing
+    boot logo" line build.sh home waits for) keep DT mode.
+  ISIM_MALLOC=K=V,...: malloc env for every daemon but SpringBoard and backboardd (e.g. MallocSpaceEfficient=1,
+    MallocNanoZone=0, MallocMaxMagazines=1: knobs of the 27.3 runtime's libmalloc). A/B with measure before keeping.
+  ISIM_SCALE=2: an 804x1748 @2x main screen instead of 1206x2622 @3x (0.44x the pixels in every CA backing store,
+    the simfb ring and the poster snapshot). Experimental.
+  ISIM_A11Y_LEAN=1: Reduce Motion + Reduce Transparency (no blur backdrops or zoom animations; changes the look).
 """
 import argparse, json, os, plistlib, shutil, hashlib
 
@@ -40,7 +55,40 @@ DEV = SB + ["PosterBoard", "installcoordinationd", "com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
          "distnoted.xpc.daemon", "sleepd"]
 EAGER = ["com.apple." + j for j in EAGER]
-SETS = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"], "dev": MIN + DEV}
+# lean: dev minus PosterBoard (added back for one boot when there is no wallpaper snapshot, see has_snapshot)
+LEAN = [j for j in DEV if j != "PosterBoard"]
+QUIET = os.environ.get("ISIM_QUIET", "") not in ("", "0")
+LOGJOBS = [j if j.startswith("com.") else "com.apple." + j
+           for j in os.environ.get("ISIM_LOGJOBS", "backboardd").split(",") if j]
+MALLOC = dict(kv.split("=", 1) for kv in os.environ.get("ISIM_MALLOC", "").split(",") if "=" in kv)
+SCALE = int(os.environ.get("ISIM_SCALE", "3"))
+
+
+def dt_env(label):
+    return {} if QUIET and label not in LOGJOBS else {"OS_ACTIVITY_DT_MODE": "1"}
+
+
+def has_snapshot(data, w, h):
+    """A poster RuntimeSnapshot for the home screen at w x h pixels (x86sim boot/jobs.rs has_snapshot)."""
+    import glob
+    pat = os.path.join(glob.escape(data), "Library/Application Support/PRBPosterExtensionDataStore",
+                       "*/Extensions/*/configurations/*/versions/*/RuntimeSnapshotMetadata-*-home.plist")
+    for p in glob.glob(pat):
+        try:
+            with open(p, "rb") as f:
+                md = plistlib.load(f)
+            sc = float(md.get("PUIPosterSnapshotBundleInfoKeyScale", 1))
+            v = [round(float(x) * sc) for x in str(md.get("PUIPosterSnapshotBundleInfoKeyAssetSize", "")).strip("{}").split(",")
+                 if x.strip()]
+        except (OSError, ValueError, plistlib.InvalidFileException):
+            continue
+        if v in ([w, h], [h, w]):
+            return True
+    return False
+
+
+SETS = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"], "dev": MIN + DEV,
+        "lean": MIN + LEAN}
 
 
 STABLE_MAP = []   # [(real dir, in-sim dir)] when ISIM_STABLE (set in main)
@@ -74,6 +122,8 @@ def golden_key(jobs, rt):
     metal = os.environ.get("ISIM_METAL", "")
     s = "|".join(["v1", build, dt, ",".join(sorted(jobs)), "" if metal == "0" else metal,
                   os.environ.get("ISIM_PARK", "Spotlight.app"), os.environ.get("ISIM_STABLE", "1")])
+    if SCALE != 3:   # the poster snapshot and every backing store are per screen size
+        s += "|scale%d" % SCALE
     return build + "-" + hashlib.sha1(s.encode()).hexdigest()[:12]
 
 
@@ -126,7 +176,6 @@ def main():
     dev = os.path.realpath(a.devdir)
     which = a.jobs
     jobs = SETS.get(which) or which.split(",")
-    jobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
     os.makedirs(dev, exist_ok=True)
     rtreal = os.path.realpath(RT)
     stable = os.environ.get("ISIM_STABLE", "1") != "0"
@@ -146,6 +195,16 @@ def main():
     if a.from_golden:
         meta = seed_from_golden(a.from_golden, data, udid)
         print("seeded from golden", a.from_golden, "(made %s, home %s s)" % (meta.get("created"), meta.get("home_s")))
+    keyjobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
+    W, H = 1206 * SCALE // 3, 2622 * SCALE // 3
+    if which == "lean" and not has_snapshot(data, W, H):
+        print("lean: no wallpaper snapshot for %dx%d yet: PosterBoard runs this boot to make one" % (W, H))
+        jobs = jobs + ["PosterBoard"]
+    jobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
+    eager = [j for j in EAGER if not (which == "lean" and j == "com.apple.syslogd")]
+    lev = os.environ.get("ISIM_LAUNCHEVENTS", "lean" if which == "lean" else "")
+    levkeep = [j if j.startswith("com.") else "com.apple." + j
+               for j in os.environ.get("ISIM_LAUNCHEVENTS_KEEP", "").split(",") if j]
     home = dv(data)
     climb = "/.." * len(rt.strip("/").split("/"))
 
@@ -188,7 +247,7 @@ def main():
             p = plistlib.load(f)
         if p.get("LimitLoadToSessionType") == "System":
             del p["LimitLoadToSessionType"]
-        if job not in EAGER and p.get("MachServices"):
+        if job not in eager and p.get("MachServices"):
             p.pop("RunAtLoad", None)
             ka = p.get("KeepAlive")
             if ka is True or (isinstance(ka, dict) and "SuccessfulExit" in ka):
@@ -196,7 +255,16 @@ def main():
         log = home + "/var/log/" + job + ".log"
         p["StandardOutPath"] = log
         p["StandardErrorPath"] = log
-        p.setdefault("EnvironmentVariables", {})["OS_ACTIVITY_DT_MODE"] = "1"
+        # ISIM_LAUNCHEVENTS=lean: an on-demand job (MachServices, not eager) starts at its first lookup instead of being
+        # woken at boot by UserEventAgent's xpc activity / notifyd / distnoted matching (fontservicesd, UserFontManager,
+        # cloudd, securityd, ...)
+        if lev == "lean" and job not in eager and job not in levkeep and p.get("MachServices"):
+            p.pop("LaunchEvents", None)
+        env = p.setdefault("EnvironmentVariables", {})
+        env.update(dt_env(job))
+        if MALLOC and job not in ("com.apple.SpringBoard", "com.apple.backboardd"):
+            for k, v in MALLOC.items():
+                env.setdefault(k, v)
         with open(os.path.join(dst, job + ".plist"), "wb") as f:
             plistlib.dump(p, f)
 
@@ -218,7 +286,7 @@ def main():
     def ourjob(label, prog, mach=(), env=None, keep=False, run=None):
         p = {"Label": label, "ProgramArguments": [climb + dv(prog)], "ThrottleInterval": 10,
              "RunAtLoad": (not mach) if run is None else run, "KeepAlive": keep,
-             "EnvironmentVariables": dict(env or {}, OS_ACTIVITY_DT_MODE="1"),
+             "EnvironmentVariables": dict(env or {}, **dt_env(label)),
              "StandardOutPath": home + "/var/log/" + label + ".log", "StandardErrorPath": home + "/var/log/" + label + ".log"}
         if mach:
             p["MachServices"] = {m: True for m in mach}
@@ -285,6 +353,19 @@ def main():
 
     caps = json.load(open(os.path.join(a.repo, "cli/lib/devicetype-iphone18,1.json")))
     caps["capabilities"]["always-on-time"] = False
+    if SCALE != 3:
+        sd = caps["capabilities"]["ScreenDimensionsCapability"]
+        sd.update({"main-screen-scale": SCALE, "main-screen-width": W, "main-screen-height": H})
+        caps["capabilities"]["displays"][0].update({"scale": SCALE, "width": W, "height": H})
+    if os.environ.get("ISIM_A11Y_LEAN", "") not in ("", "0"):
+        axp = os.path.join(data, "Library/Preferences/com.apple.Accessibility.plist")
+        ax = {}
+        if os.path.exists(axp):
+            with open(axp, "rb") as f:
+                ax = plistlib.load(f)
+        ax.update({"ReduceMotionEnabled": True, "EnhancedBackgroundContrastEnabled": True})
+        with open(axp, "wb") as f:
+            plistlib.dump(ax, f, fmt=plistlib.FMT_BINARY)
     with open(os.path.join(dev, "capabilities.plist"), "wb") as f:
         plistlib.dump(caps, f)
 
@@ -315,8 +396,8 @@ def main():
         "SIMULATOR_UDID": udid, "SIMULATOR_DEVICE_NAME": "isim",
         "SIMULATOR_RUNTIME_VERSION": ver, "SIMULATOR_RUNTIME_BUILD_VERSION": build,
         "SIMULATOR_MODEL_IDENTIFIER": "iPhone18,1", "SIMULATOR_PRODUCT_CLASS": "V53",
-        "SIMULATOR_MAINSCREEN_WIDTH": "1206", "SIMULATOR_MAINSCREEN_HEIGHT": "2622",
-        "SIMULATOR_MAINSCREEN_SCALE": "3.000000", "SIMULATOR_MAINSCREEN_PITCH": "460.000000",
+        "SIMULATOR_MAINSCREEN_WIDTH": str(W), "SIMULATOR_MAINSCREEN_HEIGHT": str(H),
+        "SIMULATOR_MAINSCREEN_SCALE": "%d.000000" % SCALE, "SIMULATOR_MAINSCREEN_PITCH": "460.000000",
         "SIMULATOR_LEGACY_ASSET_SUFFIX": "iphone", "SIMULATOR_CAPABILITIES": dv(os.path.join(dev, "capabilities.plist")),
         "SIMULATOR_HOST_HOME": home, "SIMULATOR_LOG_ROOT": home + "/Library/Logs",
         "SIMULATOR_MEMORY_WARNINGS": home + "/var/run/memory_warning_simulation",
@@ -344,7 +425,7 @@ def main():
     childenv = {k: v for k, v in sim.items() if k not in ("HOME", "CFFIXED_USER_HOME", "TMPDIR")}
     boot = {
         "AbortOnUnknownIPC": True, "CrashOnSIGTERMTimeout": False, "ExtensionWatchdog": 0,
-        "LogServiceLifecycle": True, "LogToFlatFile": True, "RequireDomainBinding": True,
+        "LogServiceLifecycle": not QUIET, "LogToFlatFile": not QUIET, "RequireDomainBinding": True,
         "SIGTERMTimeout": 3, "UseGuardMalloc": False,
         "Bootstrap": {
             "BinaryOrderPreference": "arm64", "CheckedAllocationsPosixSpawnFlagsGlobal": False,
@@ -362,7 +443,7 @@ def main():
         for k, v in sim.items():
             f.write("%s=%s\n" % (k, v))
     with open(os.path.join(dev, "golden.key"), "w") as f:
-        f.write(golden_key(jobs + ours, RT) + "\n")
+        f.write(golden_key(keyjobs, RT) + "\n")
         f.write(udid + "\n")
     # boot script run inside Darling: simhost -> env -> launchd_sim
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"

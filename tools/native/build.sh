@@ -27,7 +27,8 @@
 #   ISIM_RT             a RuntimeRoot to use as is (e.g. one copied from another machine)
 #   ISIM_RUNTIME_BUILD  runtime build to fetch (default 24C64: iOS 27.3)
 #   ISIM_DEVICE         device dir (default $ISIM_WORK/devices/iphone)
-#   ISIM_JOBSET         launchd jobs (default sb: the base set + backboardd, SpringBoard; mkdev.py lists the sets)
+#   ISIM_JOBSET         launchd jobs (default lean: dev without PosterBoard once the wallpaper snapshot exists; sb, sbp,
+#                       dev, min, ...: mkdev.py lists the sets and the lean knobs ISIM_QUIET/MALLOC/SCALE/A11Y_LEAN)
 #   ISIM_GOLDEN         0: `device` starts from an empty data dir even when a golden exists
 #   ISIM_GOLDEN_WAIT    seconds `golden` waits for the first-boot work to settle after home (default 300)
 #   ISIM_STABLE         0: real host paths in the device instead of /opt/isim/{dev,rt} (no goldens then)
@@ -169,7 +170,7 @@ do_runtime() {
 # --- device ----------------------------------------------------------------------------------------------------
 do_device() {
 	[ -d "$W/rt" ] || die "no runtime (step runtime)"
-	local set=${ISIM_JOBSET:-sb} key gold=()
+	local set=${ISIM_JOBSET:-lean} key gold=()
 	# a golden of this job set and these settings seeds the device (docs/native/GOLDEN.md); ISIM_GOLDEN=0: start empty
 	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
 	if [ "${ISIM_GOLDEN:-1}" != 0 ] && [ -f "$W/golden/$key/meta.json" ]; then gold=(--from-golden "$W/golden/$key"); fi
@@ -264,7 +265,7 @@ do_shutdown() {
 # pipelines, migration), stop, strip logs/runtime state, record the files that hold the UDID. `device` then seeds
 # every new device of that key from it.
 do_golden() {
-	local set=${ISIM_JOBSET:-sb} key G tmp t0 last= now same=0 udid
+	local set=${ISIM_JOBSET:-lean} key G tmp t0 last= now same=0 udid
 	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
 	G=$W/golden/$key tmp=$W/golden/$key.tmp
 	step "golden: $G ($set)"
