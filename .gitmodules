@@ -1,7 +1,7 @@
 [submodule "external/darling"]
 	path = external/darling
-	url = git@github.com:x86sim/darling.git
-	branch = x86sim
+	url = https://github.com/aurora-silicon/isim-darling.git
+	branch = isim
 [submodule "external/metal2vulkan"]
 	path = external/metal2vulkan
 	url = git@github.com:x86sim/metal2vulkan.git

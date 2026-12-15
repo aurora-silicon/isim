@@ -1,4 +1,28 @@
-# x86Sim repositories
+# isim repositories
+
+## Native arm64 (branch `native`)
+
+isim runs the arm64 iOS simulator runtime natively on Apple-silicon Macs running Linux. Its Darling is
+**`aurora-silicon/isim-darling`** (private), branch **`isim`**, checked out as `external/darling`. That tree's
+`.gitmodules` points the submodules it changes at `aurora-silicon/isim-darling-<name>` forks, each on branch
+`isim`: xnu, darlingserver, dyld, libunwind, libkqueue, libpthread, libplatform, libxpc, objc4, foundation,
+corefoundation, cocotron, iokitd, nghttp2, sqlite, swift and metal, plus `isim-xcbuild`. Every other submodule
+comes from its upstream by HTTPS.
+
+| Local path | Repo | Branch |
+|---|---|---|
+| `.` (this repo) | https://github.com/aurora-silicon/isim.git | `native` |
+| `external/darling` | https://github.com/aurora-silicon/isim-darling.git | `isim` |
+| `external/darling/src/external/<name>` | https://github.com/aurora-silicon/isim-darling-<name>.git | `isim` |
+
+The patches the native path still needs on top of those branches, until they land in the forks, live in
+`tools/native/patches/<submodule>/` (see the README there); `tools/native/build.sh fetch` applies them.
+`external/dynarmic` belongs to the x86_64 JIT and is not fetched on aarch64 hosts.
+
+The rest of this file describes the x86_64 (JIT) reference setup isim grew out of. Its `external/darling` row
+now reads `aurora-silicon/isim-darling` too; the x86sim Darling history it describes is part of that fork.
+
+## x86Sim reference (x86_64)
 
 Everything lives in the GitHub organization **`x86sim`**. This repo (`x86sim/x86sim`, public) holds our own
 code; Darling, dynarmic and metal2vulkan are git submodules under `external/`. Only the repos we change are
@@ -10,7 +34,7 @@ the x86sim fork (SSH for the ones in the first part of the table, HTTPS for the 
 | Local path | Repo | Upstream | Upstream base commit |
 |---|---|---|---|
 | `.` (this repo) | git@github.com:x86sim/x86sim.git (`main`) | (ours) | - |
-| `external/darling` | git@github.com:x86sim/darling.git | darlinghq/darling (`master`) | `60ba801d` |
+| `external/darling` | https://github.com/aurora-silicon/isim-darling.git (`isim`; was git@github.com:x86sim/darling.git) | darlinghq/darling (`master`) | `60ba801d` |
 | `external/darling/src/external/xnu` | git@github.com:x86sim/darling-xnu.git | darlinghq/darling-xnu (`main`) | `fa29287a` |
 | `external/darling/src/external/darlingserver` | git@github.com:x86sim/darlingserver.git | darlinghq/darlingserver (`main`) | `89751e64` |
 | `external/darling/src/external/libkqueue` | git@github.com:x86sim/darling-libkqueue.git | darlinghq/darling-libkqueue (`master`) | `b0795a2e` |
@@ -63,19 +87,19 @@ releases, which that xtool branch downloads) with its `llvm-project`, and dynarm
 `fmt`, `mcl`, `oaknut`, `robin-map`, `xbyak`, `zycore-c`, `zydis`): darlinghq/dynarmic is a fork of ours and its
 `.gitmodules` still names those x86sim copies, so upstream Darling's recursive clone needs them.
 
-## Commits on `x86sim`
+### Commits on `x86sim`
 
 The lists below are the first commits of each fork's `x86sim` branch, kept for orientation; the branches have many
 more since. `git log <upstream default branch>..x86sim` in a fork is the current list, and `git submodule status` in
 this repo the commits it pins.
 
-### darling
+#### darling
 - `674c357c` Point submodules at absolute URLs; use designgears private forks for x86Sim-modified ones
 - `59e024cd` mldr commpage: set kCache64 cache line size bit
 - `53e5b414` Update submodules to x86Sim branches
 - `b6e14cd8` Update xnu: file flags, fsctl, O_SYMLINK reopen, simulator host version
 
-### darling-xnu
+#### darling-xnu
 - `8a27b13` Simulator host: kern.osproductversion reports macOS 26.4 to iOS simulator processes; PROC_PIDPATHINFO returns 0
 - `1dcf807` openat O_SYMLINK: reopen regular files and directories with real access instead of O_PATH
 - `fd1345e` fsctl/ffsctl: implement the APFS requests the iOS simulator uses (ENOTTY otherwise)
@@ -89,18 +113,18 @@ this repo the commits it pins.
 - `96da44b` File system: getattrlist, statfs, fsgetpath, fcntl locks, xattrs, guarded fds
 - `e3f6bab` Syscalls and sysctls: misc additions and build wiring
 
-### darlingserver
+#### darlingserver
 - `85861be` Semaphores: reference-count dtape semaphores (ports willi/darlingserver#6)
 - `d6d86a1` Mach memory entries and VM map support
 - `7361305` kqchan: kevent channel fixes for workloops and cooperative pool
 - `da5b066` Exceptions and host ports: mach_exc, ux_handler, host/task special ports
 - `843c107` Threads, S2C, timers and IPC: thread lifetime/reuse, dying threads, timer calls (ports willi/darlingserver#10)
 
-### darling-libkqueue
+#### darling-libkqueue
 - `42ba5e2` EVFILT_SOCK: socket filter driven by libsystem_kernel connect/shutdown hooks (ports willi/darling-libkqueue#5)
 - `722099d` Machport/vnode filters, knote locking and sim exports for kevent workloops
 
-### Others (one commit each)
+#### Others (one commit each)
 - darling-iokitd `6484b92` IOKit: IOProviderClass matching, IOServiceGetMatchingService, EGL default display for IOSurface
 - darling-libplatform `8c8cab3` Export string/memory functions (memset etc.) for the iOS simulator runtime
 - darling-libpthread `b53853c` Cooperative thread pool support for Swift concurrency; sim-compat exports
@@ -110,7 +134,7 @@ this repo the commits it pins.
 - darling-sqlite `999dc2c` sqlite3_serialize (SQLITE_ENABLE_DESERIALIZE) and sqlite3_exec_b for update_dyld_sim_shared_cache
 - metal2vulkan `a980409` Translator fixes: global bindings, front_facing bool builtin, no uvec4 units for 16-byte leaves (tests with changed goldens marked `#[ignore]`)
 
-## Clone
+### Clone
 
 ```sh
 git clone git@github.com:x86sim/x86sim.git && cd x86sim
@@ -122,7 +146,7 @@ done
 git -C external/darling checkout x86sim; git -C external/metal2vulkan checkout x86sim
 ```
 
-## Committing further work
+### Committing further work
 
 1. In the submodule: commit on `x86sim`, `git push origin x86sim`.
 2. In `external/darling`: `git add src/external/<name> && git commit && git push origin x86sim`.
@@ -130,7 +154,7 @@ git -C external/darling checkout x86sim; git -C external/metal2vulkan checkout x
 
 After `.gitmodules` changes in an existing checkout run `git submodule sync --recursive`.
 
-## What x86Sim builds of Darling
+### What x86Sim builds of Darling
 
 `make submodules` and CI fetch through `build/submodules.sh`, which leaves out the nested submodules no build step reads:
 darling's `src/external/dynarmic` (not built: `WITH_DYNARMIC`) and `xcbuild` (its `add_subdirectory` is commented out),
@@ -154,7 +178,7 @@ x86Sim, its boot or `x86sim dev` uses what they leave out, which is also not shi
 The gui and stub frameworks stay: Cocotron's AppKit (which `x86sim dev` runs macOS tools on) links UIFoundation and
 other stubs, and the prebuilt Swift overlays link them too.
 
-## Pulling upstream into x86sim
+### Pulling upstream into x86sim
 
 ```sh
 cd <repo>
@@ -177,7 +201,7 @@ our code relies on it (libkqueue's `kqueue_closed_fd` lost its four deletes that
 bump submodule pointers without moving the checkouts; `git submodule status` shows `+` for those, and a later
 `commit -a` would record the old checkout again.
 
-### Upstream sync 2026-11-10
+#### Upstream sync 2026-11-10
 
 Upstream Darling became very active (2026-11-06..09: arm64 Linux hosts, launcher hardening, many fixes). darling,
 darling-xnu and darlingserver were not merged: upstream xnu and mldr call darlingserver RPCs ours lacks (code
@@ -202,7 +226,7 @@ Merged from upstream: metal2vulkan (all, up to steelbrain's cf06855ac), libkqueu
 identity), libxpc, libplatform (AVX2 string routines), libpthread, libunwind, objc4 (now a release build), sqlite,
 dyld up to b15ee64 (the hardened-runtime commits after it need xnu's system config and sealing calls).
 
-### Upstream sync 2026-12-11
+#### Upstream sync 2026-12-11
 
 Every fork with an `x86sim` branch merged its upstream's default branch, darling, darling-xnu and darlingserver
 included (the 2026-11-10 blockers are gone: darlingserver now has the RPCs xnu calls, and upstream's launcher leaves
@@ -232,7 +256,7 @@ Points to know:
   three commits that route LSE atomics through a compare-exchange callback; it is on x86sim/dynarmic's `darling`
   branch, not merged into `x86sim` (arm64jit's code generation and JIT cache would change with it).
 
-### metal2vulkan upstream sync 2026-12-13
+#### metal2vulkan upstream sync 2026-12-13
 
 x86sim/metal2vulkan merged steelbrain's `master` at cf06855ac (125 commits; merge `32621de6`). Checked by the
 translator's, runtime's, validation's and conformance's tests, the runtime's device tests on the RTX 5090, RADV and
@@ -247,7 +271,7 @@ program), each compared with the previous pin (`de040ff8`). Points to know:
 - Upstream's coherent colour reads through `VK_EXT_shader_tile_image` need a feedback-loop device that reports
   coherent tile-image reads; neither the RTX 5090 nor RADV offers the extension.
 
-### metal2vulkan fetch order 2026-12-14
+#### metal2vulkan fetch order 2026-12-14
 
 x86sim/metal2vulkan's `x86sim-fetch-order` (on `x86sim` after #5's merge and its two follow-ups: the linear
 stand-in's DRM-modifier refusal, `retained_shared_ranges` on upstream's `reads_unbound` / `writes_unbound`) orders a
@@ -257,7 +281,7 @@ point, line or triangle list draw of at most 65,536 primitives is drawn one prim
 barrier between them (METAL.md, Next and known gaps). mtlvk's own split (#387) is reverted with it: it split on every
 form, through the feedback loop's end and begin of the rendering a triangle (#385's 5.4 s command buffers).
 
-### Unmodified forks removed 2026-12-12
+#### Unmodified forks removed 2026-12-12
 
 The 164 forks that held no change of ours (mirror branches only) were deleted, and every submodule that used one,
 in darling and in darling-corefoundation, darling-libxpc, darling-metal, darling-nghttp2, xcbuild and dynarmic, points
