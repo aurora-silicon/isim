@@ -19,7 +19,11 @@
 #   home         wait for the home screen (backboardd dismissing the boot logo) and print the time since boot
 #   screenshot   the latest frame of the device's SimFramebuffer ring as a PNG in $ISIM_WORK/shots/
 #   measure      PSS / process count / CPU of the running container
-#   shutdown     stop the device's Darling container (the holder stays)
+#   shutdown     stop the device's Darling container (the holder stays; a suspended device is resumed first)
+#   suspend      freeze the device's systemd slice (boots made with ISIM_SCOPE=1); ISIM_RECLAIM=SIZE|all then
+#                asks the kernel to reclaim that much of its memory (to zram/swap, or dropping clean cache pages)
+#   resume       thaw it again and print how long that took
+#   scope        the slice's state and memory (docs/native/RESUME.md)
 #
 # Environment:
 #   ISIM_WORK           work dir (default ~/isim-native): build/ dinst/ dprefix/ run/ bin/ ccache/ devices/ runs/ shots/
@@ -38,6 +42,10 @@
 #   ISIM_SHOT_WAIT      seconds `screenshot` waits for a frame (default 300)
 #   ISIM_HOME_WAIT      seconds `home` waits for the home screen (default 600)
 #   CCACHE_DIR          used for Darling when ccache is installed (default $ISIM_WORK/ccache)
+#   ISIM_SCOPE          1: `boot` runs the container and mtlvk in transient systemd --user scopes in the slice
+#                       isim-<device>.slice (and the holder in isim.slice), so the whole device can be frozen,
+#                       thawed and reclaimed as one cgroup (steps suspend/resume/scope; tools/native/check-freeze.sh)
+#   ISIM_RECLAIM        at `suspend`: how much memory.reclaim to ask for (e.g. 512M, all)
 set -euo pipefail
 X=$(cd "$(dirname "$0")/../.." && pwd)
 N=$X/tools/native
@@ -179,6 +187,16 @@ do_device() {
 }
 
 # --- boot / screenshot / measure / shutdown --------------------------------------------------------------------
+# ISIM_SCOPE=1: everything the device starts on the host lives in one systemd --user slice (docs/native/RESUME.md)
+SLICE=isim-$(systemd-escape "$(basename "$DEV")" 2>/dev/null || basename "$DEV").slice
+scoped() {
+	if [ "${ISIM_SCOPE:-0}" = 1 ]; then
+		command -v systemd-run >/dev/null || die "ISIM_SCOPE=1 needs systemd-run"
+		exec systemd-run --user --scope --quiet --collect --slice="$SLICE" \
+			-p MemoryAccounting=yes -p CPUAccounting=yes -- "$@"
+	fi
+	exec "$@"
+}
 # mtlvk, the Linux side of Metal, for a device made with ISIM_METAL set (mkdev.py adds metalhostd then); it runs
 # outside Darling and listens on the socket metalhostd's job names
 start_mtlvk() {
@@ -189,11 +207,13 @@ start_mtlvk() {
 		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist")
 	stop_mtlvk
 	rm -f "$sock"
-	setsid "$bin" "$sock" < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
+	(scoped setsid "$bin" "$sock") < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
 	p=$!
 	echo "$p" > "$W/run/mtlvk.pid"
 	for _ in $(seq 50); do [ -S "$sock" ] && break; sleep 0.1; done
 	[ -S "$sock" ] || die "mtlvk did not listen on $sock (see $W/runs/mtlvk.log)"
+	# the subshell, systemd-run and setsid exec in turn, so $! is mtlvk itself (setsid forks only for a group leader)
+	[ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$(realpath "$bin")" ] || echo "   (warning: pid $p is not mtlvk yet)"
 	echo "   mtlvk pid $p on $sock"
 }
 stop_mtlvk() {
@@ -226,9 +246,13 @@ do_boot() {
 	local t0b t1b
 	t0b=$(date +%s.%N)
 	echo "$t0b" > "$W/runs/$T.t0"
-	setsid -f sh -c "timeout ${ISIM_BOOT_TIMEOUT:-1800} '$W/bin/darling' shell '/Volumes/SystemRoot$DEV/boot.sh' > '$W/runs/$T.log' 2>&1; echo rc=\$? >> '$W/runs/$T.log'" < /dev/null
-	for _ in $(seq 600); do [ -e "$DEV/simfb.ring" ] && break; sleep 0.5; done
+	# with ISIM_SCOPE=1 the container (darlingserver and every sim process descend from this darling shell) goes
+	# into $SLICE
+	(scoped setsid -f sh -c "timeout ${ISIM_BOOT_TIMEOUT:-1800} '$W/bin/darling' shell '/Volumes/SystemRoot$DEV/boot.sh' > '$W/runs/$T.log' 2>&1; echo rc=\$? >> '$W/runs/$T.log'") < /dev/null
+	rm -f "$W/run/frame.t" "$W/run/home.t"
+	for _ in $(seq 1200); do [ -e "$DEV/simfb.ring" ] && break; sleep 0.25; done
 	t1b=$(date +%s.%N)
+	echo "$t1b" > "$W/run/frame.t"
 	[ -e "$DEV/simfb.ring" ] || die "no framebuffer after 300 s; see $W/runs/$T.log and $DEV/data/var/log/"
 	echo "   first frame after $(python3 -c "print(round($t1b - $t0b, 2))") s; home screen: tools/native/build.sh screenshot"
 }
@@ -254,6 +278,8 @@ do_measure() {
 	nsenter --preserve-credentials -t "$p" -U -m -- python3 "$N/measure.py" "${ISIM_MEASURE_SECS:-10}"
 }
 do_shutdown() {
+	# a frozen darlingserver can't answer the shutdown: thaw first
+	if [ "$(scope_prop FreezerState)" = frozen ]; then systemctl --user thaw "$SLICE" || true; fi
 	# nothing running is fine (run.sh starts with a shutdown)
 	"$W/bin/darling" shutdown || true
 	stop_mtlvk
@@ -312,11 +338,76 @@ do_golden() {
 	echo "   golden $G: $(du -sh "$G/data" | cut -f1)"
 }
 
+# --- suspend / resume (ISIM_SCOPE=1 boots) -----------------------------------------------------------------------
+scope_prop() { systemctl --user show -p "$1" --value "$SLICE" 2>/dev/null || true; }
+scope_cg() {
+	local cg
+	cg=$(scope_prop ControlGroup)
+	[ -n "$cg" ] && [ -d "/sys/fs/cgroup$cg" ] || return 1
+	echo "/sys/fs/cgroup$cg"
+}
+scope_mem() {
+	python3 - "$1" <<-'EOF'
+	import os, sys
+	cg = sys.argv[1]
+	def rd(f):
+	    try:
+	        return open(os.path.join(cg, f)).read()
+	    except OSError:
+	        return ""
+	st = dict(l.split() for l in rd("memory.stat").splitlines() if l.count(" ") == 1)
+	mb = lambda v: "%.0f MB" % (int(v or 0) / 1048576)
+	print("   memory %s (anon %s, file %s, shmem %s), swapped %s, zswap %s; %s threads; %s" % (
+	    mb(rd("memory.current").strip()), mb(st.get("anon")), mb(st.get("file")), mb(st.get("shmem")),
+	    mb(rd("memory.swap.current").strip()), mb(st.get("zswap")),
+	    sum(len(open(os.path.join(d, "cgroup.threads")).read().split()) for d, _, _ in os.walk(cg)),
+	    " ".join(l for l in rd("cgroup.events").splitlines() if l.startswith("frozen"))))
+	EOF
+}
+do_scope() {
+	local cg
+	cg=$(scope_cg) || die "no $SLICE (boot with ISIM_SCOPE=1)"
+	step "scope: $SLICE ($(scope_prop ActiveState), $(scope_prop FreezerState)) $cg"
+	scope_mem "$cg"
+}
+do_suspend() {
+	local cg t a b want
+	cg=$(scope_cg) || die "no $SLICE to suspend (boot with ISIM_SCOPE=1)"
+	step "suspend: $SLICE"
+	scope_mem "$cg"
+	a=$(date +%s.%N)
+	systemctl --user freeze "$SLICE" || die "freeze failed (tools/native/check-freeze.sh)"
+	b=$(date +%s.%N)
+	echo "   frozen in $(python3 -c "print(round(($b - $a) * 1000))") ms"
+	if [ -n "${ISIM_RECLAIM:-}" ]; then
+		[ -w "$cg/memory.reclaim" ] || die "no writable $cg/memory.reclaim (kernel >= 5.19 and a delegated memory controller)"
+		want=$ISIM_RECLAIM
+		case $want in all|max) want=$(cat "$cg/memory.current") ;; esac
+		a=$(date +%s.%N)
+		# EAGAIN when less than asked could be reclaimed: fine, report what is left
+		echo "$want" > "$cg/memory.reclaim" 2>/dev/null || true
+		b=$(date +%s.%N)
+		echo "   reclaim $ISIM_RECLAIM took $(python3 -c "print(round($b - $a, 2))") s"
+		scope_mem "$cg"
+	fi
+}
+do_resume() {
+	local cg a b
+	cg=$(scope_cg) || die "no $SLICE to resume"
+	step "resume: $SLICE"
+	a=$(date +%s.%N)
+	systemctl --user thaw "$SLICE" || die "thaw failed"
+	while grep -q '^frozen 1' "$cg/cgroup.events" 2>/dev/null; do sleep 0.005; done
+	b=$(date +%s.%N)
+	echo "   thawed in $(python3 -c "print(round(($b - $a) * 1000))") ms"
+	scope_mem "$cg"
+}
+
 STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch darling install holder mtlvk launcher runtime device)
 for s in "${STEPS[@]}"; do
 	case $s in
-	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|home|screenshot|measure|shutdown|golden) "do_$s" ;;
+	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|home|screenshot|measure|shutdown|golden|suspend|resume|scope) "do_$s" ;;
 	*) die "unknown step $s (see the header of $0)" ;;
 	esac
 done

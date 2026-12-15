@@ -9,6 +9,8 @@
 #   ISIM_DARLING_TREE   the tree mounted at /opt (default $ISIM_WORK/dinst/opt)
 #   ISIM_RUN            holder state: userns.pid, userns.lock, userns.log (default $ISIM_WORK/run)
 #   DPREFIX             the Darling prefix (default $ISIM_WORK/dprefix)
+#   ISIM_SCOPE          1: start a new holder in a transient systemd --user scope in isim.slice
+#                       (tools/native/build.sh puts the device's own processes in isim-<device>.slice under it)
 #
 # usage: darling-holder.sh <darling args...>   e.g. `shell`, `shell /path/in/darwin`, `shutdown`
 #        darling-holder.sh --pid                prints the holder pid (starting it if needed), for nsenter
@@ -35,8 +37,10 @@ exec 9> "$C/userns.lock"
 flock 9
 if ! p=$(holder); then
 	rm -f "$PIDF"
+	scope=()
+	[ "${ISIM_SCOPE:-0}" = 1 ] && scope=(systemd-run --user --scope --quiet --collect --slice=isim.slice --)
 	# The holder closes every inherited fd above 2, so it doesn't keep a caller's pipe open.
-	setsid unshare -r -m bash -c 'for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done
+	"${scope[@]}" setsid unshare -r -m bash -c 'for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done
 		mount --bind "$1" /opt && echo $$ > "$2" && exec sleep 2147483647' sh "$TREE" "$PIDF" < /dev/null > "$C/userns.log" 2>&1 &
 	for _ in $(seq 50); do p=$(holder) && break; sleep 0.1; done
 	[ -n "$p" ] || { echo "isim darling: no namespace holder, see $C/userns.log" >&2; exit 1; }
