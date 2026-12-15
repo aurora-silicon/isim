@@ -425,7 +425,16 @@ do_boot() {
 	"$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
-	rm -f "$DEV/simfb.ring"*
+	local ring_t=
+	if [ -r "$DEV/sim.env" ]; then
+		ring_t=$(sed -n 's|^SIMFB_RING=||p' "$DEV/sim.env" | head -1)
+		ring_t=${ring_t#/Volumes/SystemRoot}
+	fi
+	rm -f "$DEV/simfb.ring"* "$DEV/simfb.dmabuf.sock"
+	if [ -n "$ring_t" ] && [ "${ring_t#/run/user/}" != "$ring_t" -o "${ring_t#/dev/shm/}" != "$ring_t" ]; then
+		rm -f "${ring_t}"*
+		ln -sfn "$ring_t" "$DEV/simfb.ring"
+	fi
 	# stable in-sim paths: this device at /opt/isim/dev and its runtime at /opt/isim/RuntimeRoot (mkdev.py ISIM_STABLE)
 	if [ -f "$DEV/.isim-stable" ]; then
 		"$W/bin/darling" --bind-dev "$(sed -n 1p "$DEV/.isim-stable")" "$(sed -n 2p "$DEV/.isim-stable")" \
@@ -473,7 +482,11 @@ do_shutdown() {
 	if [ "$(scope_prop FreezerState)" = frozen ]; then systemctl --user thaw "$SLICE" || true; fi
 	# nothing running is fine (run.sh starts with a shutdown)
 	"$W/bin/darling" shutdown || true
-	rm -f "$W/run/device"
+	rm -f "$W/run/device" "$DEV/simfb.dmabuf.sock"
+	if [ -L "$DEV/simfb.ring" ]; then
+		local rt=$(readlink "$DEV/simfb.ring" 2>/dev/null || true)
+		case "$rt" in /run/user/*|/dev/shm/*) rm -f "${rt}"* ;; esac
+	fi
 	stop_mtlvk
 }
 

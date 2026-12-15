@@ -160,6 +160,52 @@ __attribute__((constructor)) static void shim_uptime_init(void)
 	_dyld_register_func_for_add_image(shim_uptime_added);
 }
 
+// isim (native, lean): SIMULATOR_ISIM_POSTER=static keeps SpringBoard on its saved RuntimeSnapshot-...-home.atx
+// wallpaper image instead of transitioning to a live MercuryPosterExtension scene (~106 MB PSS / 30 MB PD saved).
+static BOOL shim_ret_no(id self, SEL sel) { (void) self; (void) sel; return NO; }
+static BOOL shim_ret_yes_arg(id self, SEL sel, long arg) { (void) self; (void) sel; (void) arg; return YES; }
+static void shim_poster_static_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh;
+	(void) slide;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static bool done_home, done_var, done_idle;
+	pthread_mutex_lock(&lock);
+	if (!done_home) {
+		Class c = objc_getClass("PBUIPosterHomeViewController");
+		Method m = c ? class_getInstanceMethod(c, sel_registerName("_snapshotViewShouldBeHidden")) : NULL;
+		if (m) {
+			method_setImplementation(m, (IMP) shim_ret_no);
+			done_home = true;
+			fprintf(stderr, "simshim: static poster: hooked -[PBUIPosterHomeViewController _snapshotViewShouldBeHidden]\n");
+		}
+	}
+	if (!done_idle) {
+		Class c = objc_getClass("PBUIPosterHomeViewController");
+		Method m = c ? class_getInstanceMethod(c, sel_registerName("showsSnapshotWhenIdleForMode:")) : NULL;
+		if (m) {
+			method_setImplementation(m, (IMP) shim_ret_yes_arg);
+			done_idle = true;
+		}
+	}
+	if (!done_var) {
+		Class c = objc_getClass("PBUIPosterVariantViewController");
+		Method m = c ? class_getInstanceMethod(c, sel_registerName("_snapshotViewShouldBeHidden")) : NULL;
+		if (m) {
+			method_setImplementation(m, (IMP) shim_ret_no);
+			done_var = true;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+}
+__attribute__((constructor)) static void shim_poster_static_init(void)
+{
+	const char* e = getenv("SIMULATOR_ISIM_POSTER");
+	if (!e || strcmp(e, "static") != 0 || strcmp(getprogname(), "SpringBoard") != 0)
+		return;
+	_dyld_register_func_for_add_image(shim_poster_static_added);
+}
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
 	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };

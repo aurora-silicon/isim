@@ -232,6 +232,11 @@ def main():
             plistlib.dump({"Session Language": "en-US"}, f, fmt=plistlib.FMT_BINARY)
 
     daemons = os.path.join(dev, "LaunchDaemons")
+    # healthappd fatal-errors at startup if System/Library/Health/FeedItemPlugins was pruned away
+    try:
+        os.makedirs(os.path.join(RT, "System/Library/Health/FeedItemPlugins"), exist_ok=True)
+    except OSError:
+        pass
     shutil.rmtree(daemons, ignore_errors=True)
     os.makedirs(daemons)
     name = "%08x-%s" % (int(hashlib.sha1(dev.encode()).hexdigest()[:8], 16), os.path.basename(dev))
@@ -367,6 +372,14 @@ def main():
         sd = caps["capabilities"]["ScreenDimensionsCapability"]
         sd.update({"main-screen-scale": SCALE, "main-screen-width": W, "main-screen-height": H})
         caps["capabilities"]["displays"][0].update({"scale": SCALE, "width": W, "height": H})
+    hz_env = os.environ.get("ISIM_HZ", "")
+    if hz_env:
+        try:
+            hz_val = int(round(float(hz_env)))
+            if hz_val > 0:
+                caps["capabilities"]["displays"][0]["refreshRate"] = hz_val
+        except ValueError:
+            pass
     if os.environ.get("ISIM_A11Y_LEAN", "") not in ("", "0"):
         axp = os.path.join(data, "Library/Preferences/com.apple.Accessibility.plist")
         ax = {}
@@ -421,12 +434,36 @@ def main():
     fb = hostp("simfb/SimFramebuffer.framework/SimFramebuffer")
     if fb:
         sim["SIMULATOR_FRAMEBUFFER_FRAMEWORK"] = dv(fb)
-        sim["SIMFB_RING"] = dv(dev) + "/simfb.ring"
-        sim["SIMFB_OUT"] = dv(dev) + "/framebuffer.bgra"
+        # Darling shadows /dev/shm with a private tmpfs inside the container; XDG_RUNTIME_DIR (/run/user/<uid>) is a
+        # host tmpfs that shares the same mount inside and outside Darling, eliminating btrfs ring writeback.
+        rdir = os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % os.getuid())
+        ring_shm = os.environ.get("ISIM_RING_SHM", "1") not in ("", "0") and os.path.isdir(rdir) and os.access(rdir, os.W_OK)
+        ring_link = os.path.join(dev, "simfb.ring")
+        if ring_shm:
+            ring_host = os.path.join(rdir, "isim-%s.ring" % udid)
+            sim["SIMFB_RING"] = HOSTPFX + ring_host
+            if os.path.lexists(ring_link):
+                os.unlink(ring_link)
+            os.symlink(ring_host, ring_link)
+        else:
+            if os.path.islink(ring_link):
+                os.unlink(ring_link)
+            sim["SIMFB_RING"] = dv(dev) + "/simfb.ring"
+        sim["SIMFB_DMABUF_SOCK"] = dv(dev) + "/simfb.dmabuf.sock"
+        sim["SIMFB_OUT"] = (dv(dev) + "/framebuffer.bgra") if os.environ.get("ISIM_FB_FILE", "") not in ("", "0") else "none"
+        if os.environ.get("ISIM_HZ"):
+            sim["SIMFB_HZ"] = os.environ["ISIM_HZ"]
     if hid:
         sim["SIMULATOR_HID_SYSTEM_MANAGER"] = dv(hid)
     # lean: park Spotlight.app before its initializers (simshim SIMULATOR_ISIM_PARK; ~190 MB PSS). ISIM_PARK= parks nothing.
     park = os.environ.get("ISIM_PARK", "Spotlight.app")
+    poster = os.environ.get("ISIM_POSTER", "")
+    if ui and poster == "static" and has_snapshot(data, W, H):
+        sim["SIMULATOR_ISIM_POSTER"] = "static"
+        if "MercuryPosterExtension.appex" not in park:
+            park = (park + ",MercuryPosterExtension.appex").lstrip(",")
+    elif poster:
+        sim["SIMULATOR_ISIM_POSTER"] = poster
     if ui and park:
         sim["SIMULATOR_ISIM_PARK"] = park
     # lean: simshim makes an MTLCompilerService (one per Metal client) exit after 30 s idle; ISIM_MTLC_IDLE=0: never
