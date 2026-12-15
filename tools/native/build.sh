@@ -2,7 +2,15 @@
 # isim native: the whole arm64 setup, from source to a SpringBoard screenshot (docs/NATIVE.md "Building and running").
 # Runs on an Apple-silicon Mac running Linux (aarch64, 16 KiB pages); no root, no JIT, no system-wide install.
 #
-# usage: tools/native/build.sh [STEP...]       default: fetch darling install holder mtlvk launcher runtime device
+# usage: tools/native/build.sh [--cross aarch64] [--components LIST] [STEP...]
+#                                        default: fetch darling install holder mtlvk launcher runtime device
+#   --cross aarch64  cross-compile Darling (steps darling, install) on an x86_64 host: the Linux-ELF parts (mldr,
+#                darlingserver, hosttools) against an Arch Linux ARM sysroot (tools/native/mksysroot.sh), the build
+#                tools for the build machine; dinst/ is the same as a native build's and is copied to the Mac as is
+#                (docs/NATIVE.md "Cross-building Darling"). e.g. tools/native/build.sh --cross aarch64 darling install
+#   --components LIST  Darling's COMPONENTS instead of build/darling-options.sh's cli,gui_frameworks,gui_stubs, e.g.
+#                isim (just what the simulator host loads; with -DDARLING_SWIFT=OFF). Builds in build[-cross]-LIST and
+#                installs into dinst-LIST, so it sits next to the full build
 #   fetch        external/darling (isim-darling, branch isim-native) and its submodules at the pinned commits
 #   darling      configure (once) and build Darling in $ISIM_WORK/build (prefix /opt/isim/darling)
 #   install      DESTDIR install into $ISIM_WORK/dinst (the holder mounts dinst/opt at /opt)
@@ -28,6 +36,12 @@
 # Environment:
 #   ISIM_WORK           work dir (default ~/isim-native): build/ dinst/ dprefix/ run/ bin/ ccache/ devices/ runs/ shots/
 #   ISIM_JOBS           build jobs (default nproc); builds run under nice -n 19
+#   ISIM_DARLING_SRC    the Darling source tree (default external/darling)
+#   ISIM_LFS_FROM       a Darling checkout with the real Git LFS files (ICU data, Swift dylibs) to copy instead of
+#                       downloading them from Darling's LFS server
+#   ISIM_SYSROOT        --cross: the aarch64 sysroot (default $ISIM_WORK/sysroot-aarch64, made by mksysroot.sh if absent)
+#   ISIM_CROSS_OPENSSL  --cross: 3 (default) links darlingserver to libcrypto.so.3 (runs on Fedora and Arch); 4: the
+#                       sysroot's default libcrypto.so.4 (Arch only)
 #   ISIM_RT             a RuntimeRoot to use as is (e.g. one copied from another machine)
 #   ISIM_RUNTIME_BUILD  runtime build to fetch (default 24C64: iOS 27.3)
 #   ISIM_DEVICE         device dir (default $ISIM_WORK/devices/iphone)
@@ -63,7 +77,31 @@ t0=$(date +%s)
 step() { echo "== $1 ($(( $(date +%s) - t0 )) s)"; }
 die() { echo "build.sh: $*" >&2; exit 1; }
 
-case $(uname -m) in aarch64|arm64) ;; *) [ -n "${ISIM_ANY_ARCH:-}" ] || die "native isim runs on aarch64 hosts (ISIM_ANY_ARCH=1 to go on anyway)" ;; esac
+DSRC=${ISIM_DARLING_SRC:-$X/external/darling}
+CROSS=
+COMPS=
+ARGS=()
+while [ $# -gt 0 ]; do
+	case $1 in
+	--cross) [ "${2:-}" = aarch64 ] || die "--cross: only aarch64 is supported"; CROSS=$2; shift 2 ;;
+	--cross=*) [ "${1#--cross=}" = aarch64 ] || die "--cross: only aarch64 is supported"; CROSS=aarch64; shift ;;
+	--components) COMPS=${2:?--components LIST}; shift 2 ;;
+	--components=*) COMPS=${1#--components=}; shift ;;
+	*) ARGS+=("$1"); shift ;;
+	esac
+done
+set -- "${ARGS[@]+"${ARGS[@]}"}"
+# the Darling build and install dirs of these options
+BDIR=$W/build${CROSS:+-$CROSS}${COMPS:+-${COMPS//,/_}}
+DINST=$W/dinst${COMPS:+-${COMPS//,/_}}
+
+if [ -n "$CROSS" ]; then
+	# only the build steps make sense on the build machine
+	for s in "$@"; do case $s in fetch|darling|install) ;; *) die "--cross: step $s runs on the aarch64 host, not here" ;; esac; done
+	[ $# -gt 0 ] || set -- darling install
+else
+	case $(uname -m) in aarch64|arm64) ;; *) [ -n "${ISIM_ANY_ARCH:-}" ] || die "native isim runs on aarch64 hosts (ISIM_ANY_ARCH=1 to go on anyway; --cross aarch64 builds Darling here)" ;; esac
+fi
 
 # --- fetch -----------------------------------------------------------------------------------------------------
 # The native fixes are on the forks' isim-native branches; this repo's external/darling gitlink pins an isim-darling
@@ -80,22 +118,129 @@ do_fetch() {
 }
 
 # --- darling ---------------------------------------------------------------------------------------------------
+# --cross aarch64: compiler wrappers and a CMake toolchain file in $B/xtools. The wrappers send Linux compiles and
+# links to clang --target=aarch64-unknown-linux-gnu --sysroot=$ISIM_SYSROOT (lld), and leave every Mach-O compile
+# (Darling passes -target <arch>-apple-...) exactly as a native build has it, so the Mach-O output does not change.
+# The build tools that run during the build (ld64, cctools, wrapgen, ...) are built for this machine by Darling's
+# DARLING_CROSS_BUILD support (src/CMakeLists.txt, host-tools-build/).
+cross_setup() {
+	local B=$1 S=${ISIM_SYSROOT:-$W/sysroot-aarch64} t c
+	for t in clang clang++ ld.lld llvm-ar llvm-ranlib llvm-nm llvm-objcopy llvm-objdump llvm-strip; do
+		command -v "$t" >/dev/null || die "--cross: $t not found (clang, lld and llvm are needed)"
+	done
+	if [ ! -e "$S/usr/lib/libc.so.6" ]; then
+		step "darling: aarch64 sysroot $S (tools/native/mksysroot.sh)"
+		"$N/mksysroot.sh" "$S"
+	fi
+	S=$(cd "$S" && pwd)
+	mkdir -p "$B/xtools"
+	for c in clang clang++; do
+		cat > "$B/xtools/$c" <<-EOF
+		#!/bin/sh
+		# tools/native/build.sh --cross aarch64: Darwin-target (Mach-O) commands go to $c unchanged
+		link=1
+		for a; do
+			case \$a in
+			*-apple-*|-arch) exec $(command -v $c) "\$@" ;;
+			-c|-S|-E|-M|-MM) link= ;;
+			esac
+		done
+		exec $(command -v $c) --target=aarch64-unknown-linux-gnu --sysroot=$S \${link:+-fuse-ld=lld} "\$@"
+		EOF
+		chmod +x "$B/xtools/$c"
+	done
+	cat > "$B/xtools/aarch64-linux.cmake" <<-EOF
+	# tools/native/build.sh --cross aarch64
+	set(CMAKE_SYSTEM_NAME Linux)
+	set(CMAKE_SYSTEM_PROCESSOR aarch64)
+	set(CMAKE_C_COMPILER $B/xtools/clang)
+	set(CMAKE_CXX_COMPILER $B/xtools/clang++)
+	set(CMAKE_ASM_COMPILER $B/xtools/clang)
+	set(CMAKE_AR $(command -v llvm-ar) CACHE FILEPATH "")
+	set(CMAKE_RANLIB $(command -v llvm-ranlib) CACHE FILEPATH "")
+	set(CMAKE_NM $(command -v llvm-nm) CACHE FILEPATH "")
+	set(CMAKE_OBJCOPY $(command -v llvm-objcopy) CACHE FILEPATH "")
+	set(CMAKE_OBJDUMP $(command -v llvm-objdump) CACHE FILEPATH "")
+	set(CMAKE_STRIP $(command -v llvm-strip) CACHE FILEPATH "")
+	set(CMAKE_FIND_ROOT_PATH $S)
+	set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+	set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+	set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE BOTH)
+	set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+	set(ENV{PKG_CONFIG_SYSROOT_DIR} $S)
+	set(ENV{PKG_CONFIG_LIBDIR} $S/usr/lib/pkgconfig:$S/usr/share/pkgconfig)
+	unset(ENV{PKG_CONFIG_PATH})
+	EOF
+}
+
+# Git LFS files of the Darling tree that a checkout without git-lfs leaves as pointers: the ICU data and the prebuilt
+# Swift dylibs (src/external/{icu,swift}). GitHub's LFS answers 404 for them; Darling's LFS server (the submodule's
+# .lfsconfig url) has them. ISIM_LFS_FROM=<another Darling checkout with the real files> copies them from there
+# instead (reflinked). Either way the sha256 is checked against the pointer, and git is told to leave the file be.
+darling_lfs() {
+	local sub url f rel oid n=0
+	for sub in "$DSRC"/src/external/*/; do
+		[ -f "$sub/.lfsconfig" ] || continue
+		url=$(git config -f "$sub/.lfsconfig" lfs.url) || continue
+		while IFS= read -r -d '' f; do
+			head -c 40 "$f" | grep -q '^version https://git-lfs' || continue
+			oid=$(sed -n 's/^oid sha256://p' "$f")
+			rel=${f#"$DSRC"/}
+			[ $n -gt 0 ] || step "darling: Git LFS files (${ISIM_LFS_FROM:-$url ...})"
+			n=$((n + 1))
+			if [ -n "${ISIM_LFS_FROM:-}" ] && [ -f "$ISIM_LFS_FROM/$rel" ]; then
+				cp --reflink=auto "$ISIM_LFS_FROM/$rel" "$f.lfs"
+			else
+				curl -fsSL -H 'Accept: application/vnd.git-lfs' -o "$f.lfs" "$url/objects/$oid" || die "LFS download of $rel failed"
+			fi
+			echo "$oid  $f.lfs" | sha256sum -c --quiet || { rm -f "$f.lfs"; die "LFS file $rel: sha256 mismatch"; }
+			chmod --reference="$f" "$f.lfs"
+			mv "$f.lfs" "$f"
+			git -C "$sub" update-index --assume-unchanged "${f#"$sub"}"
+		done < <(find "$sub" -path "$sub.git" -prune -o -type f -size -1024c -print0)
+	done
+	[ $n -eq 0 ] || echo "   $n files"
+}
+
 do_darling() {
-	local B=$W/build opts=()
-	step "darling: configure"
-	while IFS= read -r o; do opts+=("$o"); done < <("$X/build/darling-options.sh" --args)
-	local cc=()
+	local B=$BDIR opts=() o
+	darling_lfs
+	step "darling: configure${CROSS:+ (cross $CROSS)}${COMPS:+ (components $COMPS)}"
+	while IFS= read -r o; do
+		if [ -n "$COMPS" ] && [ "${o%%=*}" = -DCOMPONENTS ]; then o=-DCOMPONENTS=$COMPS; fi
+		opts+=("$o")
+	done < <("$X/build/darling-options.sh" --args)
+	# the isim component set leaves the Swift overlays out
+	[ -z "$COMPS" ] || opts+=(-DDARLING_SWIFT=OFF)
+	local cc=() tc=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++)
 	if command -v ccache >/dev/null; then
-		export CCACHE_DIR=${CCACHE_DIR:-$W/ccache} CCACHE_BASEDIR=$X CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-30G}
+		export CCACHE_DIR=${CCACHE_DIR:-$W/ccache} CCACHE_BASEDIR=$DSRC CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-30G}
 		cc=(-DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
 	fi
+	if [ -n "$CROSS" ]; then
+		cross_setup "$B"
+		# HOST_CC/HOST_CXX: the build tools, built for this machine. CMAKE_SYSTEM_PROCESSOR also on the command
+		# line: Darling's CMakeLists.txt reads it (DARLING_ARCHS=arm64) before project() loads the toolchain file
+		tc=(-DCMAKE_TOOLCHAIN_FILE="$B/xtools/aarch64-linux.cmake" -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DDARLING_CROSS_BUILD=ON
+			-DHOST_CC="$(command -v clang)" -DHOST_CXX="$(command -v clang++)")
+		# darlingserver links libcrypto. Arch has moved to OpenSSL 4 (libcrypto.so.4), which Fedora (Neo) does not
+		# ship; link the openssl-3 compat package so the binary needs only libcrypto.so.3, present on both.
+		# ISIM_CROSS_OPENSSL=4 links the sysroot's default OpenSSL instead.
+		local S=${ISIM_SYSROOT:-$W/sysroot-aarch64}
+		if [ "${ISIM_CROSS_OPENSSL:-3}" = 3 ]; then
+			[ -e "$S/usr/lib/openssl-3/libcrypto.so" ] || die "$S has no openssl-3 (rerun tools/native/mksysroot.sh)"
+			tc+=(-DOPENSSL_INCLUDE_DIR="$S/usr/include/openssl-3" -DOPENSSL_CRYPTO_LIBRARY="$S/usr/lib/openssl-3/libcrypto.so"
+				-DOPENSSL_SSL_LIBRARY="$S/usr/lib/openssl-3/libssl.so")
+		fi
+	fi
 	# The m3 setup's configure: build/darling-options.sh plus the flags below (no TARGET_i386 on aarch64)
-	[ -f "$B/build.ninja" ] || cmake -S "$X/external/darling" -B "$B" -G Ninja \
-		-DCMAKE_BUILD_TYPE=RelWithDebInfo -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+	[ -f "$B/build.ninja" ] || "${NICE[@]}" cmake -S "$DSRC" -B "$B" -G Ninja \
+		-DCMAKE_BUILD_TYPE=RelWithDebInfo "${tc[@]}" \
 		-DCMAKE_INSTALL_PREFIX=$PREFIX -DENABLE_METAL=OFF \
 		-DCMAKE_C_FLAGS=-fno-objc-constant-literals -DCMAKE_CXX_FLAGS=-fno-objc-constant-literals \
 		"${cc[@]}" "${opts[@]}" > "$W/dconfigure.log" 2>&1 || { tail -40 "$W/dconfigure.log"; die "configure failed"; }
-	"$X/build/darling-options.sh" "$B" >> "$W/dconfigure.log" 2>&1
+	# darling-options.sh BUILD-DIR would put its COMPONENTS back
+	[ -n "$COMPS" ] || "$X/build/darling-options.sh" "$B" >> "$W/dconfigure.log" 2>&1
 	step "darling: build (-j$JOBS, log $W/dbuild.log)"
 	"${NICE[@]}" ninja -C "$B" -j"$JOBS" > "$W/dbuild.log" 2>&1 \
 		|| { grep -E 'FAILED|error:' "$W/dbuild.log" | head -30; tail -20 "$W/dbuild.log"; die "Darling build failed"; }
@@ -103,11 +248,11 @@ do_darling() {
 
 # --- install ---------------------------------------------------------------------------------------------------
 do_install() {
-	local B=$W/build DEST=$W/dinst
+	local B=$BDIR DEST=$DINST
 	[ -f "$B/build.ninja" ] || die "no Darling build in $B (step darling)"
 	step "install: DESTDIR=$DEST"
 	# a running container keeps files of the old install open
-	[ ! -x "$W/bin/darling" ] || "$W/bin/darling" shutdown >/dev/null 2>&1 || true
+	[ -n "$CROSS" ] || [ ! -x "$W/bin/darling" ] || "$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	rm -rf "$DEST.new"
 	DESTDIR=$DEST.new "${NICE[@]}" ninja -C "$B" install > "$W/dinstall.log" 2>&1 || { tail -30 "$W/dinstall.log"; die "install failed"; }
 	local L=$DEST.new$PREFIX/libexec/darling

@@ -214,6 +214,46 @@ mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, Sp
 (sb + PosterBoard), and `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch). A
 comma-separated list of labels also works.
 
+### Cross-building Darling (x86_64 -> aarch64)
+
+Darling's Linux side (mldr, darlingserver, hosttools and the ELF libraries that wrap_elf() wraps) is the only part
+that depends on the host. The Mach-O part is the same clang output on any build machine. So an x86_64 box such as pc
+can build the whole install for a Mac, which helps Macs without clang or cmake (Neo):
+
+```sh
+tools/native/build.sh --cross aarch64 darling install           # dinst/ for /opt/isim/darling, as on m3
+tools/native/build.sh --cross aarch64 --components isim darling install   # just the simulator host's set: dinst-isim/
+```
+
+- `tools/native/mksysroot.sh $ISIM_WORK/sysroot-aarch64` (run by the first `--cross` build) sets up an Arch Linux ARM
+  sysroot. It runs pacman under fakeroot with a private config, database and cache, and skips scriptlets and hooks,
+  so no root is needed. The sysroot holds glibc, gcc (crt files, libstdc++) and the libraries Darling builds
+  against or wraps: openssl, libxml2, fmt, dbus, wayland, libxkbcommon, libglvnd/mesa, glu, X11, cairo, fontconfig,
+  freetype2, fuse2, giflib, libjpeg, libpng, libtiff, libxkbfile, libpulse and ffmpeg. It takes about 1.4 GB and
+  half a minute. The mirror is HTTP only. Set `ISIM_ALARM_KEYRING` to an archlinuxarm keyring directory to have
+  pacman check signatures.
+- `build.sh` writes clang wrappers and a CMake toolchain file into `build-aarch64/xtools`:
+  - Every Darwin-target compile (`-target *-apple-*`, `-arch`) runs clang unchanged, so the Mach-O output matches a
+    native build's.
+  - Linux compiles get `--target=aarch64-unknown-linux-gnu --sysroot=<sysroot>`, and links also get `-fuse-ld=lld`.
+- Darling's `DARLING_CROSS_BUILD` builds the build-time tools for the build machine (`host-tools-build/`), and
+  generators use `DARLING_BUILD_CC`. Nothing built for the target runs during the build.
+  - If qemu-user binfmt is registered (pc has it), a target program that the build did run would still fail on pc,
+    because there is no aarch64 loader at `/lib`.
+- Arch has moved to OpenSSL 4. darlingserver is the only ELF that links libcrypto, and it is linked against the
+  sysroot's `openssl-3` compat package. The result needs only `libcrypto.so.3`, which Fedora (Neo) and Arch both
+  have. `ISIM_CROSS_OPENSSL=4` links libcrypto.so.4 instead (Arch only).
+- Before configuring, `build.sh` replaces any Git LFS pointer under `src/external/*` with the real file and checks
+  its sha256. These are the ICU data and the prebuilt Swift dylibs (about 40 files). GitHub's LFS returns 404 for
+  them, so they come from the `.lfsconfig` server (git-lfs.darlinghq.org), or from another checkout given as
+  `ISIM_LFS_FROM`. Each replaced file is marked `assume-unchanged`.
+- The pc reference build: full set 380 MB / 11296 entries in `dinst/`. A no-change rebuild plus install takes about
+  95 s.
+- To use the result, copy `dinst/` (or `dinst-isim/`) to the Mac as `$ISIM_WORK/dinst`, for example with
+  `rsync -aH --delete`. Then run `build.sh holder` and the remaining steps there.
+  - `bin/mldr` and `bin/darlingserver` keep the file capabilities that `ninja install` gives them on a native build
+    only when the copy preserves xattrs. The rootless holder does not need them.
+
 On aarch64, `make` and build/release/build.sh also leave the JIT out: no external/dynarmic, no arm64jit or
 arm64host steps, no `TARGET_i386=OFF`, and an arm64 simhost. The device's audio settings use volume 0, and no
 host audio socket is set.
