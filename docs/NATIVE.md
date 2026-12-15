@@ -206,13 +206,34 @@ To boot and measure an already built setup, use `tools/native/run.sh [--shims] [
 and `home`, takes screenshots at home+SECONDS (default 0 3 10), then runs `measure` and `shutdown`. The log and
 screenshots go to `$ISIM_WORK/runs/<timestamp>/`.
 
-`tools/native/devloop.sh` is reserved for the app loop: install, launch, tap and screenshot, using the openurl
-queue and simhid taps. TODO: copy it from m3 (`/var/tmp/isim/work/devloop.sh`) once that Mac is free, drop its
-`prep` step (the `dev` job set covers it), and have it call run.sh to boot when the device isn't up.
-
 mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, SpringBoard and what they need), `sbp`
 (sb + PosterBoard), and `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch). A
 comma-separated list of labels also works.
+
+### App dev loop
+
+`tools/native/toolchain.sh` sets up the iOS app toolchain on any Linux host (aarch64 or x86_64; idempotent): Swift
+6.4.3 (GPG-verified), xtool 2.0.0-beta.2, the iOS 27.3 SDK from Xcode_27.3.xip (`xtool sdk install`) and a SwiftPM
+Darwin artifact bundle, in `$ISIM_TC` (default `$ISIM_WORK/toolchain`; source `$ISIM_TC/env.sh`). `toolchain.sh
+verify` builds `tools/native/apps/hello` (org.aurorasilicon.isim.hello: a "Tap me" button at the screen center and a
+"Count: N" label above it).
+
+`tools/native/devloop.sh [APP] [--no-build] [--no-boot] [--no-tap] [--tap X,Y] [--settle S] [--uninstall]` runs the
+loop on the host that runs the device: `xtool dev build --triple arm64-apple-ios-simulator`, then (booting a `dev`
+job-set device with run.sh --keep when its openurl job does not answer) install through installcoordinationd
+(openurl queue `install`), launch through FrontBoard (openurl `launch`), screenshot from simfb.ring, tap over
+simhid.sock and screenshot again. Each step is timed and appended to `$ISIM_WORK/devloop/times.tsv`. A host
+without a toolchain (Neo) builds on another host with `ISIM_BUILD_HOST=pc`: the app source is rsynced there, built
+with `~/isim-native/toolchain` and the .app is rsynced back. `devloop.sh build` only builds, and `devloop.sh check`
+pings the openurl job. It is m3's `work/devloop.sh` without its `prep` step, which the `dev` job set covers.
+
+Hello build times (xtool dev build, Swift 6.4.3, iOS 27.3 SDK):
+
+| host | clean | no-op | incremental (one-line edit) |
+| --- | --- | --- | --- |
+| m3 (M3 Pro, native) | 6.1 s (8.6 s first) | 1.2 s | 2.9-3.2 s |
+| pc (x86_64, 24 threads, load average 45-75 from other builds) | 13.1 s | 1.5-2.8 s | 5.3-5.9 s |
+| `ISIM_BUILD_HOST=pc` from another LAN host (rsync both ways) | 10.2 s | 3.6 s | |
 
 ### Cross-building Darling (x86_64 -> aarch64)
 
