@@ -15,7 +15,7 @@ simhost from host/simhost/simhost-arm64. Every path handed to Darling is the hos
 Environment: ISIM_RT (default runtime root), ISIM_METAL=all|<proc,...> (Metal through metalhostd -> mtlvk;
 unset: software CoreAnimation), ISIM_MTLVK_SOCKET, ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
 ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging,
-ISIM_PARK=<substr,...> executables simshim parks before their initializers (default Spotlight.app; empty: none),
+ISIM_PARK=<substr,...> executables simshim parks before their initializers (default: none),
 ISIM_MTLC_IDLE=<s> seconds an idle MTLCompilerService lives before it exits (simshim; unset: 30, 0: never).
 
 Lean (docs/native/LEAN.md):
@@ -51,10 +51,11 @@ TINY = ["cfprefsd.xpc.daemon", "cfprefsd.xpc.daemon.system", "notifyd", "syslogd
 UI_SLIM = ["backboardd", "SpringBoard", "TextInput.kbd", "FileCoordination", "InputUI", "assistantd", "campo",
            "corespeechd", "sleepd", "eligibilityd"]
 SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd", "InputUI"]
-# On-demand app-backing daemons (MachServices, LaunchEvents stripped in lean): 0 boot/idle cost until opened
+# Keep Mach services available for apps and Today View. In lean, launchd starts them on request.
 APP_ONDEMAND = ["assetsd", "WebBookmarks.webbookmarksd", "accountsd", "financed", "passd", "calaccessd", "contactsd",
                 "healthd", "healthappd", "identityservicesd", "medialibraryd", "locationd", "geod", "Maps.mapssyncd",
-                "FileProvider", "DesktopServicesHelper", "nanoregistryd", "navd"]
+                "FileProvider", "DesktopServicesHelper", "nanoregistryd", "navd",
+                "chronod", "weatherd", "newsd", "biomed", "siriactionsd"]
 # dev: sbp + app install (installcoordinationd, on demand) + app-backing on-demand daemons + isim openurl host job
 DEV = SB + ["PosterBoard", "installcoordinationd"] + APP_ONDEMAND + ["com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
@@ -131,7 +132,7 @@ def golden_key(jobs, rt):
         dt = hashlib.sha1(f.read()).hexdigest()
     metal = os.environ.get("ISIM_METAL", "")
     s = "|".join(["v2", build, dt, ",".join(sorted(jobs)), "" if metal == "0" else metal,
-                  os.environ.get("ISIM_PARK", "Spotlight.app"), os.environ.get("ISIM_STABLE", "1")])
+                  os.environ.get("ISIM_PARK", ""), os.environ.get("ISIM_STABLE", "1")])
     if SCALE != 3:   # the poster snapshot and every backing store are per screen size
         s += "|scale%d" % SCALE
     return build + "-" + hashlib.sha1(s.encode()).hexdigest()[:12]
@@ -346,7 +347,7 @@ def main():
     with open(audio_settings, "wb") as f:
         plistlib.dump(dict({"sim_ringer_state": 1, "sim_volume": 0}, **uids), f)
     os.makedirs(os.path.join(data, "Media"), exist_ok=True)
-    # a widget-free home screen (x86sim prep::icon_state): no chronod / WidgetRenderer needed
+    # Keep the initial Home Screen simple. Today View still loads its widgets via chronod.
     sbd = os.path.join(data, "Library/SpringBoard")
     os.makedirs(sbd, exist_ok=True)
     if ui and not os.path.exists(os.path.join(sbd, "IconState.plist")):
@@ -455,7 +456,7 @@ def main():
             sim["SIMFB_HZ"] = os.environ["ISIM_HZ"]
     if hid:
         sim["SIMULATOR_HID_SYSTEM_MANAGER"] = dv(hid)
-    # lean: park Spotlight.app before its initializers (simshim SIMULATOR_ISIM_PARK; ~190 MB PSS). ISIM_PARK= parks nothing.
+    # Park the wallpaper extension only after a usable snapshot exists.
     park = os.environ.get("ISIM_PARK", "")
     poster = os.environ.get("ISIM_POSTER", "")
     if ui and poster == "static" and has_snapshot(data, W, H):
