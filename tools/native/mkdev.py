@@ -454,6 +454,16 @@ def main():
     with open(os.path.join(dev, "boot.sh"), "w") as f:
         f.write("#!/bin/sh\n# /var/mobile as x86sim's boot leaves it: Library writable, Media the device's\n"
                 "mkdir -p /var/mobile/Library; [ -e /var/mobile/Media ] || ln -s %s /var/mobile/Media\n" % q(home + "/Media"))
+        # time zone: ISIM_TZ, else <devdir>/timezone, else the host one (as a Mac simulator does; x86sim boot/mod.rs).
+        # Darling's /usr/share/zoneinfo is the host's. Set in boot.sh, not data/, so goldens stay zone-free.
+        tz = os.environ.get("ISIM_TZ", "")
+        if not tz and os.path.isfile(os.path.join(dev, "timezone")):
+            with open(os.path.join(dev, "timezone")) as tf:
+                tz = tf.read().strip()
+        if not tz:
+            tz = os.path.realpath("/etc/localtime").partition("/zoneinfo/")[2]
+        if tz and os.path.isfile(os.path.join("/usr/share/zoneinfo", tz)):
+            f.write("ln -sf %s /private/etc/localtime\n" % q("/usr/share/zoneinfo/" + tz))
         f.write("exec %s /usr/bin/env %s %s %s\n" % (
             q(SIMHOST), args, q(rt + "/sbin/launchd_sim"), q(home + "/var/run/launchd_bootstrap.plist")))
     os.chmod(os.path.join(dev, "boot.sh"), 0o755)
