@@ -15,6 +15,7 @@
 #                `cli/x86sim runtime fetch $ISIM_RUNTIME_BUILD` (Apple's CDN, no Apple ID); linked as $ISIM_WORK/rt
 #   device       tools/native/mkdev.py $ISIM_DEVICE $ISIM_JOBSET
 #   boot         boot the device in Darling (background) and wait for its first frame
+#   home         wait for the home screen (backboardd dismissing the boot logo) and print the time since boot
 #   screenshot   the latest frame of the device's SimFramebuffer ring as a PNG in $ISIM_WORK/shots/
 #   measure      PSS / process count / CPU of the running container
 #   shutdown     stop the device's Darling container (the holder stays)
@@ -30,6 +31,7 @@
 #                       (Honeykrisp), which `boot` then starts; unset: software CoreAnimation, as the first m3 boots
 #   ISIM_BOOT_TIMEOUT   seconds before the booted container is stopped (default 1800)
 #   ISIM_SHOT_WAIT      seconds `screenshot` waits for a frame (default 300)
+#   ISIM_HOME_WAIT      seconds `home` waits for the home screen (default 600)
 #   CCACHE_DIR          used for Darling when ccache is installed (default $ISIM_WORK/ccache)
 set -euo pipefail
 X=$(cd "$(dirname "$0")/../.." && pwd)
@@ -235,6 +237,15 @@ do_boot() {
 	[ -e "$DEV/simfb.ring" ] || die "no framebuffer after 300 s; see $W/runs/$T.log and $DEV/data/var/log/"
 	echo "   first frame after $(python3 -c "print(round($t1b - $t0b, 2))") s; home screen: tools/native/build.sh screenshot"
 }
+do_home() {
+	local log=$DEV/data/var/log/com.apple.backboardd.log t0 th
+	t0=$(cat "$(ls -t "$W"/runs/boot-*.t0 2>/dev/null | head -1)" 2>/dev/null) || die "no boot to wait for (step boot)"
+	for _ in $(seq $(( ${ISIM_HOME_WAIT:-600} * 4 ))); do grep -q "Dismissing boot logo" "$log" 2>/dev/null && break; sleep 0.25; done
+	grep -q "Dismissing boot logo" "$log" 2>/dev/null || die "no home screen after ${ISIM_HOME_WAIT:-600} s; see $log"
+	th=$(date +%s.%N)
+	echo "$th" > "$W/run/home.t"
+	echo "   home after $(python3 -c "print(round($th - $t0, 2))") s"
+}
 do_screenshot() {
 	mkdir -p "$W/shots"
 	local out
@@ -257,7 +268,7 @@ STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch darling install holder mtlvk launcher runtime device)
 for s in "${STEPS[@]}"; do
 	case $s in
-	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|screenshot|measure|shutdown) "do_$s" ;;
+	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|home|screenshot|measure|shutdown) "do_$s" ;;
 	*) die "unknown step $s (see the header of $0)" ;;
 	esac
 done

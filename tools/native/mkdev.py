@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Device generator for native isim (a port of the launcher's mksimdevice.rs make()/prepare_data/runtime_job).
 
-usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|sbp|job,job,...]
+usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|sbp|dev|job,job,...]
 
 Writes <devdir>/{LaunchDaemons,capabilities.plist,sim.env,boot.sh,direct.sh} and <devdir>/data/:
   - LaunchDaemons: the runtime's plists for the chosen jobs (per-job logs in data/var/log), plus isim's own jobs
@@ -14,7 +14,8 @@ simhost from host/simhost/simhost-arm64. Every path handed to Darling is the hos
 
 Environment: ISIM_RT (default runtime root), ISIM_METAL=all|<proc,...> (Metal through metalhostd -> mtlvk;
 unset: software CoreAnimation), ISIM_MTLVK_SOCKET, ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
-ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging.
+ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging,
+ISIM_PARK=<substr,...> executables simshim parks before their initializers (default Spotlight.app; empty: none).
 """
 import argparse, json, os, plistlib, shutil, hashlib
 
@@ -34,6 +35,8 @@ TINY = ["cfprefsd.xpc.daemon", "cfprefsd.xpc.daemon.system", "notifyd", "syslogd
 UI_SLIM = ["backboardd", "SpringBoard", "TextInput.kbd", "FileCoordination", "InputUI", "assistantd", "campo",
            "corespeechd", "sleepd", "eligibilityd"]
 SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd", "InputUI"]
+# dev: sbp + app install (installcoordinationd, on demand) + isim's openurl host job (simctl-style install/launch)
+DEV = SB + ["PosterBoard", "installcoordinationd", "com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
          "distnoted.xpc.daemon", "sleepd"]
 EAGER = ["com.apple." + j for j in EAGER]
@@ -57,7 +60,7 @@ def main():
     SIMHOST = HOSTPFX + os.path.realpath(os.path.join(HOST, "simhost/simhost-arm64"))
     dev = os.path.realpath(a.devdir)
     which = a.jobs
-    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"]}.get(which) or which.split(",")
+    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"], "dev": MIN + DEV}.get(which) or which.split(",")
     jobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
     os.makedirs(dev, exist_ok=True)
     rtreal = os.path.realpath(RT)
@@ -88,6 +91,8 @@ def main():
     shutil.rmtree(angels, ignore_errors=True)
     os.makedirs(angels)
 
+    ours = [j for j in jobs if j.startswith("com.x86sim.")]
+    jobs = [j for j in jobs if j not in ours]
     for job in jobs:
         src = None
         for d in ["System/Library/LaunchDaemons", "Developer/Library/LaunchDaemons"]:
@@ -163,6 +168,12 @@ def main():
         ourjob("com.x86sim.indigohid", hostp("indigohid/indigohid"), ["IndigoHIDRegistrationPort", "com.x86sim.indigohid.port"])
     else:
         hid = None
+    # isim's openurl (host/openurl): app install/launch/openurl for the dev loop, through isim's own bridge code
+    if "com.x86sim.openurl" in ours and hostp("openurl/openurl"):
+        ourjob("com.x86sim.openurl", hostp("openurl/openurl"), env={"X86SIM_BRIDGE": "own"})
+    for j in ours:
+        if j != "com.x86sim.openurl":
+            print("skip (unknown host job):", j)
     # audio settings / devices as Apple's simulator writes them; volume 0 and no host audio (X86SIM_AUDIO_SOCKET unset)
     uids = {"sim_input_device_uid": "__sim__hostUseSystemDefaultDeviceUID", "sim_output_device_uid": "BuiltInSpeakerDevice"}
     audio_devices = os.path.join(data, "var/run/com.apple.coresimulator.audio.plist")
@@ -244,6 +255,10 @@ def main():
         sim["SIMFB_OUT"] = dv(dev) + "/framebuffer.bgra"
     if hid:
         sim["SIMULATOR_HID_SYSTEM_MANAGER"] = dv(hid)
+    # lean: park Spotlight.app before its initializers (simshim SIMULATOR_ISIM_PARK; ~190 MB PSS). ISIM_PARK= parks nothing.
+    park = os.environ.get("ISIM_PARK", "Spotlight.app")
+    if ui and park:
+        sim["SIMULATOR_ISIM_PARK"] = park
     for k, v in os.environ.items():
         if k.startswith("ISIM_SIMENV_"):
             sim[k[len("ISIM_SIMENV_"):]] = v

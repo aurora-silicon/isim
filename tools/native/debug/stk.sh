@@ -1,11 +1,12 @@
 #!/bin/bash
 # stk.sh <pgrep -f pattern> [out]: attach gdb to a running Darling process, print every thread's
 # pc/lr and its x29 frame chain, then symbolize the addresses against the sim shared cache.
-I=/var/tmp/isim
+W=${ISIM_WORK:-$HOME/isim-native}
+mkdir -p "$W/runs"
 P=$(pgrep -u "$(id -u)" -f "$1" | head -1)
 [ -n "$P" ] || { echo "no process for $1"; exit 1; }
-OUT=${2:-$I/work/runs/stk-$P.txt}
-G=$I/work/runs/stk.gdb
+OUT=${2:-$W/runs/stk-$P.txt}
+G=$W/runs/stk.gdb
 cat > $G <<'EOF'
 set pagination off
 set confirm off
@@ -34,6 +35,6 @@ end
 detach
 quit
 EOF
-h=$(cat $I/run-isim/userns.pid)
+h=$("$W/bin/darling" --pid)
 nsenter --preserve-credentials -t "$h" -U -m -- gdb -nx -batch -p "$P" -x "$G" 2>/dev/null | grep '^T' > "$OUT"
 echo "pid $P -> $OUT ($(wc -l < "$OUT") threads)"

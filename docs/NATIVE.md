@@ -165,6 +165,12 @@ Single processes (warm container, bash `time`):
 A C process uses RSS 21.5 MB, PSS 15.3 MB and 3.0 MB private dirty. Before the records, each process kept the
 whole 2.1 GB cache resident.
 
+With the `sbp` set and Metal through mtlvk, a device's first boot takes 42–45 s to reach home, and icons fill in
+10–15 s after that. A warm boot of the same device reaches home in 10.0 s with everything drawn by home+1 s.
+docs/native/GOLDEN.md describes seeding new devices from a golden device so that a first boot behaves like a warm
+one. mkdev parks Spotlight.app by default (`SIMULATOR_ISIM_PARK`, set from `ISIM_PARK`): libsimshim stops it before
+its initializers run, which saves about 190 MB PSS. This replaces the JIT's `X86SIM_A64_SLIM_PARK`.
+
 ## Building and running
 
 On the aarch64 Mac, as a normal user, with clang, cmake, ninja, cargo, python3, util-linux (`unshare`,
@@ -187,11 +193,17 @@ tools/native/build.sh measure shutdown
 | `runtime` | `$ISIM_RT` if set, else `runtimes/ios-*-$ISIM_RUNTIME_BUILD-arm64`, else `cli/x86sim runtime fetch 24C64` (Apple's CDN, no Apple ID). The result is linked as `$ISIM_WORK/rt` |
 | `device` | `mkdev.py --runtime $ISIM_WORK/rt $ISIM_DEVICE ${ISIM_JOBSET:-sb}` (`ISIM_METAL=all` for Metal) |
 | `boot` | `darling shutdown`, rotates the device's logs, then runs `setsid timeout 1800 darling shell <dev>/boot.sh` (logs in `$ISIM_WORK/runs/`). Starts mtlvk if the device uses Metal, and waits for `simfb.ring` |
+| `home` | waits for backboardd's "Dismissing boot logo" and prints the time since boot |
 | `screenshot`, `measure`, `shutdown` | simfb2png.py on the ring; measure.py inside the holder's namespaces (PSS/RSS/CPU of mldr and darlingserver); stop the container and mtlvk |
 
-For iterating on an already built setup, `tools/native/devloop.sh [--shims] [--mtlvk] [--keep]` chains `shutdown`,
-optional rebuilds, `device`, `boot`, `screenshot`, `measure` and `shutdown`, and saves the log and screenshot in
-`$ISIM_WORK/runs/<timestamp>/`.
+For iterating on an already built setup, use `tools/native/devloop.sh [--shims] [--mtlvk] [--no-device] [--keep]
+[SECONDS...]`. It runs `shutdown`, optional rebuilds, `device` (left out with `--no-device` for a warm boot), `boot`
+and `home`, takes screenshots at home+SECONDS (default 0 3 10), then runs `measure` and `shutdown`. The log and
+screenshots go to `$ISIM_WORK/runs/<timestamp>/`.
+
+mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, SpringBoard and what they need), `sbp`
+(sb + PosterBoard), and `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch). A
+comma-separated list of labels also works.
 
 On aarch64, `make` and build/release/build.sh also leave the JIT out: no external/dynarmic, no arm64jit or
 arm64host steps, no `TARGET_i386=OFF`, and an arm64 simhost. The device's audio settings use volume 0, and no
@@ -204,3 +216,6 @@ host audio socket is set.
 - Per-job logs are in `<dev>/data/var/log/<label>.log`. launchd_sim's own logs are in the same directory.
   `LOGIPC=1` at device creation logs bootstrap IPC.
 - `X86SIM_A64_STATS=1` (via `ISIM_SIMENV_X86SIM_A64_STATS=1` when making the device) prints what libsimshim patched.
+- tools/native/debug/: stk.sh (all threads' frame chains of a running process), cachesym.py (shared cache address →
+  image and symbol), psamp.c (user-space IP sampler) and tsdscan.c (TSD reads in a cache file). The m3 bring-up
+  log, with each problem and its fix in order, is in docs/native/NATIVE-NOTES.md.

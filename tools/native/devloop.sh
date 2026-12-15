@@ -1,38 +1,50 @@
 #!/bin/bash
 # isim native: one development iteration on an already built setup (tools/native/build.sh has run once).
-# Stops the device, optionally rebuilds the guest shims and/or mtlvk, recreates the device, boots it, takes a
-# screenshot and a measurement, and stops it again. Output goes to $ISIM_WORK/runs/<timestamp>/.
+# Stops the device, optionally rebuilds the guest shims and/or mtlvk, recreates the device, boots it, prints the
+# times to first frame and to the home screen, takes screenshots at home+N s, measures the container and stops it.
+# Output (log, screenshots) goes to $ISIM_WORK/runs/<timestamp>/.
 #
-# usage: tools/native/devloop.sh [--shims] [--mtlvk] [--keep]
-#   --shims   rebuild host/<name>/arm64 first (after changing host/)
-#   --mtlvk   rebuild linux/mtlvk first (after changing linux/mtlvk)
-#   --keep    leave the device running at the end (default: shut it down)
-# Environment: as tools/native/build.sh (ISIM_WORK, ISIM_DEVICE, ISIM_JOBSET, ISIM_METAL, ...).
-#
-# TODO: reconcile with the devloop.sh used on m3 (/var/tmp/isim) once that Mac is free again; this version only
-# chains build.sh steps and records their output.
+# usage: tools/native/devloop.sh [--shims] [--mtlvk] [--no-device] [--keep] [SECONDS...]
+#   --shims      rebuild host/<name>/arm64 first (after changing host/)
+#   --mtlvk      rebuild linux/mtlvk first (after changing linux/mtlvk)
+#   --no-device  boot the existing device as it is (a warm boot) instead of recreating it (a first boot)
+#   --keep       leave the device running at the end (default: shut it down)
+#   SECONDS      screenshot offsets after the home screen (default: 0 3 10)
+# Environment: as tools/native/build.sh (ISIM_WORK, ISIM_DEVICE, ISIM_JOBSET, ISIM_METAL, ISIM_PARK, ...).
+# (This replaces m3's runboot.sh / bootshots.sh / measure.sh.)
 set -euo pipefail
 N=$(cd "$(dirname "$0")" && pwd)
 W=${ISIM_WORK:-$HOME/isim-native}
 export ISIM_WORK=$W
-pre=() keep=
+DEV=${ISIM_DEVICE:-$W/devices/iphone}
+pre=() mk=device keep= shots=()
 for a in "$@"; do
 	case $a in
 	--shims) pre+=(shims) ;;
 	--mtlvk) pre+=(mtlvk) ;;
+	--no-device) mk= ;;
 	--keep) keep=1 ;;
-	*) echo "usage: $0 [--shims] [--mtlvk] [--keep]" >&2; exit 2 ;;
+	*[!0-9.]* | "") echo "usage: $0 [--shims] [--mtlvk] [--no-device] [--keep] [SECONDS...]" >&2; exit 2 ;;
+	*) shots+=("$a") ;;
 	esac
 done
+[ ${#shots[@]} -gt 0 ] || shots=(0 3 10)
 run=$W/runs/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$run"
-steps=(shutdown "${pre[@]}" device boot screenshot measure)
-[ -n "$keep" ] || steps+=(shutdown)
-echo "devloop: ${steps[*]} -> $run"
-"$N/build.sh" "${steps[@]}" 2>&1 | tee "$run/devloop.log"
-st=${PIPESTATUS[0]}
-# the newest screenshot belongs to this run
-shot=$(ls -t "$W"/shots/*.png 2>/dev/null | head -1 || true)
-[ -n "$shot" ] && cp --reflink=auto "$shot" "$run/"
-echo "devloop: exit $st, log $run/devloop.log${shot:+, shot $run/$(basename "$shot")}"
-exit "$st"
+exec > >(tee "$run/devloop.log") 2>&1
+echo "devloop: $run"
+"$N/build.sh" shutdown "${pre[@]}" $mk boot home
+th=$(cat "$W/run/home.t")
+for s in "${shots[@]}"; do
+	python3 - "$th" "$s" <<'EOF'
+import sys, time
+t = float(sys.argv[1]) + float(sys.argv[2]) - time.time()
+if t > 0:
+    time.sleep(t)
+EOF
+	out=$run/$(basename "$DEV")-h$s.png
+	python3 "$N/simfb2png.py" "$DEV/simfb.ring" "$out" --wait 2 >/dev/null && echo "shot $out (home+$s s)"
+done
+"$N/build.sh" measure
+[ -n "$keep" ] || "$N/build.sh" shutdown
+echo "devloop: done, log $run/devloop.log"

@@ -1,5 +1,8 @@
 # isim native: iOS simulator runtime on Darling, arm64 Linux (m3)
 
+> Bring-up log from m3. Paths are m3's `/var/tmp/isim` layout. In this repo: `work/mkdev/mkdev.py` is
+> tools/native/mkdev.py, `work/tools/*` are tools/native/debug/ and tools/native/devloop.sh, and docs/NATIVE.md is the summary.
+
 Path: Darling host dyld (`useSimulatorDyld`) → runtime `usr/lib/dyld_sim` → `dyld_sim_shared_cache_arm64{,.01}` at 0x1C0000000.
 There is no JIT. The sim cache links the host's (Darling's) libsystem_{kernel,platform,pthread} through `libsystem_sim_*_host`.
 
