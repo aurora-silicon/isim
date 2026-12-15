@@ -32,6 +32,9 @@
 #                asks the kernel to reclaim that much of its memory (to zram/swap, or dropping clean cache pages)
 #   resume       thaw it again and print how long that took
 #   scope        the slice's state and memory (docs/native/RESUME.md)
+#   viewer       tools/native/view: isim-view, the device's window (Wayland; with --cross aarch64 the aarch64 binary)
+#   view         open the device in a window (isim-view $ISIM_VIEW_ARGS, e.g. --bezel; runs until it is closed;
+#                docs/NATIVE.md "The device window")
 #
 # Environment:
 #   ISIM_WORK           work dir (default ~/isim-native): build/ dinst/ dprefix/ run/ bin/ ccache/ devices/ runs/ shots/
@@ -61,6 +64,8 @@
 #                       isim-<device>.slice (and the holder in isim.slice), so the whole device can be frozen,
 #                       thawed and reclaimed as one cgroup (steps suspend/resume/scope; tools/native/check-freeze.sh)
 #   ISIM_RECLAIM        at `suspend`: how much memory.reclaim to ask for (e.g. 512M, all)
+#   ISIM_VIEW_BIN       at `view`: the isim-view to run (default tools/native/view/target/release/isim-view)
+#   ISIM_VIEW_ARGS      at `view`: more isim-view options (--bezel, --size pixels, --fullscreen, --stats)
 #   ISIM_MTLVK_BIN      at `boot`: the mtlvk to run (default linux/mtlvk/target/release/mtlvk)
 #   ISIM_MTLVK_CACHE    at `boot`: mtlvk's cache root (default <device>/data/var/isim/mtlvk, which goldens carry;
 #                       keyed inside by GPU driver and mtlvk build, plus Mesa's shader cache in mesa/); 0: no
@@ -104,7 +109,7 @@ DINST=$W/dinst${COMPS:+-${COMPS//,/_}}
 
 if [ -n "$CROSS" ]; then
 	# only the build steps make sense on the build machine
-	for s in "$@"; do case $s in fetch|darling|install) ;; *) die "--cross: step $s runs on the aarch64 host, not here" ;; esac; done
+	for s in "$@"; do case $s in fetch|darling|install|viewer) ;; *) die "--cross: step $s runs on the aarch64 host, not here" ;; esac; done
 	[ $# -gt 0 ] || set -- darling install
 else
 	case $(uname -m) in aarch64|arm64) ;; *) [ -n "${ISIM_ANY_ARCH:-}" ] || die "native isim runs on aarch64 hosts (ISIM_ANY_ARCH=1 to go on anyway; --cross aarch64 builds Darling here)" ;; esac
@@ -301,6 +306,25 @@ do_mtlvk() {
 	step "mtlvk: cargo build --release"
 	(cd "$X/linux/mtlvk" && "${NICE[@]}" cargo build --release -j"$JOBS")
 	command -v vulkaninfo >/dev/null && vulkaninfo --summary 2>/dev/null | grep -m3 -E 'deviceName|driverName' || true
+}
+do_viewer() {
+	if [ -n "$CROSS" ]; then
+		step "viewer: cargo build --release --target aarch64-unknown-linux-gnu"
+		(cd "$N/view" && CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER:-aarch64-linux-gnu-gcc} \
+			"${NICE[@]}" cargo build --release -j"$JOBS" --target aarch64-unknown-linux-gnu)
+		echo "   ${CARGO_TARGET_DIR:-$N/view/target}/aarch64-unknown-linux-gnu/release/isim-view"
+	else
+		step "viewer: cargo build --release"
+		(cd "$N/view" && "${NICE[@]}" cargo build --release -j"$JOBS")
+	fi
+}
+do_view() {
+	local bin=${ISIM_VIEW_BIN:-${CARGO_TARGET_DIR:-$N/view/target}/release/isim-view}
+	[ -x "$bin" ] || die "no $bin (step viewer builds it)"
+	[ -n "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-0" ] || die "no Wayland session (WAYLAND_DISPLAY)"
+	step "view: $DEV"
+	# shellcheck disable=SC2086 # ISIM_VIEW_ARGS is a list of options
+	"$bin" "$DEV" ${ISIM_VIEW_ARGS:-}
 }
 do_launcher() {
 	step "launcher: cargo build --release"
@@ -598,7 +622,7 @@ STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch darling install holder mtlvk launcher runtime device)
 for s in "${STEPS[@]}"; do
 	case $s in
-	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|home|screenshot|measure|shutdown|golden|suspend|resume|scope) "do_$s" ;;
+	fetch|darling|install|holder|shims|mtlvk|viewer|launcher|runtime|device|boot|home|screenshot|measure|shutdown|golden|suspend|resume|scope|view) "do_$s" ;;
 	*) die "unknown step $s (see the header of $0)" ;;
 	esac
 done

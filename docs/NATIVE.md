@@ -24,7 +24,7 @@ booted device (metalhostd → mtlvk) is wired up and is the next step.
  darlingserver (Mach IPC, VM, memfds)        ◄────── every Darwin process (RPC)
  mtlvk (Vulkan: Honeykrisp) ◄── AF_UNIX ──────────── metalhostd (MTLSimDriver host side, launchd_sim job)
  SimFramebuffer ring  <dev>/simfb.ring ◄──────────── backboardd + SimFramebuffer.framework (host/simfb)
- simfb2png.py / launcher readers                     launchd_sim ◄─ simhost-arm64 ◄─ boot.sh
+ simfb2png.py, isim-view, launcher readers           launchd_sim ◄─ simhost-arm64 ◄─ boot.sh
                                                      every job: DYLD_INSERT_LIBRARIES = libsimshim (+ simaudio)
 ```
 
@@ -181,6 +181,76 @@ dropped the blob. Now:
 On pc, with lavapipe on the CPU (pc has no GPU tests), `selftest-compute` takes 0.125 s cold and lowers 6 functions.
 Warm, it takes 0.040 s and reads all 6 from the cache. The device is ready 0.12 s after main (instance +0.02,
 devices +0.05). With early listen, the socket is up at +0.008 s.
+
+### The device window (isim-view)
+
+x86Sim shows a device in a browser: `x86sim serve` encodes the screen as H.264/JPEG over a WebSocket, and a Chromium
+`--app` window plays it. Native has its own window instead: `tools/native/view` (`isim-view`), a small Wayland
+client. Its protocol code is pure Rust, so the aarch64 build links nothing beyond glibc (0.85 MB stripped).
+
+```
+tools/native/build.sh viewer                       # cargo build (--cross aarch64 viewer: the aarch64 binary, on pc)
+tools/native/build.sh view                         # or: isim-view <dev> [--bezel] [--size points|pixels|F] [--fullscreen]
+ISIM_VIEW_ARGS=--bezel tools/native/build.sh view
+```
+
+- **Zero-copy.** The window maps `<dev>/simfb.ring` once and gives the compositor a `wl_shm` pool over the ring
+  file, with one `wl_buffer` per slot. A new frame is one `attach`+`commit` of the slot simfb just published, and
+  the viewer never touches pixels. simfb never writes the latest slot, so the compositor can read it at its leisure.
+- **Present on damage, no polling.**
+  - A thread waits on the ring's seq futex (simfb v2 wakes it on each publish) and pokes the main loop through an
+    eventfd.
+  - simfb republishes an unchanged frame at most once a second; the viewer skips those.
+  - Frame callbacks throttle a busy screen to the compositor's rate. A hidden window stops presenting.
+  - While the window is visible, a 1 s timer keeps the ring's `want_ns` ahead; otherwise simfb publishes at most 1/s.
+  - inotify notices a new boot's ring and changes to `<data>/orientation`.
+- **Scaling.** The window opens at the phone's size in points (panel px / `SIMULATOR_MAINSCREEN_SCALE`). A
+  `wp_viewport` scales the screen to whatever size the compositor gives, keeping the aspect (letterboxed) and
+  honouring fractional scale. `--size pixels` (Ctrl+Shift+0) asks for one screen pixel per output pixel.
+- **Bezel-free by default.** `--bezel` (Ctrl+Shift+B) adds a drawn frame: a subsurface with an empty input region.
+  Its side buttons are clickable: volume, action and side/lock.
+- **Rotation.** On `rotate left|right`, simhid writes `<data>/orientation`. The screen subsurface then turns via
+  `set_buffer_transform`, so the compositor rotates it without a copy. Input is unrotated the way the launcher does
+  it.
+- **Input** goes over `<dev>/data/simhid.sock` (docs/protocols/SIMHID.md):
+  - The left button is a finger. Edge swipes start within 4% of an edge. Alt+drag pinches about the centre.
+  - The wheel and touchpad scroll (`wheel notch|px|end`). A touchscreen's touches pass straight through.
+  - The keyboard sends raw evdev codes as HID usages, so the phone applies its own layout and key repeat.
+  - Ctrl+Shift chords:
+    - H home, L lock, Up/Down volume (held while the keys are held);
+    - Left/Right rotate, K software keyboard, Z shake;
+    - V pastes the host clipboard (typed as US keys);
+    - B bezel, F fullscreen, 0 pixel size, 1 point size, W quit.
+
+    A chord releases the Ctrl and Shift it already sent to the phone.
+
+Measured on pc with this setup:
+- headless sway 1.12 (pixman renderer, output 1280x1600 at scale 2);
+- the stand-in sim `tools/native/view/fakesim.py` (a v2 ring of 1206x2622 BGRA plus a simhid socket);
+- `isim-view-probe`, which clicks through the compositor's virtual pointer and watches the output through
+  screencopy.
+
+| Measurement | isim-view |
+|---|---|
+| Static screen, 60 s | 0 CPU ticks (< 0.02%); about 2 wakeups/s (the want_ns stamp, the skipped 1 Hz republish) |
+| 60 fps animation, 22 s | 0.27% CPU, 1263 frames, publish → commit median 8.3 ms (waits for the frame callback) |
+| Memory | 3.1 MB RSS, 1.0 MB PSS (only the compositor reads the ring's pixels) |
+| Tap → frame committed (simhid line out → fakesim paints 12.6 MB → futex → commit) | median 3.5 ms, p95 6.2 ms |
+| Click → changed pixel on the output (12 taps) | median 17.4 ms, max 17.7 ms: one 60 Hz compositor frame |
+
+To reproduce with the test kit:
+1. `python3 tools/native/view/fakesim.py DEV [--animate 60]` starts the stand-in sim.
+2. `isim-view DEV --stats` opens the window. On exit it prints a summary: CPU, RSS, publish→commit, commit→presented
+   and input→frame.
+3. `isim-view-probe --taps 12` measures click → pixel. `isim-view-probe keys 29+42+35 ...` types evdev chords
+   through a virtual keyboard.
+
+Limits:
+- The clipboard goes one way only, host → phone, typed as US keys. Natively there is no simctl pasteboard helper yet,
+  and characters outside US ASCII are left out of a paste.
+- There is no device artwork beyond the drawn bezel.
+- On a GPU compositor, each new frame is a 12.6 MB texture upload. A dmabuf path (udmabuf over the ring) would
+  remove even that.
 
 ## Measurements
 
