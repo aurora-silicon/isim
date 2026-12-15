@@ -70,6 +70,41 @@ static bool shim_patch_bytes(void* at, const void* bytes, size_t n)
 	return true;
 }
 
+// isim (native, lean): SIMULATOR_ISIM_PARK=substr[,substr] parks every process whose executable path contains one of
+// the entries, before any of the program's own initializers run (dyld runs inserted libraries' initializers first).
+// The process stays alive, so RunningBoard/SpringBoard assertions on it hold, but it never builds its UI or heap: the
+// native counterpart of the JIT's X86SIM_A64_SLIM_PARK (Spotlight.app ~190 MB PSS). launchd_sim hands SIMULATOR_*
+// variables to every job and app. Unset or empty: park nothing.
+__attribute__((constructor(101))) static void shim_park(void)
+{
+	const char* e = getenv("SIMULATOR_ISIM_PARK");
+	if (!e || !*e)
+		return;
+	char exe[1024];
+	uint32_t n = sizeof exe;
+	if (_NSGetExecutablePath(exe, &n))
+		return;
+	for (const char* i = e; *i;) {
+		const char* j = strchr(i, ',');
+		size_t len = j ? (size_t) (j - i) : strlen(i);
+		if (len) {
+			char want[256];
+			if (len < sizeof want) {
+				memcpy(want, i, len);
+				want[len] = 0;
+				if (strstr(exe, want)) {
+					fprintf(stderr, "simshim: parked %s\n", exe);
+					for (;;)
+						pause();
+				}
+			}
+		}
+		if (!j)
+			break;
+		i = j + 1;
+	}
+}
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
 	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
