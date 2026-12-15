@@ -873,6 +873,9 @@ fn call_json(name: &str, a: &Value) -> anyhow::Result<Answer> {
                 None => save_as(&ax::png_rgb(&rgb, w, h)?, caption, "image/png"),
             };
         }
+        "aot_status" if x86sim_core::native::native() => {
+            json!({"phone": inst.name, "os": inst.ios, "native": true, "note": "native mode: arm64 code runs on this CPU as it is, with no translator and no pre-translated image"})
+        }
         "aot_status" => {
             // the phone's iOS version decides the image and its cache dir
             let rt = sim::device_runtime(&device);

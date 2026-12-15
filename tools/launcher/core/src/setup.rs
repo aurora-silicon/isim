@@ -144,7 +144,10 @@ pub fn darling_bin() -> PathBuf {
 pub fn darling_state() -> DarlingState {
     let bin = darling_bin();
     let Ok(md) = std::fs::metadata(&bin) else { return DarlingState::Missing };
-    if !userns() && !nonroot() && (md.uid() != 0 || md.mode() & 0o4000 == 0) {
+    // X86SIM_DARLING_BIN (cli/lib/config.sh): a darling of the user's choosing, a rootless wrapper on a native host,
+    // so not one that must be setuid root
+    let chosen = crate::config::get("X86SIM_DARLING_BIN").is_some();
+    if !chosen && !userns() && !nonroot() && (md.uid() != 0 || md.mode() & 0o4000 == 0) {
         return DarlingState::NotSetuid;
     }
     if let Ok(want) = std::env::var("X86SIM_DARLING_ID") {
@@ -266,7 +269,11 @@ pub fn checks() -> Vec<Check> {
     let missing: Vec<&str> = ["sse4_1", "popcnt", "cx16"].into_iter().filter(|f| !flags.contains(f)).collect();
     let model = cpu.lines().find(|l| l.starts_with("model name")).and_then(|l| l.split(':').nth(1)).unwrap_or("").trim().to_string();
     let cores = cpu.lines().filter(|l| l.starts_with("processor")).count();
-    v.push(if std::env::consts::ARCH != "x86_64" {
+    v.push(if std::env::consts::ARCH == "aarch64" && crate::native::native() {
+        // native mode (crate::native): the phones' arm64 code runs on this CPU, no translator and no x86-64 features
+        let model = if model.is_empty() { std::env::consts::ARCH.to_string() } else { model };
+        check("Processor", if cores >= 4 { Level::Ok } else { Level::Warn }, format!("{model}, {cores} threads, runs arm64 code natively"), if cores >= 4 { "" } else { "4 or more threads recommended." })
+    } else if std::env::consts::ARCH != "x86_64" {
         check("Processor", Level::Fail, format!("{} (x86-64 needed)", std::env::consts::ARCH), "x86Sim runs on 64-bit Intel and AMD processors.")
     } else if !missing.is_empty() {
         check("Processor", Level::Fail, format!("{model}: no {}", missing.join(", ")), "The translator needs SSE4.1, POPCNT and CMPXCHG16B (any x86-64 CPU since about 2009).")

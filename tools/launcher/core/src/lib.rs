@@ -90,6 +90,8 @@ pub mod macho;
 /// Screenshots that point at elements: marks (outlines with refs), one element cropped
 pub mod marks;
 pub mod mksimdevice;
+/// Native mode: arm64 phones run on an aarch64 host with no translator, JIT cache or AOT image
+pub mod native;
 /// CoreMotion's sensors for apps (host/simmotion): constant samples and recordings apps read
 pub mod motion;
 /// Background work for apps (host/simbg): BGTaskScheduler tasks on demand, content-available pushes

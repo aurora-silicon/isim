@@ -68,8 +68,15 @@ pub fn run(aot: bool) -> Report {
         },
         Err(e) => item("GPU for phones", Level::Warn, format!("{e:#}"), "x86sim gpu lists the GPUs the helper sees."),
     });
-    // the installed translator against the images x86sim aot names (its symbol table only: cheap, also with --no-aot)
-    checks.extend(translator_item(crate::key::translator().exists(), crate::key::translator_mismatch(), crate::key::translator_behind_source()));
+    // the installed translator against the images x86sim aot names (its symbol table only: cheap, also with --no-aot).
+    // Native mode (crate::native): no translator and no AOT images, said once
+    let native = crate::native::native();
+    let aot = aot && !native;
+    if native {
+        checks.push(item("Execution", Level::Ok, "native arm64 (no translator, no AOT image)", ""));
+    } else {
+        checks.extend(translator_item(crate::key::translator().exists(), crate::key::translator_mismatch(), crate::key::translator_behind_source()));
+    }
     // runtimes on disk and their AOT image
     let rts = crate::host::runtimes();
     if !rts.iter().any(|r| r.present) {

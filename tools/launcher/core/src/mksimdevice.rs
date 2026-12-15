@@ -957,16 +957,26 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
     }
     sim.put("PATH", ["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(|p| format!("{rt}{p}")).join(":"));
     sim.put("SIMULATOR_ARCHS", "arm64".into());
-    // libarm64jit's log per process, inside the container; the device's translator settings (`x86sim translator`)
-    sim.put("X86SIM_A64_LOG", "/private/var/tmp/x86sim-a64".into());
-    sim.put("X86SIM_A64_DEVICE_CONF", dev.join("translator.conf").display().to_string());
-    // two glibc malloc arenas for libarm64jit's process (one per thread kept tens of MB of freed JIT metadata)
-    sim.put("GLIBC_TUNABLES", ["glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=1048576"].into_iter().chain(env.val("A64_GLIBC_TUNABLES_EXTRA")).collect::<Vec<_>>().join(":"));
+    let native = crate::native::native();
+    if native {
+        // dyld_sim maps the runtime's shared cache itself (no translator, no AOT image): named as the native recipe
+        // that first reached home names it
+        sim.put("DYLD_SHARED_CACHE_DIR", format!("{rt}/System/Library/Caches/com.apple.dyld/"));
+    } else {
+        // libarm64jit's log per process, inside the container; the device's translator settings (`x86sim translator`)
+        sim.put("X86SIM_A64_LOG", "/private/var/tmp/x86sim-a64".into());
+        sim.put("X86SIM_A64_DEVICE_CONF", dev.join("translator.conf").display().to_string());
+        // two glibc malloc arenas for libarm64jit's process (one per thread kept tens of MB of freed JIT metadata)
+        sim.put("GLIBC_TUNABLES", ["glibc.malloc.arena_max=2:glibc.malloc.trim_threshold=1048576"].into_iter().chain(env.val("A64_GLIBC_TUNABLES_EXTRA")).collect::<Vec<_>>().join(":"));
+    }
     sim.put("SIMFB_RING", ring.clone());
     // libarm64jit's debug stub and profiler requests: the host's run dir, where the tools look
-    sim.put("X86SIM_A64_DEBUG_DIR", env.val("X86SIM_A64_DEBUG_DIR").map(String::from).unwrap_or_else(|| crate::rundir::run_dir().display().to_string()));
+    if !native {
+        sim.put("X86SIM_A64_DEBUG_DIR", env.val("X86SIM_A64_DEBUG_DIR").map(String::from).unwrap_or_else(|| crate::rundir::run_dir().display().to_string()));
+    }
     // launchd jobs only see Bootstrap.Child: the JIT's flags and its scratch dir go through it, and libsimshim's Metal
-    // switches (MTLCompilerService is an XPC service, it sees no other environment)
+    // switches (MTLCompilerService is an XPC service, it sees no other environment). Natively the X86SIM_A64_ ones still
+    // pass: libsimshim reads a few itself (X86SIM_A64_UISENSOR, _STATS, _RB_TIMEOUT_MS)
     for (k, v) in &env.0 {
         if (k.starts_with("X86SIM_A64_") && k != "X86SIM_A64_EXE" && k != "X86SIM_A64_LOG")
             || ["X86SIM_METAL_RETARGET", "X86SIM_METAL_FBFETCH", "X86SIM_METAL_ERRLOG"].contains(&k.as_str())

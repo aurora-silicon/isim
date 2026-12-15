@@ -121,6 +121,11 @@ impl Aot {
     /// Plans the selected version again (in the background)
     pub fn refresh(&self) {
         let sh = self.planned.clone();
+        // native mode (crate::native): nothing to plan, the page says why
+        if crate::native::native() {
+            sh.lock().unwrap().status = Some(Err(NATIVE.into()));
+            return;
+        }
         {
             let mut g = sh.lock().unwrap();
             if g.busy {
@@ -265,6 +270,10 @@ impl Aot {
     }
 
     pub fn start_build(&mut self, full: bool) {
+        if crate::native::native() {
+            self.message = NATIVE.into();
+            return;
+        }
         self.save_cfg();
         // background work: niced, so devices and the desktop stay responsive while it runs
         let mut cmd = Command::new("nice");
@@ -373,8 +382,11 @@ fn busy_reason(runtimes: &[PathBuf]) -> Option<String> {
 }
 
 fn no_auto_env() -> bool {
-    std::env::var_os("X86SIM_NO_AUTO_AOT").is_some_and(|v| v == "1")
+    std::env::var_os("X86SIM_NO_AUTO_AOT").is_some_and(|v| v == "1") || crate::native::native()
 }
+
+/// Why there is no image in native mode
+const NATIVE: &str = "No pre-translation in native mode: the phones' arm64 code runs on this CPU as it is";
 
 fn read_progress(p: &aot::Paths) -> Option<aot::Progress> {
     std::fs::read(p.progress()).ok().and_then(|b| serde_json::from_slice(&b).ok())

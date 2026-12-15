@@ -66,6 +66,9 @@ const USAGE: &str = "usage: x86sim aot [--jc DIR] [--device D] COMMAND [--json]
   app install APP... | app prune [DATA_DIR] | app drain | maintain | gc | export-training [--out F]
 D: a device's folder, name or path; --jc: another cache dir";
 
+/// What the AOT commands say in native mode
+const NATIVE_NOTE: &str = "native mode: arm64 code runs on this CPU as it is, with no translator and no AOT image";
+
 fn run(mut args: Vec<String>) -> Result<()> {
     if matches!(args.first().map(String::as_str), Some("help" | "--help" | "-h")) {
         println!("{USAGE}");
@@ -102,6 +105,22 @@ fn run(mut args: Vec<String>) -> Result<()> {
     }
     let json = has(&mut args, "--json");
     let cmd = if args.is_empty() { "status".to_string() } else { args.remove(0) };
+    // native mode (x86sim_core::native): no translator and no image. What reports on them says so; what would build
+    // one refuses. Features, sim, config, check and setup are the same in both modes.
+    if x86sim_core::native::native() {
+        match cmd.as_str() {
+            "status" | "translator" | "maintain" | "gc" | "app" => {
+                if json {
+                    println!("{}", serde_json::json!({ "native": true, "note": NATIVE_NOTE }));
+                } else {
+                    println!("{NATIVE_NOTE}");
+                }
+                return Ok(());
+            }
+            "build" | "update" | "measure" | "export-training" => bail!("{cmd}: {NATIVE_NOTE}"),
+            _ => {}
+        }
+    }
     match cmd.as_str() {
         "status" => {
             let all = has(&mut args, "--all");

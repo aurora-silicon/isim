@@ -181,6 +181,10 @@ pub fn stalled(st: &Path) -> Option<String> {
 
 /// A missing pre-translated image: every process translates its code itself, and a boot slows down enough to stall (#499)
 fn image_missing(dev: &Path) -> String {
+    // native mode (crate::native): no image to miss
+    if crate::native::native() {
+        return String::new();
+    }
     let rt = crate::sim::device_runtime(dev);
     let p = crate::aot::Paths::new(&crate::sim::jc_for(&rt));
     let Ok(c) = crate::dyldcache::Cache::open(&rt) else { return String::new() };

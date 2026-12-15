@@ -114,6 +114,10 @@ pub enum AppAot {
 }
 
 pub fn app_aot_mode() -> AppAot {
+    // native mode (crate::native): apps run untranslated, there is no AOT cache to update
+    if crate::native::native() {
+        return AppAot::Off;
+    }
     match std::env::var("X86SIM_APP_AOT").unwrap_or_default().trim() {
         "" | "1" => AppAot::Queued,
         "sync" => AppAot::Sync,

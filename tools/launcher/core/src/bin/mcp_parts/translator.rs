@@ -18,6 +18,10 @@ pub fn call(name: &str, a: &Value, phone: &dyn Fn() -> anyhow::Result<instance::
         return None;
     }
     Some((|| -> anyhow::Result<Value> {
+        // native mode (x86sim_core::native): nothing reads translator.conf
+        if x86sim_core::native::native() {
+            anyhow::bail!("sim_translator: no translator in native mode (arm64 code runs on this CPU as it is)");
+        }
         let inst = phone()?;
         let program = a["program"].as_str().filter(|p| !p.is_empty());
         let mut changed = false;

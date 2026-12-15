@@ -135,6 +135,10 @@ pub fn codegen_info() -> (u64, CodegenSource) {
 /// Why the installed translator can't use the images and chunks this program names (None: it can, or there is no
 /// readable translator: no phone boots then anyway). One line, with the fix.
 pub fn translator_mismatch() -> Option<String> {
+    // native mode (crate::native): no translator to key a cache
+    if crate::native::native() {
+        return None;
+    }
     mismatch_of(&translator_facts())
 }
 
@@ -155,6 +159,9 @@ pub fn mismatch_of(f: &TranslatorFacts) -> Option<String> {
 /// The installed translator's codegen is older than the source's (linux/arm64jit/jitcache.cpp, in a checkout): it works
 /// with the images it builds, but isn't what the checkout would build. None: same, newer, or not known.
 pub fn translator_behind_source() -> Option<String> {
+    if crate::native::native() {
+        return None;
+    }
     behind_of(translator_facts().codegen, source_codegen())
 }
 

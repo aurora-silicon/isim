@@ -13,6 +13,10 @@ pub const USAGE: &str = "  translator [show] [--json]           the device's tra
 
 /// `args`: what follows `translator`
 pub fn run(inst: &instance::Instance, mut args: Vec<String>) -> Result<()> {
+    // native mode (x86sim_core::native): nothing reads translator.conf
+    if x86sim_core::native::native() {
+        bail!("translator: none in native mode (arm64 code runs on this CPU as it is)");
+    }
     let json = flag_all(&mut args, "--json");
     let mut program = None;
     let mut all = false;

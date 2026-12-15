@@ -25,6 +25,11 @@
 //! X86SIM_LIMITS(_WAIT), A64_LAUNCH_WAIT, A64_PREFETCH (0: off; A64_PREFETCH_EARLY_CAPPED, A64_PREFETCH_EARLY_SECS), A64_BOOTWATCH, A64_MTLVK_WATCH, A64_PREFIX_HEAL, A64_HOST_DAEMONS, X86SIM_MDNS,
 //! X86SIM_JETSAM, X86SIM_AUDIO, X86SIM_OS_LOG, X86SIM_FM_RELAY, X86SIM_HID (auto|apple|own|0), X86SIM_BRIDGE (auto|apple|own|standin|0), X86SIM_AOT_AUTOUPDATE, X86SIM_AOT_POOL_WAIT. Everything else comes
 //! from cli/lib/config.sh (environment > x86sim.env > limits.env > defaults) and goes to the container's environment.
+//!
+//! In native mode (crate::native: an aarch64 host, X86SIM_NATIVE) Darling's mldr runs the phone's arm64 code itself:
+//! the boot keeps every step above but leaves out the translator's parts (no JIT cache dir or placement table, no AOT
+//! image check or upkeep, no translator settings in sim.env). X86SIM_DARLING_BIN names the darling to run instead of
+//! the prefix's (cli/lib/config.sh).
 pub mod container;
 pub mod jobs;
 pub mod mtlvk;
@@ -340,7 +345,11 @@ fn stop_services(st: &Path) {
 pub fn stop(dev: &Path, st: &Path, prefix: &Path, keep_mtlvk: bool) -> Result<()> {
     let root = crate::aot::repo_root();
     let cfg = Cfg::load(&[])?;
-    let darling = PathBuf::from(cfg.or("X86SIM_PREFIX", &root.join("darling-prefix").to_string_lossy())).join("bin/darling");
+    // config.sh's X86SIM_DARLING (X86SIM_DARLING_BIN, else the prefix's), as the boot ran it
+    let darling = match cfg.var("X86SIM_DARLING") {
+        d if !d.is_empty() => PathBuf::from(d),
+        _ => PathBuf::from(cfg.or("X86SIM_PREFIX", &root.join("darling-prefix").to_string_lossy())).join("bin/darling"),
+    };
     let (dev, st) = (proc::realpath(dev), proc::realpath(st));
     crate::oom::stopped(&st);
     container::stop(&darling, &dev, &st, prefix);
@@ -483,12 +492,14 @@ impl Boot {
         let Dirs { root, dev, st, .. } = &self.d;
         let (root, dev, st) = (root.clone(), dev.clone(), st.clone());
         let scratch = PathBuf::from(self.cfg.var("X86SIM_SCRATCH"));
+        // native: no translator, so no JIT cache (the path is only computed; nothing creates or names it)
+        let native = crate::native::native();
         let jc = match self.cfg.var("X86SIM_A64_JITCACHE_DIR") {
             j if !j.is_empty() => PathBuf::from(j),
             _ if !self.build.is_empty() && self.build != "24A434" => scratch.join(format!("jc-{}", self.build)),
             _ => scratch.join("jitcache"),
         };
-        if !self.build.is_empty() && self.build != "24A434" && self.cfg.var("X86SIM_A64_JITCACHE_DIR").is_empty() {
+        if !native && !self.build.is_empty() && self.build != "24A434" && self.cfg.var("X86SIM_A64_JITCACHE_DIR").is_empty() {
             self.cfg.set("X86SIM_A64_JITCACHE_DIR", jc.to_string_lossy());
         }
         let prefix = self.d.prefix.clone();
@@ -561,10 +572,12 @@ impl Boot {
         let cmdfile = self.write_cmdfile(&root, &dev, &st, &senv, &fm_mac)?;
         // Speed 14: fixed placement of non-cache Mach-Os (core placement.rs): the jitcache dir gets the committed table
         // when it has none (it is part of the JIT cache key: the AOT image must be built with the same one)
-        std::fs::create_dir_all(&jc)?;
-        if !jc.join("placement.txt").exists() {
-            let b = if self.build.is_empty() { "24A434" } else { &self.build };
-            let _ = std::fs::copy(root.join(format!("cli/libexec/arm64/placement-{b}.txt")), jc.join("placement.txt"));
+        if !native {
+            std::fs::create_dir_all(&jc)?;
+            if !jc.join("placement.txt").exists() {
+                let b = if self.build.is_empty() { "24A434" } else { &self.build };
+                let _ = std::fs::copy(root.join(format!("cli/libexec/arm64/placement-{b}.txt")), jc.join("placement.txt"));
+            }
         }
         // Speed 14: the early set (pages in first-touch order up to ~home) is read in that order here, outside the
         // IO-capped scope: ~1-2 s of sequential reads instead of ~10-20 s at 40 MB/s; ranges already in the page cache
@@ -788,13 +801,17 @@ impl Boot {
         jobs.extend(extra.iter().cloned());
         // mksimdevice passes the JIT flags to Bootstrap.Child as well as sim.env.
         // Compute this before writing either, and give jetsam the same list.
-        self.cfg.set_slim_park(&f);
-        // An arm64host older than this boot takes an empty list for none and reads the shared file a boot before this
-        // one wrote, so a phone that parks nothing (A64_SLIM=0, A64_JOBS=full, an empty X86SIM_A64_SLIM_PARK) would
-        // park that list. As before, such a boot removes the file.
-        let scratch = self.cfg.var("X86SIM_SCRATCH");
-        if self.cfg.var("X86SIM_A64_SLIM_PARK").is_empty() && !scratch.is_empty() {
-            let _ = std::fs::remove_file(Path::new(&scratch).join("a64-slim-park"));
+        // Native: arm64host parks processes before dyld and there is none, so nothing is parked (jetsam then counts
+        // every process as running) and the shared file of older translators is left alone.
+        if !crate::native::native() {
+            self.cfg.set_slim_park(&f);
+            // An arm64host older than this boot takes an empty list for none and reads the shared file a boot before this
+            // one wrote, so a phone that parks nothing (A64_SLIM=0, A64_JOBS=full, an empty X86SIM_A64_SLIM_PARK) would
+            // park that list. As before, such a boot removes the file.
+            let scratch = self.cfg.var("X86SIM_SCRATCH");
+            if self.cfg.var("X86SIM_A64_SLIM_PARK").is_empty() && !scratch.is_empty() {
+                let _ = std::fs::remove_file(Path::new(&scratch).join("a64-slim-park"));
+            }
         }
         // Speed 21: os_log DT mode (formatted text of every log call on the job's stderr log) is off by default: it was
         // ~25% of SpringBoard's CPU per tap. X86SIM_NODT= (empty) brings it back, X86SIM_NODT=all,-<label> for one job.
@@ -1061,6 +1078,10 @@ impl Boot {
     /// runtime's residents, ranked higher for the image (hot.rs RESIDENT_WEIGHT): the union over boots. When each
     /// command may start: `upkeep_wait` (a phone taken from a pool puts it off, X86SIM_AOT_POOL_WAIT).
     fn aot_upkeep(&self, dev: &Path, st: &Path, prefix: &Path, jc: &Path) -> Option<std::thread::JoinHandle<()>> {
+        // native: nothing is translated, so there is no image to keep
+        if crate::native::native() {
+            return None;
+        }
         let aot = crate::aot::bin();
         if !is_exec(&aot) {
             return None;
@@ -1123,6 +1144,8 @@ impl Boot {
     /// other mapped file of the runtime, the jitcache dir and the darling prefix: what the boot otherwise faults in at
     /// the scope's 40 MB/s); prefetch.hot = everything mapped 60 s in (read after, capped)
     fn prefetch_record(&self, root: &Path, st: &Path, dev: &Path, jc: &Path) -> std::thread::JoinHandle<()> {
+        // native: no jitcache dir to record
+        let jc = (!crate::native::native()).then_some(jc);
         let cache = self.runtime.join("System/Library/Caches/com.apple.dyld");
         let mut files: Vec<String> = std::fs::read_dir(&cache)
             .into_iter()
@@ -1132,8 +1155,8 @@ impl Boot {
             .map(|e| e.path().to_string_lossy().into_owned())
             .collect();
         files.extend(
-            std::fs::read_dir(jc)
-                .into_iter()
+            jc.into_iter()
+                .flat_map(std::fs::read_dir)
                 .flatten()
                 .flatten()
                 .map(|e| e.path())
@@ -1142,7 +1165,9 @@ impl Boot {
         );
         files.sort();
         let mut early = files.clone();
-        early.extend([format!("{}/", self.runtime.display()), format!("{}/", jc.display()), format!("{}/", self.cfg.or("X86SIM_PREFIX", &root.join("darling-prefix").to_string_lossy()))]);
+        early.push(format!("{}/", self.runtime.display()));
+        early.extend(jc.map(|jc| format!("{}/", jc.display())));
+        early.push(format!("{}/", self.cfg.or("X86SIM_PREFIX", &root.join("darling-prefix").to_string_lossy())));
         let secs: f64 = self.cfg.or("A64_PREFETCH_EARLY_SECS", "24").parse().unwrap_or(24.0);
         let st = st.to_path_buf();
         let mut inst = crate::instance::load(dev);
