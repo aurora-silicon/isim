@@ -21,6 +21,8 @@ TINY = ["cfprefsd.xpc.daemon", "cfprefsd.xpc.daemon.system", "notifyd", "syslogd
 UI_SLIM = ["backboardd", "SpringBoard", "TextInput.kbd", "FileCoordination", "InputUI", "assistantd", "campo",
            "corespeechd", "sleepd", "eligibilityd"]
 SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd", "InputUI"]
+# dev: sbp + app install (installcoordinationd, on demand) + x86sim's openurl host job (simctl-style install/launch)
+DEV = SB + ["PosterBoard", "installcoordinationd", "com.x86sim.openurl"]
 HOST = "/var/tmp/isim/work/host"   # x86sim's host/<name>/arm64 pieces (iOS-sim Mach-Os)
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
          "distnoted.xpc.daemon", "sleepd"]
@@ -34,7 +36,7 @@ def dv(p):
 def main():
     dev = os.path.realpath(sys.argv[1])
     which = sys.argv[2] if len(sys.argv) > 2 else "min"
-    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"]}.get(which) or which.split(",")
+    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"], "dev": MIN + DEV}.get(which) or which.split(",")
     jobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
     os.makedirs(dev, exist_ok=True)
     rtreal = os.path.realpath(RT)
@@ -65,6 +67,8 @@ def main():
     shutil.rmtree(angels, ignore_errors=True)
     os.makedirs(angels)
 
+    ours = [j for j in jobs if j.startswith("com.x86sim.")]
+    jobs = [j for j in jobs if j not in ours]
     for job in jobs:
         src = None
         for d in ["System/Library/LaunchDaemons", "Developer/Library/LaunchDaemons"]:
@@ -134,6 +138,12 @@ def main():
         sock = os.environ.get("ISIM_MTLVK_SOCKET", os.path.join(dev, "mtlvk.sock"))
         ourjob("com.x86sim.metalhostd", mhd, names, env={"X86SIM_METAL_NAMES": ",".join(names), "X86SIM_MTLVK_SOCKET": sock},
                keep=True, run=True)
+    # x86sim's openurl (host/openurl): app install/launch/openurl for the dev loop, x86sim's own bridge code
+    if "com.x86sim.openurl" in ours and hostp("openurl/openurl"):
+        ourjob("com.x86sim.openurl", hostp("openurl/openurl"), env={"X86SIM_BRIDGE": "own"})
+    for j in ours:
+        if j != "com.x86sim.openurl":
+            print("skip (unknown host job):", j)
     hid = hostp("simhid/SimulatorHID.framework") if ui and os.environ.get("ISIM_HID", "1") != "0" else None
     if hid and hostp("indigohid/indigohid"):
         ourjob("com.x86sim.indigohid", hostp("indigohid/indigohid"), ["IndigoHIDRegistrationPort", "com.x86sim.indigohid.port"])
