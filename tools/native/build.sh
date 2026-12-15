@@ -48,7 +48,8 @@
 #   ISIM_JOBSET         launchd jobs (default lean: dev without PosterBoard once the wallpaper snapshot exists; sb, sbp,
 #                       dev, min, ...: mkdev.py lists the sets and the lean knobs ISIM_QUIET/MALLOC/SCALE/A11Y_LEAN)
 #   ISIM_GOLDEN         0: `device` starts from an empty data dir even when a golden exists
-#   ISIM_GOLDEN_WAIT    seconds `golden` waits for the first-boot work to settle after home (default 300)
+#   ISIM_GOLDEN_WAIT    seconds `golden` waits for the first-boot work to settle after home (default 900)
+#   ISIM_GOLDEN_UPTIME_ADD  seconds simshim adds to PosterBoard's uptime in the `golden` boot (default 600; 0: off)
 #   ISIM_STABLE         0: real host paths in the device instead of /opt/isim/{dev,rt} (no goldens then)
 #   ISIM_METAL          at `device`: all (or process names) runs Metal through metalhostd and mtlvk on the host GPU
 #                       (Honeykrisp), which `boot` then starts; unset: software CoreAnimation, as the first m3 boots
@@ -435,6 +436,10 @@ do_shutdown() {
 # (docs/native/GOLDEN.md): boot, wait for home and for the first-boot work to settle (icon store, RenderBox/Metal
 # pipelines, migration), stop, strip logs/runtime state, record the files that hold the UDID. `device` then seeds
 # every new device of that key from it.
+golden_snapshot() {
+	python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkdev; s = mkdev.SCALE
+sys.exit(0 if mkdev.has_snapshot(sys.argv[2], 1206 * s // 3, 2622 * s // 3) else 1)' "$N" "$1"
+}
 do_golden() {
 	local set=${ISIM_JOBSET:-lean} key G tmp ts last= now same=0 udid
 	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
@@ -442,13 +447,20 @@ do_golden() {
 	step "golden: $G ($set)"
 	mkdir -p "$W/golden"
 	rm -rf "$tmp"
-	ISIM_GOLDEN=0 ISIM_DEVICE=$tmp "$0" shutdown device boot home
-	# settled: the data dir stopped growing for 10 s and no MTLCompilerService is left (at most ISIM_GOLDEN_WAIT s)
+	# ISIM_GOLDEN_UPTIME_ADD (default 600; 0: off): simshim adds that much to PosterBoard's systemUptime in this boot
+	# only, so its 600 s boot-window deferral cannot hold the wallpaper snapshot back after a recent host reboot
+	ISIM_GOLDEN=0 ISIM_DEVICE=$tmp ISIM_SIMENV_SIMULATOR_ISIM_UPTIME_ADD=${ISIM_GOLDEN_UPTIME_ADD:-600} "$0" shutdown device boot home
+	# settled: the data dir stopped growing for 10 s and no MTLCompilerService is left (at most ISIM_GOLDEN_WAIT s);
+	# when PosterBoard runs for the wallpaper snapshot (lean's wallpaper_once), also until the snapshot exists:
+	# PosterBoard defers its snapshot prewarm while the uptime is within its 600 s boot window, so on a freshly
+	# booted host this can take until 10 min of host uptime
+	local snap=:
+	[ ! -f "$tmp/LaunchDaemons/com.apple.PosterBoard.plist" ] || snap=golden_snapshot
 	ts=$(date +%s)
-	while [ $(( $(date +%s) - ts )) -lt "${ISIM_GOLDEN_WAIT:-300}" ]; do
+	while [ $(( $(date +%s) - ts )) -lt "${ISIM_GOLDEN_WAIT:-900}" ]; do
 		sleep 2
 		now=$(du -s --apparent-size "$tmp/data" 2>/dev/null | cut -f1)
-		if [ "$now" = "$last" ] && ! grep -qs MTLCompilerService /proc/[0-9]*/cmdline; then
+		if [ "$now" = "$last" ] && ! grep -qs MTLCompilerService /proc/[0-9]*/cmdline && "$snap" "$tmp/data"; then
 			same=$((same + 2)); [ $same -lt 10 ] || break
 		else
 			same=0
@@ -456,6 +468,7 @@ do_golden() {
 		last=$now
 	done
 	echo "   settled $(( $(date +%s) - ts )) s after home"
+	[ "$snap" = : ] || golden_snapshot "$tmp/data" || echo "   (warning: no wallpaper snapshot yet; lean devices seeded from this run PosterBoard again)"
 	ISIM_DEVICE=$tmp "$0" shutdown
 	sync
 	udid=$(sed -n 2p "$tmp/golden.key")

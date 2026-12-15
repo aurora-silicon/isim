@@ -49,7 +49,10 @@ def epoch(v):
         return None
     if os.path.exists(v):
         v = open(v).read().strip()
-    return float(v) if v else None
+    try:
+        return float(v) if v else None
+    except ValueError:   # a marker file that does not exist (yet): no such marker
+        return None
 
 
 def parse(path, since=None):

@@ -105,6 +105,61 @@ __attribute__((constructor(101))) static void shim_park(void)
 	}
 }
 
+// isim (native, golden builds only): SIMULATOR_ISIM_UPTIME_ADD=<s> adds s seconds to -[NSProcessInfo systemUptime] in
+// PosterBoard. While that uptime is inside its 600 s boot window, PosterBoard defers the wallpaper snapshot to a later
+// -prewarm: that a simulator boot never sends, and Darling's uptime is the host's: a golden made within 10 min of a host
+// reboot would never get its snapshot. tools/native/build.sh golden sets it (through ISIM_SIMENV_); normal boots never
+// do. The offset is constant, so intervals are unchanged; negative values (for testing) are clamped at 0.
+static double shim_uptime_add;
+// Foundation's +processInfo is the Swift subclass _NSSwiftProcessInfo, which overrides -systemUptime: both are hooked
+// (each Method once; a class that doesn't override it resolves to its superclass's Method)
+static const char* const shim_uptime_cls[] = {"NSProcessInfo", "_NSSwiftProcessInfo", "_TtC10Foundation19_NSSwiftProcessInfo"};
+#define SHIM_UPTIME_N (sizeof shim_uptime_cls / sizeof shim_uptime_cls[0])
+static Method shim_uptime_m[SHIM_UPTIME_N];
+static double (*shim_uptime_orig[SHIM_UPTIME_N])(id, SEL);
+static double shim_uptime_call(int i, id self, SEL sel)
+{
+	double t = shim_uptime_orig[i](self, sel) + shim_uptime_add;
+	return t > 0 ? t : 0;
+}
+static double shim_uptime0(id self, SEL sel) { return shim_uptime_call(0, self, sel); }
+static double shim_uptime1(id self, SEL sel) { return shim_uptime_call(1, self, sel); }
+static double shim_uptime2(id self, SEL sel) { return shim_uptime_call(2, self, sel); }
+static const IMP shim_uptime_imp[SHIM_UPTIME_N] = {(IMP) shim_uptime0, (IMP) shim_uptime1, (IMP) shim_uptime2};
+static void shim_uptime_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh, (void) slide;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&lock);
+	for (unsigned i = 0; i < SHIM_UPTIME_N; i++) {
+		if (shim_uptime_m[i])
+			continue;
+		Class c = objc_getClass(shim_uptime_cls[i]);
+		Method m = c ? class_getInstanceMethod(c, sel_registerName("systemUptime")) : NULL;
+		if (!m)
+			continue;
+		bool dup = false;
+		for (unsigned j = 0; j < SHIM_UPTIME_N; j++)
+			dup |= shim_uptime_m[j] == m;
+		shim_uptime_m[i] = m;
+		if (dup)
+			continue;
+		// the original first: once the hook is visible another thread may call it
+		shim_uptime_orig[i] = (void*) method_getImplementation(m);
+		method_setImplementation(m, shim_uptime_imp[i]);
+		fprintf(stderr, "simshim: -[%s systemUptime] %+.0f s\n", shim_uptime_cls[i], shim_uptime_add);
+	}
+	pthread_mutex_unlock(&lock);
+}
+__attribute__((constructor)) static void shim_uptime_init(void)
+{
+	const char* e = getenv("SIMULATOR_ISIM_UPTIME_ADD");
+	if (!e || !*e || strcmp(getprogname(), "PosterBoard"))
+		return;
+	shim_uptime_add = atof(e);
+	_dyld_register_func_for_add_image(shim_uptime_added);
+}
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
 	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
