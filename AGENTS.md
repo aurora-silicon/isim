@@ -1,7 +1,29 @@
 # AGENTS.md
 
-Rules for any AI agent working in this repository. Follow them unless the user overrides one for the current task.
-Each rule has its reason; when a case isn't covered, act on the reason.
+Rules for anyone, person or agent, working in this repository. Follow them unless the user overrides one for the
+current task. Each rule has its reason; when a case isn't covered, act on the reason.
+
+## 0. What isim is
+
+isim runs Apple's arm64 iOS simulator runtimes **natively on arm64 Linux** (Apple-silicon Macs running Asahi-style
+kernels with 16 KiB pages, and other aarch64 hosts) on top of Darling. There is no JIT: guest code is arm64 and the
+host CPU runs it directly. It is a fork of x86Sim (which runs the same runtimes on x86_64 Linux through libarm64jit,
+dynarmic and AOT images), and the x86_64 path still builds and behaves as before. Read `docs/NATIVE.md` before you
+change anything on the native path. In short:
+
+- **Loader:** Darling's own arm64 dyld (`useSimulatorDyld`) execs the runtime's `usr/lib/dyld_sim` with
+  `DYLD_ROOT_PATH` set to the runtime root. dyld_sim maps `dyld_sim_shared_cache_arm64*`. The cache links the host's,
+  meaning Darling's, `libsystem_{kernel,platform,pthread}` through the `libsystem_sim_*_host` dylibs.
+- **Darling patches that make that work** live in the `isim` branches of the aurora-silicon Darling forks
+  (`external/darling` = aurora-silicon/isim-darling, branch `isim`). Not yet upstreamed patches are kept as series
+  under `tools/native/patches/` and applied by `tools/native/build.sh`. They cover TSD-read rewriting in dyld_sim,
+  per-cache-UUID site records, F_ADDFILESIGS coverage, and 16 KiB page fixes.
+- **Rootless:** no setuid `bin/darling`. A holder process owns an unprivileged user and mount namespace with the
+  Darling install bind-mounted at its prefix (`tools/native/darling-holder.sh`).
+- **Graphics:** the same pipeline as x86Sim (SimFramebuffer ring → screenshot/viewer, metalhostd → mtlvk → Vulkan),
+  with mtlvk built for aarch64 and running on the host's Vulkan driver (Honeykrisp on Apple GPUs).
+- **On aarch64 the launcher and build skip arm64jit, dynarmic and AOT** entirely. Nothing on the native path may
+  depend on them. A change that also touches the x86_64 path must keep its behaviour unchanged.
 
 ## 1. Build everything on Linux
 
@@ -58,21 +80,12 @@ Do not "fix" these by building or committing them; each is deliberate.
   It requires: accessible to people and AI agents (WCAG 2.2 AA, checked by `tests/hub-web/a11y.mjs`), Tailwind
   defaults, strict CSP, conventional Dioxus.
 
-## 5. Credit the AI models used
+## 5. No AI attribution
 
-- **End every commit an AI model helped write with a `Co-Authored-By:` trailer naming the model,** e.g.
-  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
-  - One trailer per model that wrote code or made design decisions in the commit; git takes any number.
-  - Name the model, not the tool: which harness, editor or agent framework ran it (public or private) doesn't
-    matter and needn't be named.
-  - Models that only searched, read files or collected output need none.
-  - Whoever puts the commit together adds the trailers: an orchestrating agent for the models it ran, a person for
-    work carried over by hand.
-  - A commit no AI model touched has none.
-- **Fill a pull request's "AI credit" section with the same `Co-Authored-By:` lines** as its commits, one per model,
-  and nothing else (no account of who did what).
-- **Don't hold or chase contributors' pull requests for it.** One without the credit is reviewed and merged as usual;
-  reviewers note it to the maintainer, not in the pull request.
+- **No AI attribution anywhere:** no `Co-Authored-By:` trailers naming a model, no "generated with" lines, no tool or
+  model names in commits, pull requests, code comments or docs.
+- **Commits carry the repository's configured git author** and nothing else.
+  Why: the project's history records who is responsible for a change, not which tools helped make it.
 
 ## 6. Start from Apple's simulator
 
@@ -97,7 +110,7 @@ Do not "fix" these by building or committing them; each is deliberate.
   write host-wide state.
 - **Keep one change per pull request.**
 - **Fill in the pull request template** (`.github/pull_request_template.md`) completely: what and why, fit, tested,
-  docs, AI credit.
+  docs.
 
 ## 8. Where things live (read before adding code)
 
@@ -115,8 +128,9 @@ Paths are relative to `tools/launcher/core/src` (written "core/") unless they st
 | Hub, server side | core/`share/` (`server.rs`, `video.rs`, `ws.rs`), core/`share/hub/` (settings, AOT page, account) | Hub routes; they call core modules |
 | Hub, web page | `tools/launcher/web` (Dioxus → wasm; API types in `web/hubapi`), built by `build/web.sh` into core/`share/dist` | UI only. Follow `.claude/skills/hub-ui` |
 | Guest-side code | `host/<name>/` (simshim, simfb, indigohid, simhid, openurl, metalhostd+vkmtl, iosurfaced, simax, simnet, simaudio, simbridge, simhost, ...) | Mach-O that runs in the simulator or in Darling. Binaries are committed under `host/<name>/arm64*/` and are only ever made by `build/mac-build-arm64-shims.sh` (simhost: `mac-build-simhost.sh`, diag: `mac-build-diag.sh`). These scripts **run on Linux** despite their names (`build/mac-env.sh` → `linux-env.sh`). Never commit a hand-built binary |
-| Native Linux pieces | `linux/arm64jit` (libarm64jit, a64hugecopy; `install.sh`), `linux/mtlvk` (Metal command server, `make mtlvk`) | JIT and GPU host processes |
-| Submodules | `external/darling`, `external/dynarmic`, `external/metal2vulkan` (branch `x86sim` of each fork) | A fix to their code goes into the fork (docs/REPOS.md has the push order). Example: a Metal translation or command-ordering fix belongs in metal2vulkan's runtime, not as a workaround in `linux/mtlvk` |
+| Native Linux pieces | `linux/mtlvk` (Metal command server, `make mtlvk`, built for the host arch); x86_64 only: `linux/arm64jit` (libarm64jit, a64hugecopy; `install.sh`) | GPU host process; the JIT exists only on x86_64 hosts |
+| Native arm64 setup | `tools/native/` (`build.sh` end to end, `darling-holder.sh`, `mkdev.py`, `patches/`) and `docs/NATIVE.md` | Everything an aarch64 host needs that x86Sim's x86_64 path does not |
+| Submodules | `external/darling` (aurora-silicon/isim-darling, branch `isim`), `external/metal2vulkan`, and on x86_64 only `external/dynarmic` | A fix to their code goes into the fork (docs/REPOS.md has the push order). Example: a Metal translation or command-ordering fix belongs in metal2vulkan's runtime, not as a workaround in `linux/mtlvk` |
 | Configuration | `cli/lib/config.sh` (the one implementation) → core/`config.rs` (`config::get`, `load`, `apply`) | Every `X86SIM_*` setting. Rust never re-implements the defaults |
 | Build scripts | `build/` (`linux-env.sh`, `linux-swiftc.sh`, `linux-metal.sh`, `linux-bin/`, `sdk/`, `release/`), `Makefile` | Everything builds on Linux (rule 1) |
 | Tests | Rust unit tests in core (`cargo test -p x86sim-core` in tools/launcher); `tests/cli` (offline CLI checks), `tests/ax`, `tests/dev`, `tests/mcp`, `tests/pool` (e2e through MCP/CLI), `tests/apps` (app regression), `tests/hub-web` (`run.mjs`, `a11y.mjs`), `tests/metal`, `tests/arm64` | Add a check next to the code it covers |

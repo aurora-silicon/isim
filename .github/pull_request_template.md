@@ -1,6 +1,6 @@
 <!--
 Fill in every section. Pull requests with sections left blank or deleted are sent back.
-AI agents: answer these from what you actually did; AGENTS.md has the rules behind each one.
+Answer these from what you actually did; AGENTS.md has the rules behind each one. No AI attribution (AGENTS.md rule 5).
 -->
 
 ## What and why
@@ -36,8 +36,3 @@ before/after numbers or screenshots. "CI passes" is not enough. Say what you cou
 - [ ] A workaround (something skipped, faked or approximated) has its row in `docs/WORKAROUNDS.md` with the faithful fix
 - [ ] New `X86SIM_*` / `MTLVK_*` knobs are documented (docs and `x86sim.env.example`)
 - [ ] User-visible behaviour is reflected in USAGE / PARITY / ARCHITECTURE as needed
-
-## AI credit
-
-<!-- Only the trailer lines, one per model that wrote code or made decisions (the same ones the commits end with,
-AGENTS.md rule 5), e.g. `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. No prose. "none" if no AI was used. -->
