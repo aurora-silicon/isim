@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 15 Dec 2026 04:06:53 -0500
+Subject: [PATCH 4/4] memory: round guest memfd and frozen-copy ranges by the
+ host page
+
+On arm64 hosts with 16 KiB pages the 4 KiB constants left a frozen copyout mapping that could run past the copy into
+neighbouring bytes, and region compares mapped memfds at offsets the host refuses. memfd_for_region rounds by the
+map page size, so a 4 KiB arm64 host does not take in unmapped neighbours.
+---
+ duct-tape/src/memory.c | 20 ++++++++++++--------
+ 1 file changed, 12 insertions(+), 8 deletions(-)
+
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index 87588c2..aff90ce 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -59,7 +59,7 @@ int close(int fd);
+ int dup(int fd); // x86Sim: dtape_memfd_for_region
+ int ftruncate(int fd, off_t length);
+ long pwrite(int fd, const void* buf, size_t count, off_t offset); // x86Sim: x86sim_fill_memfd (ssize_t)
+-int fstat(int fd, void* buf); // x86Sim: x86_64 struct stat, only st_ino is read
++int fstat(int fd, void* buf); // x86Sim: only st_ino is read (offset 8 on x86_64 and aarch64 glibc alike)
+ 
+ // x86Sim: all shared descriptors, to look them up by inode
+ // x86Sim: hashed by inode (see dtape_map_shared_descriptor_find_inode)
+@@ -197,7 +197,7 @@ static dtape_map_shared_descriptor_t* dtape_map_shared_descriptor_create(int mem
+ 	desc->pieces = NULL;
+ 	desc->piece_count = 0;
+ 
+-	// x86Sim: register by inode (x86_64 glibc struct stat: st_ino at offset 8)
++	// x86Sim: register by inode (glibc struct stat on x86_64 and aarch64: st_ino at offset 8)
+ 	uint64_t st[18];
+ 	desc->inode = fstat(memfd, st) == 0 ? st[1] : 0;
+ 	dtape_mutex_lock(&all_descriptors_lock);
+@@ -726,7 +726,9 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr,
+ static kern_return_t x86sim_copyout_frozen(vm_map_t map, vm_map_address_t* addr, vm_map_copy_t copy, vm_map_size_t copy_size, boolean_t overwrite) {
+ 	int fd = copy->dtape_frozen_fd;
+ 	size_t pages = dtape_byte_count_to_page_count_round_up(copy_size);
+-	size_t rounded = (copy_size + 0xfff) & ~0xfffull;
++	// the host's page: a mapping over the destination must not reach past copy_size (16 KiB pages on arm64 hosts)
++	const uint64_t page_mask = (uint64_t)sysconf(_SC_PAGESIZE) - 1;
++	size_t rounded = (copy_size + page_mask) & ~page_mask;
+ 	if (map == kernel_map) {
+ 		void* p = mmap(overwrite ? (void*)*addr : NULL, rounded, PROT_READ | PROT_WRITE, MAP_PRIVATE | (overwrite ? 0x10 /* MAP_FIXED */ : 0), fd, 0);
+ 		if (p == MAP_FAILED) {
+@@ -744,7 +746,7 @@ static kern_return_t x86sim_copyout_frozen(vm_map_t map, vm_map_address_t* addr,
+ 		return KERN_SUCCESS;
+ 	}
+ 	dtape_memory_region_info_t info;
+-	if (!(*addr & 0xfff) && !(copy_size & 0xfff) && dtape_hooks->task_get_memory_region_info(map->dtape_task->context, *addr, &info) &&
++	if (!(*addr & page_mask) && !(copy_size & page_mask) && dtape_hooks->task_get_memory_region_info(map->dtape_task->context, *addr, &info) &&
+ 		!info.shared && info.inode == 0 && info.start_address + (info.page_count << map->dtape_page_shift) >= *addr + copy_size) {
+ 		int prot = 0;
+ 		if (info.protection & dtape_memory_protection_read) prot |= PROT_READ;
+@@ -920,7 +922,7 @@ static bool dtape_region_matches_descriptor(vm_map_t map, uintptr_t start, size_
+ 	if (!buf && !(buf = malloc(chunk))) {
+ 		return false;
+ 	}
+-	uint64_t map_start = byte_offset & ~4095ULL;
++	uint64_t map_start = byte_offset & ~((uint64_t)sysconf(_SC_PAGESIZE) - 1);
+ 	size_t lead = byte_offset - map_start;
+ 	char* src = mmap(NULL, size + lead, PROT_READ, MAP_SHARED, descriptor->memfd, map_start);
+ 	if (src == MAP_FAILED) {
+@@ -1590,8 +1592,9 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
+ // memfd; *out_shared is 0 when the fd only holds a snapshot (file mappings are never replaced by a memfd).
+ int dtape_memfd_for_region(uint64_t address, uint64_t size, int* out_fd, uint64_t* out_offset, uint32_t* out_shared) {
+ 	vm_map_t map = current_map();
+-	uintptr_t start = mach_vm_trunc_page(address);
+-	uintptr_t end = mach_vm_round_page(address + (size ? size : 1));
++	// the task's pages are the host's (the map's page size), which on arm64 can differ from XNU's (PAGE_SIZE)
++	uintptr_t start = vm_map_trunc_page(address, VM_MAP_PAGE_MASK(map));
++	uintptr_t end = vm_map_round_page(address + (size ? size : 1), VM_MAP_PAGE_MASK(map));
+ 	dtape_map_shared_descriptor_t* descriptor = NULL;
+ 	uint64_t byte_offset = 0;
+ 	vm_prot_t prot = VM_PROT_NONE;
+@@ -1653,7 +1656,8 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
+ 		}
+ 	}
+ 	if (result < 0) {
+-		uint64_t rounded = (size + 0xfff) & ~0xfffull;
++		const uint64_t page_mask = (uint64_t)sysconf(_SC_PAGESIZE) - 1;
++		uint64_t rounded = (size + page_mask) & ~page_mask;
+ 		int fd = x86sim_memfd("darling-frozen-copy", rounded);
+ 		void* dst = MAP_FAILED;
+ 		if (fd >= 0) {

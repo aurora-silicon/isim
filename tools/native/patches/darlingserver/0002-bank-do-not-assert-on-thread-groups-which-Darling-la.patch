@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 15 Dec 2026 03:47:47 -0500
+Subject: [PATCH 2/4] bank: do not assert on thread groups, which Darling lacks
+
+---
+ duct-tape/xnu/osfmk/bank/bank.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/duct-tape/xnu/osfmk/bank/bank.c b/duct-tape/xnu/osfmk/bank/bank.c
+index 5bf428d..151f228 100644
+--- a/duct-tape/xnu/osfmk/bank/bank.c
++++ b/duct-tape/xnu/osfmk/bank/bank.c
+@@ -1090,7 +1090,9 @@ bank_account_alloc_init(
+ 	bank_task_reference(bank_secureoriginator);
+ 	bank_task_reference(bank_proximateprocess);
+ #if CONFIG_THREAD_GROUPS
++#ifndef __DARLING__ /* Darling has no thread groups: every task's group is NULL */
+ 	assert(new_bank_account->ba_thread_group != NULL);
++#endif
+ 	thread_group_retain(new_bank_account->ba_thread_group);
+ #endif
+ 
+@@ -1273,7 +1275,9 @@ bank_account_dealloc_with_sync(
+ 	bank_task_dealloc(bank_secureoriginator, 1);
+ 	bank_task_dealloc(bank_proximateprocess, 1);
+ #if CONFIG_THREAD_GROUPS
++#ifndef __DARLING__ /* Darling has no thread groups: every task's group is NULL */
+ 	assert(bank_account->ba_thread_group != NULL);
++#endif
+ 	thread_group_release(bank_account->ba_thread_group);
+ #endif
+ 

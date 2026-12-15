@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: DjDeveloperr <hey@djdev.me>
+Date: Tue, 15 Dec 2026 03:51:04 -0500
+Subject: [PATCH 3/4] memory: accept the arm64 Linux user address range in
+ region lookups
+
+---
+ duct-tape/src/memory.c | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/duct-tape/src/memory.c b/duct-tape/src/memory.c
+index 193f4c6..87588c2 100644
+--- a/duct-tape/src/memory.c
++++ b/duct-tape/src/memory.c
+@@ -146,6 +146,10 @@ static int dtape_map_shared_entry_compare(dtape_map_shared_entry_t* first, dtape
+ RB_PROTOTYPE_SC(static, dtape_map_shared_entry_head, dtape_map_shared_entry, link, dtape_map_shared_entry_compare);
+ RB_GENERATE(dtape_map_shared_entry_head, dtape_map_shared_entry, link, dtape_map_shared_entry_compare);
+ 
++#if defined(__aarch64__)
++#define DTAPE_USER_VA_END 0x0001000000000000ULL
++#endif
++
+ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
+ 	vm_map_t map = malloc(sizeof(struct _vm_map));
+ 	if (!map) {
+@@ -154,7 +158,11 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
+ 
+ 	os_ref_init(&map->map_refcnt, NULL);
+ 
++#if defined(__aarch64__)
++	map->max_offset = DTAPE_USER_VA_END; // the Linux user range, above arm64 XNU's MACH_VM_MAX_ADDRESS
++#else
+ 	map->max_offset = MACH_VM_MAX_ADDRESS;
++#endif
+ 	map->dtape_page_shift = __builtin_ctzl(sysconf(_SC_PAGESIZE));
+ 
+ 	map->dtape_task = task;
+@@ -2086,7 +2094,12 @@ static kern_return_t dtape_region_lookup(vm_map_t map, mach_vm_offset_t* address
+ 	}
+ 
+ 	// the Linux-only regions at the very top ([vsyscall]) are not part of the Darwin address space
++#if defined(__aarch64__)
++	// arm64 Linux has no [vsyscall]; user memory reaches 2^48 and mmap places regions just below that
++	if (region_info->start_address >= DTAPE_USER_VA_END) {
++#else
+ 	if (region_info->start_address >= 0x800000000000ULL) {
++#endif
+ 		return KERN_INVALID_ADDRESS;
+ 	}
+ 
