@@ -103,10 +103,13 @@ def dv(p):
 
 
 # Stable in-sim paths (docs/native/GOLDEN.md): the holder bind-mounts the device dir at /opt/isim/dev and the
-# RuntimeRoot at /opt/isim/rt before each boot (darling-holder.sh --bind-dev), so every device sees the same paths
+# RuntimeRoot at /opt/isim/RuntimeRoot before each boot (darling-holder.sh --bind-dev), so every device sees the same paths
 # and a reflink copy of a booted device's data/ is a valid new device with no path rewrites. ISIM_STABLE=0: real paths.
 STABLE_DEV = "/opt/isim/dev"
-STABLE_RT = "/opt/isim/rt"
+# The name must contain "/RuntimeRoot/": Darling csops reports CS_PLATFORM_BINARY only for executables under such a
+# path, and RunningBoard strips restricted entitlements (primitiveattribute, ...) of anything else, so SpringBoard
+# cannot launch poster extensions and the wallpaper stays black.
+STABLE_RT = "/opt/isim/RuntimeRoot"
 GOLDEN_STRIP = ["var/log", "tmp", "var/run", "Library/Logs", "var/db/diagnostics", "var/db/uuidtext"]
 
 
@@ -120,7 +123,7 @@ def golden_key(jobs, rt):
     with open(os.path.join(REPO, "cli/lib/devicetype-iphone18,1.json"), "rb") as f:
         dt = hashlib.sha1(f.read()).hexdigest()
     metal = os.environ.get("ISIM_METAL", "")
-    s = "|".join(["v1", build, dt, ",".join(sorted(jobs)), "" if metal == "0" else metal,
+    s = "|".join(["v2", build, dt, ",".join(sorted(jobs)), "" if metal == "0" else metal,
                   os.environ.get("ISIM_PARK", "Spotlight.app"), os.environ.get("ISIM_STABLE", "1")])
     if SCALE != 3:   # the poster snapshot and every backing store are per screen size
         s += "|scale%d" % SCALE

@@ -28,14 +28,14 @@ The obstacle: many stores keep the device path as an absolute string (`/Volumes/
 The native fix is to remove the problem instead (implemented: `tools/native/darling-holder.sh --bind-dev`,
 `mkdev.py` `ISIM_STABLE`, `build.sh boot`):
 - Before each boot, `build.sh boot` runs `bin/darling --bind-dev <dev> <RuntimeRoot>`. Inside the holder's own
-  user+mount namespace, that bind-mounts the device dir at `/opt/isim/dev` and the RuntimeRoot at `/opt/isim/rt`.
+  user+mount namespace, that bind-mounts the device dir at `/opt/isim/dev` and the RuntimeRoot at `/opt/isim/RuntimeRoot`.
   The mount points live in the install tree the holder already binds at `/opt`, so no root is needed. The Darling
   container started next inherits the mounts, and the sim reaches them through vchroot as
   `/Volumes/SystemRoot/opt/isim/{dev,rt}`.
 - mkdev (`ISIM_STABLE=1`, the default) emits every path inside the device (`HOME`, `CFFIXED_USER_HOME`,
   `SIMULATOR_*`, logs, the bootstrap plist, LaunchDaemons) as `/Volumes/SystemRoot/opt/isim/dev/...`. It emits
   every runtime path (`DYLD_ROOT_PATH`, `SimulatorRuntimeRoot`, the angels dir, the shared cache) as
-  `/Volumes/SystemRoot/opt/isim/rt/...`. It writes `<dev>/.isim-stable` (the real dev and runtime paths) for `boot`.
+  `/Volumes/SystemRoot/opt/isim/RuntimeRoot/...`. It writes `<dev>/.isim-stable` (the real dev and runtime paths) for `boot`.
 - Every device, on every host, then sees the same paths, so a plain reflink copy of `data/` is a valid device with
   zero rewrites. Because the runtime path is stable too, the lsd/pkd stores don't depend on where the runtime sits on
   the host, so a golden can even move between hosts.

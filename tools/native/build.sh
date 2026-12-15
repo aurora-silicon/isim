@@ -382,7 +382,7 @@ do_boot() {
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
 	rm -f "$DEV/simfb.ring"*
-	# stable in-sim paths: this device at /opt/isim/dev and its runtime at /opt/isim/rt (mkdev.py ISIM_STABLE)
+	# stable in-sim paths: this device at /opt/isim/dev and its runtime at /opt/isim/RuntimeRoot (mkdev.py ISIM_STABLE)
 	if [ -f "$DEV/.isim-stable" ]; then
 		"$W/bin/darling" --bind-dev "$(sed -n 1p "$DEV/.isim-stable")" "$(sed -n 2p "$DEV/.isim-stable")" \
 			|| die "could not bind the device at /opt/isim/dev"

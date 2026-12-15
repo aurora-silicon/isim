@@ -15,7 +15,7 @@
 # usage: darling-holder.sh <darling args...>   e.g. `shell`, `shell /path/in/darwin`, `shutdown`
 #        darling-holder.sh --pid                prints the holder pid (starting it if needed), for nsenter
 #        darling-holder.sh --bind-dev DEV RT    bind-mounts the device dir at /opt/isim/dev and the RuntimeRoot at
-#                                               /opt/isim/rt in the namespace (docs/native/GOLDEN.md "stable paths"),
+#                                               /opt/isim/RuntimeRoot in the namespace (docs/native/GOLDEN.md "stable paths"),
 #                                               so every device sees the same in-sim paths. A container started
 #                                               after this sees them; run it between `shutdown` and the boot.
 set -e
@@ -52,11 +52,11 @@ if [ "$1" = --bind-dev ]; then
 	# joining the holder's user namespace gives full capabilities in it, so this may mount in its mount namespace
 	# (plain nsenter -U would fail at setgroups); the mount points live in the install tree bound at /opt
 	exec nsenter --preserve-credentials -t "$p" -U -m -- sh -c 'set -e
-		for m in /opt/isim/dev /opt/isim/rt; do
+		for m in /opt/isim/dev /opt/isim/RuntimeRoot; do
 			mkdir -p "$m"
 			while mountpoint -q "$m"; do umount "$m"; done
 		done
 		mount --bind "$1" /opt/isim/dev
-		mount --bind "$2" /opt/isim/rt' sh "$(realpath "$2")" "$(realpath "$3")"
+		mount --bind "$2" /opt/isim/RuntimeRoot' sh "$(realpath "$2")" "$(realpath "$3")"
 fi
 exec nsenter --preserve-credentials -t "$p" -U -m -- /opt/isim/darling/bin/darling "$@"
