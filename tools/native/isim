@@ -6,7 +6,7 @@
 #   boot [DEVICE] [--jobset SET]   boot the device and wait for its home screen: a warm boot when the device exists, else
 #                   a new device of SET (default lean) first, seeded from that set's golden when there is one. Returns
 #                   at once when the device is up; resumes it when it is suspended
-#   view [ARGS]     the device in a window (isim-view: --bezel, --fullscreen, --size WxH, --stats)
+#   view [ARGS]     the device in a window (isim-view: --no-bezel, --fullscreen, --size points|pixels|F, --stats)
 #   shot [OUT.png]  a screenshot (default $ISIM_WORK/shots/<device>-<time>.png); prints its path
 #   install APP     install an app: an xtool/SwiftPM app dir (built first, as `devloop.sh build`) or a built .app
 #   launch APP|BUNDLEID   launch it, terminating a running copy

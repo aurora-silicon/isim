@@ -1,13 +1,8 @@
 //! isim-view: a simulator's screen in a Wayland window, with its touch, keyboard and buttons.
 //!
-//! Lean by construction:
-//! - zero-copy: simfb's ring file is the wl_shm pool and each slot a wl_buffer, so no pixel passes through this
-//!   process (the compositor reads them at the commit);
-//! - present only on a new frame: a thread sleeps on the ring's futex, simfb wakes it after a publish; a republish of
-//!   the same slot (a still screen's heartbeat) is not committed, and commits wait for the compositor's frame callback;
-//! - no polling: the main loop sleeps in poll(2) on the Wayland socket, that eventfd, an inotify on the device (the
-//!   ring a new boot creates, the orientation simhid writes) and a 1 s timer that keeps simfb's want_ns ahead while
-//!   the window is shown (a hidden window stops it: simfb then publishes at most once a second);
+//! - simfb sends dma-buf surface metadata over a socket. The fallback maps its ring as a wl_shm pool.
+//! - frame callbacks pace commits. The main loop sleeps on Wayland, simfb, inotify and a reconnect timer.
+//! - the transparent frame is drawn on layout changes only.
 //! - scaling, HiDPI and turning are the compositor's (wp_viewporter, wp_fractional_scale, buffer transform).
 //!
 //! Keys go to the phone as a hardware keyboard (HID usages from the evdev codes: the phone's own layout applies).
@@ -19,7 +14,7 @@ mod draw;
 mod hid;
 mod ring;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,14 +71,16 @@ use wayland_protocols::xdg::shell::client::{
 use draw::Rect;
 use ring::{Ring, Slot, Waiter};
 
-const USAGE: &str = "usage: isim-view [DEVICE] [--ring PATH] [--dmabuf PATH] [--shm] [--hid PATH] [--bezel] [--size points|pixels|<factor>]
-                 [--fullscreen] [--title TEXT] [--stats] [--exit-after SECS]
+const USAGE: &str = "usage: isim-view [DEVICE] [--ring PATH] [--dmabuf PATH] [--shm] [--hid PATH] [--bezel|--no-bezel]
+                 [--pad PX] [--ssd] [--size points|pixels|<factor>] [--fullscreen] [--title TEXT] [--stats] [--exit-after SECS]
   DEVICE   the device directory (default $ISIM_DEVICE, else $ISIM_WORK/devices/iphone, else
            ~/isim-native/devices/iphone); its sim.env gives the ring (SIMFB_RING) and the input socket
            (SIMHID_SOCKET), else <DEVICE>/simfb.ring and <DEVICE>/data/simhid.sock
-  --size   the window's first size: points (the phone's size in points, default), pixels (one screen pixel per
-           output pixel), or a factor of points
-  --stats  log each frame (publish->commit, commit->presented) and input->frame latency; a summary at exit";
+  --size   the window's first size: points (the phone's size in points), pixels (one screen pixel per
+           output pixel), or a factor of points (default 0.85)
+  --pad    space around the device in logical pixels (default 20)
+  --ssd    request the desktop titlebar instead of the built-in controls
+  --stats  report frame counts and latency at exit (last 8192 samples per metric)";
 
 struct Args {
     dev: PathBuf,
@@ -93,6 +90,8 @@ struct Args {
     hid: PathBuf,
     data: PathBuf,
     bezel: bool,
+    pad: f32,
+    ssd: bool,
     size: SizeMode,
     fullscreen: bool,
     title: String,
@@ -123,7 +122,8 @@ fn sim_env(dev: &Path) -> Vec<(String, String)> {
 fn parse_args() -> Args {
     let mut a = std::env::args().skip(1);
     let (mut dev, mut ring, mut dmabuf_p, mut hidp) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
-    let (mut bezel, mut size, mut fullscreen, mut title, mut stats, mut exit_after, mut force_shm) = (false, SizeMode::Points(1.0), false, None, false, None, false);
+    let (mut bezel, mut pad, mut ssd, mut size) = (true, 20.0f32, false, SizeMode::Points(0.85));
+    let (mut fullscreen, mut title, mut stats, mut exit_after, mut force_shm) = (false, None, false, None, false);
     while let Some(x) = a.next() {
         let mut val = |n: &str| a.next().unwrap_or_else(|| die(&format!("{n} needs a value")));
         match x.as_str() {
@@ -133,6 +133,8 @@ fn parse_args() -> Args {
             "--hid" => hidp = Some(val("--hid").into()),
             "--bezel" => bezel = true,
             "--no-bezel" => bezel = false,
+            "--pad" => pad = val("--pad").parse::<f32>().ok().filter(|v| v.is_finite() && (0.0..=1024.0).contains(v)).unwrap_or_else(|| die("--pad needs 0 to 1024 pixels")),
+            "--ssd" => ssd = true,
             "--fullscreen" => fullscreen = true,
             "--stats" => stats = true,
             "--title" => title = Some(val("--title")),
@@ -141,7 +143,7 @@ fn parse_args() -> Args {
                 size = match val("--size").as_str() {
                     "points" => SizeMode::Points(1.0),
                     "pixels" => SizeMode::Pixels,
-                    f => SizeMode::Points(f.parse().unwrap_or_else(|_| die("--size points|pixels|<factor>"))),
+                    f => SizeMode::Points(f.parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0 && *v <= 16.0).unwrap_or_else(|| die("--size points|pixels|<factor up to 16>"))),
                 }
             }
             "-h" | "--help" => {
@@ -178,7 +180,20 @@ fn parse_args() -> Args {
     let panel = (num("SIMULATOR_MAINSCREEN_WIDTH").unwrap_or(1206.0) as u32, num("SIMULATOR_MAINSCREEN_HEIGHT").unwrap_or(2622.0) as u32);
     let dev_scale = num("SIMULATOR_MAINSCREEN_SCALE").unwrap_or(3.0).max(1.0);
     let name = dev.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "device".into());
-    Args { title: title.unwrap_or(format!("isim — {name}")), dev, ring, dmabuf, force_shm, hid: hidp, data, bezel, size, fullscreen, stats, exit_after, panel, dev_scale }
+    let default_title = {
+        let model = get("SIMULATOR_MODEL_IDENTIFIER").unwrap_or_default();
+        let ver = get("SIMULATOR_RUNTIME_VERSION").unwrap_or_default();
+        let pretty = match model.as_str() {
+            "iPhone18,1" => "iPhone 17 Pro".to_string(),
+            "iPhone18,2" => "iPhone 17 Pro Max".to_string(),
+            "iPhone17,1" => "iPhone 16 Pro".to_string(),
+            "iPhone17,2" => "iPhone 16 Pro Max".to_string(),
+            "" => format!("isim - {name}"),
+            other => other.to_string(),
+        };
+        if ver.is_empty() { pretty } else { format!("{pretty} · iOS {ver}") }
+    };
+    Args { title: title.unwrap_or(default_title), dev, ring, dmabuf, force_shm, hid: hidp, data, bezel, pad, ssd, size, fullscreen, stats, exit_after, panel, dev_scale }
 }
 
 fn die(m: &str) -> ! {
@@ -238,10 +253,35 @@ enum Drag {
 
 struct DmabufEntry {
     buf: Option<WlBuffer>,
-    _dmabuf_fd: OwnedFd,
+    sid: u32,
+    params: ZwpLinuxBufferParamsV1,
     w: u32,
     h: u32,
     stride: u32,
+}
+
+impl Drop for DmabufEntry {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            buf.destroy();
+        }
+    }
+}
+
+// Keep the same FIFO as simfb's dmabuf_push_client. Once a surface falls out,
+// simfb sends its fd again before using it, so we can release its wl_buffer.
+const SURFACE_HISTORY: usize = 16;
+
+#[derive(Default)]
+struct Samples(VecDeque<f64>);
+
+impl Samples {
+    fn push(&mut self, ms: f64) {
+        if self.0.len() == 8192 {
+            self.0.pop_front();
+        }
+        self.0.push_back(ms);
+    }
 }
 
 struct Stats {
@@ -254,15 +294,16 @@ struct Stats {
     total_px: u64,
     present_refresh_ns: u32,
     last_presented_ns: Option<u64>,
-    present_intervals_ms: Vec<f64>,
+    present_intervals_ms: Samples,
     last_input: Option<(Instant, u64, &'static str)>,
-    input_lat: Vec<f64>,
-    pub_to_commit: Vec<f64>,
-    commit_to_present: Vec<f64>,
-    pending_fb: Vec<(u64, u64)>,
+    input_lat: Samples,
+    pub_to_commit: Samples,
+    commit_to_present: Samples,
     clock: u32,
     started: Instant,
 }
+
+type LayoutKey = ((i32, i32), (u32, u32), u32, bool, u32, bool);
 
 struct App {
     args: Args,
@@ -286,6 +327,7 @@ struct App {
     root: WlSurface,
     root_vp: WpViewport,
     toplevel: XdgToplevel,
+    deco: Option<ZxdgToplevelDecorationV1>,
     xdg_surface: XdgSurface,
     screen: WlSurface,
     screen_sub: WlSubsurface,
@@ -293,6 +335,7 @@ struct App {
     overlay: Option<(WlSurface, WlSubsurface, WpViewport, Option<WlBuffer>)>,
     _frac: Option<WpFractionalScaleV1>,
     black: WlBuffer,
+    clear: WlBuffer,
 
     configured: bool,
     cfg_size: (i32, i32),
@@ -304,8 +347,13 @@ struct App {
     rot: u32,
     bezel: bool,
     screen_rect: Rect,
+    body_rect: Rect,
+    titlebar_rect: Rect,
+    tb_close: Rect,
+    tb_home: Rect,
+    tb_rotate: Rect,
     buttons: Vec<(Rect, &'static str)>,
-    layout_key: Option<(i32, i32, u32, u32, u32, bool, u32, u32)>,
+    layout_key: Option<LayoutKey>,
     want_size: Option<(i32, i32)>,
 
     ring: Option<Arc<Ring>>,
@@ -315,7 +363,7 @@ struct App {
     shown: Option<(usize, u64)>,
     dmabuf_disabled: bool,
     dmabuf_client: Option<dmabuf::Client>,
-    dmabuf_surfaces: HashMap<u32, DmabufEntry>,
+    dmabuf_surfaces: VecDeque<DmabufEntry>,
     dmabuf_pending: Option<dmabuf::FrameMsg>,
     dmabuf_shown_seq: u64,
     panel: (u32, u32),
@@ -337,6 +385,8 @@ struct App {
     ptr_surf: Surf,
     ptr: (f64, f64),
     ptr_moved: bool,
+    ptr_enter_serial: u32,
+    ptr_cursor: Option<wp_cursor_shape_device_v1::Shape>,
     drag: Drag,
     touch_id: Option<i32>,
     touch_moved: bool,
@@ -357,6 +407,22 @@ impl App {
         if self.rot % 180 == 90 { (h, w) } else { (w, h) }
     }
 
+    /// Outer transparent padding (logical pixels) around the phone body + buttons (for drop shadow and breathing room).
+    fn outer_pad(&self) -> f32 {
+        if self.bezel && !self.fullscreen { self.args.pad } else { 0.0 }
+    }
+
+    /// Floating Simulator.app titlebar height + gap above the phone frame (logical pixels).
+    fn titlebar_reserve(&self) -> (f32, f32) {
+        if self.bezel && !self.fullscreen && !self.args.ssd { (34.0, 8.0) } else { (0.0, 0.0) }
+    }
+
+    /// iPhone 17 Pro (`HasThinBezel`) bezel dimensions in panel pixels: (glass, rail, button_protrusion).
+    fn bezel_dims(&self, uw: f32, uh: f32) -> (f32, f32, f32) {
+        let short = uw.min(uh);
+        (0.0336 * short, 0.0137 * short, 0.0105 * short)
+    }
+
     /// The window's wanted size in logical pixels for a size mode
     fn size_for(&self, m: SizeMode) -> (i32, i32) {
         let (uw, uh) = self.upright_panel();
@@ -365,14 +431,27 @@ impl App {
             SizeMode::Pixels => 120.0 / self.scale120.max(1) as f32,
         };
         let (bx, by) = if self.bezel { self.bezel_margins(uw, uh) } else { (0.0, 0.0) };
-        (((uw + 2.0 * bx) * k).round() as i32, ((uh + 2.0 * by) * k).round() as i32)
+        let pad = self.outer_pad();
+        let (tbh, tbg) = self.titlebar_reserve();
+        (((uw + 2.0 * bx) * k + 2.0 * pad).round() as i32, ((uh + 2.0 * by) * k + 2.0 * pad + tbh + tbg).round() as i32)
     }
 
     /// The frame around an upright screen of uw x uh (panel pixels): (x, y) margins, the side buttons included
     fn bezel_margins(&self, uw: f32, uh: f32) -> (f32, f32) {
-        let b = 0.055 * uw.min(uh);
-        let btn = 0.012 * uw.min(uh);
+        let (glass, rail, btn) = self.bezel_dims(uw, uh);
+        let b = glass + rail;
         if self.rot % 180 == 90 { (b, b + btn) } else { (b + btn, b) }
+    }
+
+    fn sync_decoration(&self) {
+        if let Some(d) = &self.deco {
+            let mode = if self.bezel && !self.args.ssd && !self.fullscreen {
+                zxdg_toplevel_decoration_v1::Mode::ClientSide
+            } else {
+                zxdg_toplevel_decoration_v1::Mode::ServerSide
+            };
+            d.set_mode(mode);
+        }
     }
 
     /// Places the screen (and the frame) in the window; commits the root when anything moved
@@ -380,7 +459,7 @@ impl App {
         if !self.configured {
             return;
         }
-        let key = (self.win.0, self.win.1, self.panel.0, self.panel.1, self.rot, self.bezel, self.scale120, 0);
+        let key = (self.win, self.panel, self.rot, self.bezel, self.scale120, self.fullscreen);
         if self.layout_key == Some(key) {
             return;
         }
@@ -388,19 +467,52 @@ impl App {
         let (ww, wh) = (self.win.0.max(1) as f32, self.win.1.max(1) as f32);
         let (uw, uh) = self.upright_panel();
         let (bx, by) = if self.bezel { self.bezel_margins(uw, uh) } else { (0.0, 0.0) };
-        let k = (ww / (uw + 2.0 * bx)).min(wh / (uh + 2.0 * by));
+        let pad = self.outer_pad().min((ww * 0.15).min(wh * 0.15));
+        let (tbh, tbg) = self.titlebar_reserve();
+        let top_extra = tbh + tbg;
+        let avail_w = (ww - 2.0 * pad).max(1.0);
+        let avail_h = (wh - 2.0 * pad - top_extra).max(1.0);
+        let k = (avail_w / (uw + 2.0 * bx)).min(avail_h / (uh + 2.0 * by));
         let (sw, sh) = ((uw * k).round().max(1.0), (uh * k).round().max(1.0));
-        let (sx, sy) = (((ww - sw) / 2.0).round(), ((wh - sh) / 2.0).round());
+        let (glass, rail, _) = self.bezel_dims(uw, uh);
+        let bezel_px = if self.bezel { (glass + rail) * k } else { 0.0 };
+        let body_h = sh + 2.0 * bezel_px;
+        let total_h = body_h + top_extra;
+        let top_y = ((wh - total_h) / 2.0).round();
+        let sx = ((ww - sw) / 2.0).round();
+        let sy = (top_y + top_extra + bezel_px).round();
         self.screen_rect = Rect { x: sx, y: sy, w: sw, h: sh };
+        self.body_rect = self.screen_rect.grow(bezel_px);
+        if tbh > 0.0 {
+            let tbw = self.body_rect.w.max(160.0).min(ww - 2.0 * pad);
+            let tbx = ((ww - tbw) / 2.0).round();
+            let tby = (self.body_rect.y - tbg - tbh).round().max(pad * 0.5);
+            self.titlebar_rect = Rect { x: tbx, y: tby, w: tbw, h: tbh };
+            let dot = 12.0f32;
+            let icon = 18.0f32;
+            self.tb_close = Rect { x: tbx + 10.0, y: tby + (tbh - dot) * 0.5, w: dot, h: dot };
+            self.tb_rotate = Rect { x: tbx + tbw - 8.0 - icon, y: tby + (tbh - icon) * 0.5, w: icon, h: icon };
+            self.tb_home = Rect { x: self.tb_rotate.x - 6.0 - icon, y: tby + (tbh - icon) * 0.5, w: icon, h: icon };
+        } else {
+            self.titlebar_rect = Rect::default();
+            self.tb_close = Rect::default();
+            self.tb_home = Rect::default();
+            self.tb_rotate = Rect::default();
+        }
 
-        // root: one black pixel stretched over the window
-        self.root.attach(Some(&self.black), 0, 0);
+        // root: transparent outside fullscreen so the phone floats cleanly over the desktop; black letterbox in fullscreen
+        if self.fullscreen {
+            self.root.attach(Some(&self.black), 0, 0);
+            let opaque = self.compositor.create_region(&self.qh, ());
+            opaque.add(0, 0, self.win.0, self.win.1);
+            self.root.set_opaque_region(Some(&opaque));
+            opaque.destroy();
+        } else {
+            self.root.attach(Some(&self.clear), 0, 0);
+            self.root.set_opaque_region(None);
+        }
         self.root_vp.set_destination(self.win.0.max(1), self.win.1.max(1));
         self.root.damage_buffer(0, 0, 1, 1);
-        let opaque = self.compositor.create_region(&self.qh, ());
-        opaque.add(0, 0, self.win.0, self.win.1);
-        self.root.set_opaque_region(Some(&opaque));
-        opaque.destroy();
 
         self.screen_sub.set_position(sx as i32, sy as i32);
         self.screen_vp.set_destination(sw as i32, sh as i32);
@@ -411,16 +523,21 @@ impl App {
             _ => wayland_client::protocol::wl_output::Transform::Normal,
         };
         self.screen.set_buffer_transform(transform);
-        let op = self.compositor.create_region(&self.qh, ());
-        op.add(0, 0, sw as i32, sh as i32);
-        self.screen.set_opaque_region(Some(&op));
-        op.destroy();
+        if self.bezel {
+            // Let the compositor blend the rounded overlay over the screen's corners cleanly
+            self.screen.set_opaque_region(None);
+        } else {
+            let op = self.compositor.create_region(&self.qh, ());
+            op.add(0, 0, sw as i32, sh as i32);
+            self.screen.set_opaque_region(Some(&op));
+            op.destroy();
+        }
         // the screen's own state (viewport, transform) applies at its commit; re-commit the frame shown
         self.screen.commit();
 
         self.buttons.clear();
         if self.bezel {
-            self.draw_frame(k, bx, by);
+            self.draw_frame(k, pad);
         } else if let Some((s, sub, vp, b)) = self.overlay.take() {
             if let Some(b) = b {
                 b.destroy();
@@ -432,19 +549,32 @@ impl App {
         self.root.commit();
     }
 
-    /// The device frame over the screen, at the window's scale; side buttons in panel terms, turned with it
-    fn draw_frame(&mut self, k: f32, _bx: f32, _by: f32) {
+    /// Simulator.app-style iPhone 17 Pro device frame over the screen, at the window's scale
+    fn draw_frame(&mut self, k: f32, pad: f32) {
         let (pw, ph) = (self.panel.0 as f32, self.panel.1 as f32);
-        let m = 0.055 * pw.min(ph);
-        let bt = 0.012 * pw.min(ph);
-        // buttons on a portrait panel (panel pixels relative to the screen's top left): left: action, volume up,
-        // volume down; right: side (lock)
+        let (glass, rail, bt) = self.bezel_dims(pw, ph);
+        let m = glass + rail;
+        // Buttons on a portrait panel (panel pixels relative to the screen's top left):
+        // left: Action, Volume Up, Volume Down; right: Side (Lock)
         let portrait: [(f32, f32, f32, f32, &'static str); 4] = [
-            (-m - bt, 0.16 * ph, bt + 2.0, 0.035 * ph, "action"),
-            (-m - bt, 0.23 * ph, bt + 2.0, 0.06 * ph, "volup"),
-            (-m - bt, 0.31 * ph, bt + 2.0, 0.06 * ph, "voldown"),
-            (pw + m - 2.0, 0.25 * ph, bt + 2.0, 0.09 * ph, "lock"),
+            (-m - bt, 0.175 * ph, bt + 3.0, 0.036 * ph, "action"),
+            (-m - bt, 0.242 * ph, bt + 3.0, 0.068 * ph, "volup"),
+            (-m - bt, 0.326 * ph, bt + 3.0, 0.068 * ph, "voldown"),
+            (pw + m - 3.0, 0.275 * ph, bt + 3.0, 0.102 * ph, "lock"),
         ];
+        // Subtle matte antenna band breaks across the titanium rails
+        let ant_h = 0.011 * pw.min(ph);
+        let portrait_antennas: [(f32, f32, f32, f32); 4] = [
+            (-m - 1.0, 0.088 * ph, rail + 2.0, ant_h),
+            (pw + glass - 1.0, 0.088 * ph, rail + 2.0, ant_h),
+            (-m - 1.0, 0.912 * ph - ant_h, rail + 2.0, ant_h),
+            (pw + glass - 1.0, 0.912 * ph - ant_h, rail + 2.0, ant_h),
+        ];
+        // Earpiece speaker micro-slit centered in the top black glass bezel
+        let sp_w = 0.115 * pw;
+        let sp_h = (0.0055 * pw).max(3.0);
+        let portrait_speaker = ((pw - sp_w) * 0.5, -glass * 0.62 - sp_h * 0.5, sp_w, sp_h);
+
         let turn = |x: f32, y: f32| -> (f32, f32) {
             match self.rot % 360 {
                 90 => (y, pw - x),
@@ -454,21 +584,38 @@ impl App {
             }
         };
         let s = self.screen_rect;
-        let mut rects = vec![];
-        for (x, y, w, h, name) in portrait {
+        let map_rect = |x: f32, y: f32, w: f32, h: f32| -> Rect {
             let (ax, ay) = turn(x, y);
             let (bx2, by2) = turn(x + w, y + h);
-            let r = Rect { x: ax.min(bx2) * k + s.x, y: ay.min(by2) * k + s.y, w: (bx2 - ax).abs() * k, h: (by2 - ay).abs() * k };
-            rects.push((r, name));
+            Rect { x: ax.min(bx2) * k + s.x, y: ay.min(by2) * k + s.y, w: (bx2 - ax).abs() * k, h: (by2 - ay).abs() * k }
+        };
+        for (x, y, w, h, name) in portrait {
+            self.buttons.push((map_rect(x, y, w, h), name));
         }
-        self.buttons = rects.clone();
         let sc = self.scale120.max(120) as f32 / 120.0;
         let (bw, bh) = (((self.win.0 as f32) * sc).ceil() as u32, ((self.win.1 as f32) * sc).ceil() as u32);
+        // iPhone 17 Pro (`iPhone18,1`) display corner radius is 62 pt on 402 pt width = 0.15423
+        let corner = (62.0 / 402.0) * s.w.min(s.h) * sc;
+        let shadow_blur = if !self.fullscreen && pad >= 6.0 { (pad * 0.72 * sc).min(24.0 * sc) } else { 0.0 };
+        let shadow_y = if shadow_blur > 0.0 { (pad * 0.18 * sc).min(6.0 * sc) } else { 0.0 };
         let frame = draw::Frame {
             screen: s.scale(sc),
-            corner: 0.12 * s.w.min(s.h) * sc,
-            bezel: m * k * sc,
-            buttons: rects.iter().map(|(r, _)| r.scale(sc)).collect(),
+            corner,
+            glass: glass * k * sc,
+            rail: rail * k * sc,
+            shadow_blur,
+            shadow_y,
+            buttons: self.buttons.iter().map(|(r, _)| r.scale(sc)).collect(),
+            antennas: portrait_antennas.iter().map(|&(x, y, w, h)| map_rect(x, y, w, h).scale(sc)).collect(),
+            speaker: Some(map_rect(portrait_speaker.0, portrait_speaker.1, portrait_speaker.2, portrait_speaker.3).scale(sc)),
+            titlebar: (self.titlebar_rect.h > 0.0).then(|| draw::Titlebar {
+                rect: self.titlebar_rect.scale(sc),
+                title: self.args.title.clone(),
+                close: self.tb_close.scale(sc),
+                home: self.tb_home.scale(sc),
+                rotate: self.tb_rotate.scale(sc),
+                scale: sc,
+            }),
         };
         let px = draw::draw(bw, bh, &frame);
         // SAFETY: viewing the u32 words as bytes
@@ -600,14 +747,16 @@ impl App {
         }
     }
 
-    fn drop_dmabuf(&mut self, disable: bool, efd: i32) {
+    fn reset_dmabuf(&mut self) {
         self.dmabuf_client = None;
         self.dmabuf_pending = None;
-        for (_, mut e) in self.dmabuf_surfaces.drain() {
-            if let Some(b) = e.buf.take() {
-                b.destroy();
-            }
-        }
+        self.dmabuf_surfaces.clear();
+        self.dmabuf_shown_seq = 0;
+        self.shown = None;
+    }
+
+    fn drop_dmabuf(&mut self, disable: bool, efd: i32) {
+        self.reset_dmabuf();
         if disable {
             self.dmabuf_disabled = true;
         }
@@ -647,14 +796,12 @@ impl App {
                                 let params = ld.create_params(&self.qh, sm.sid);
                                 params.add(dmabuf_fd.as_fd(), 0, plane_off, sm.stride, 0, 0);
                                 params.create(sm.w as i32, sm.h as i32, sm.fourcc, DmabufFlags::empty());
-                                if let Some(mut old) = self.dmabuf_surfaces.insert(
-                                    sm.sid,
-                                    DmabufEntry { buf: None, _dmabuf_fd: dmabuf_fd, w: sm.w, h: sm.h, stride: sm.stride },
-                                ) {
-                                    if let Some(b) = old.buf.take() {
-                                        b.destroy();
-                                    }
+                                if self.dmabuf_surfaces.len() == SURFACE_HISTORY {
+                                    self.dmabuf_surfaces.pop_front();
                                 }
+                                self.dmabuf_surfaces.push_back(DmabufEntry {
+                                    sid: sm.sid, params, buf: None, w: sm.w, h: sm.h, stride: sm.stride,
+                                });
                             }
                         }
                         Err(err) => {
@@ -677,6 +824,7 @@ impl App {
     }
 
     fn record_commit_stats(&mut self, seq: u64, t_ns: u64, dmg: (i32, i32, i32, i32), w: u32, h: u32, is_dmabuf: bool) {
+        if !self.stats.on { return; }
         let commit_rt = now_ns(libc::CLOCK_REALTIME);
         self.stats.frames += 1;
         if is_dmabuf {
@@ -686,20 +834,17 @@ impl App {
         }
         self.stats.damage_px += (dmg.2.max(0) as u64) * (dmg.3.max(0) as u64);
         self.stats.total_px += (w as u64) * (h as u64);
-        if self.stats.on {
-            if let Some(p) = &self.presentation {
-                let _ = p.feedback(&self.screen, &self.qh, seq);
-            }
-            self.stats.pub_to_commit.push((commit_rt.saturating_sub(t_ns)) as f64 / 1e6);
-            self.stats.pending_fb.push((seq, now_ns(self.stats.clock as libc::clockid_t)));
-            if let Some((t, seq0, what)) = self.stats.last_input.take() {
-                if seq > seq0 {
-                    let ms = t.elapsed().as_secs_f64() * 1e3;
-                    self.stats.input_lat.push(ms);
-                    eprintln!("isim-view: {what} -> frame {seq} committed after {ms:.1} ms");
-                } else {
-                    self.stats.last_input = Some((t, seq0, what));
-                }
+        if let Some(p) = &self.presentation {
+            let _ = p.feedback(&self.screen, &self.qh, now_ns(self.stats.clock as libc::clockid_t));
+        }
+        self.stats.pub_to_commit.push((commit_rt.saturating_sub(t_ns)) as f64 / 1e6);
+        if let Some((t, seq0, what)) = self.stats.last_input.take() {
+            if seq > seq0 {
+                let ms = t.elapsed().as_secs_f64() * 1e3;
+                self.stats.input_lat.push(ms);
+                eprintln!("isim-view: {what} -> frame {seq} committed after {ms:.1} ms");
+            } else {
+                self.stats.last_input = Some((t, seq0, what));
             }
         }
     }
@@ -718,27 +863,23 @@ impl App {
                 self.dmabuf_pending = None;
                 return;
             }
-            if let Some(entry) = self.dmabuf_surfaces.get(&fm.sid) {
-                if entry.w == fm.w && entry.h == fm.h && entry.stride == fm.stride {
-                    if let Some(buf) = entry.buf.clone() {
-                    if (fm.w, fm.h) != self.panel {
-                        self.panel = (fm.w, fm.h);
-                        self.layout();
-                    }
-                    let dmg = fm.dmg.unwrap_or((0, 0, fm.w as i32, fm.h as i32));
-                    self.screen.attach(Some(&buf), 0, 0);
-                    self.screen.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
-                    self.screen.frame(&self.qh, Cb::Screen);
-                    self.record_commit_stats(fm.seq, fm.time_ns, dmg, fm.w, fm.h, true);
-                    self.screen.commit();
-                    self.frame_pending = true;
-                    self.dmabuf_shown_seq = fm.seq;
-                    self.dmabuf_pending = None;
-                    return;
-                    }
-                }
+            let entry = self.dmabuf_surfaces.iter().rev().find(|e|
+                (e.sid, e.w, e.h, e.stride) == (fm.sid, fm.w, fm.h, fm.stride));
+            // Wait for the compositor to acknowledge this import.
+            let Some(buf) = entry.and_then(|e| e.buf.clone()) else { return };
+            if (fm.w, fm.h) != self.panel {
+                self.panel = (fm.w, fm.h);
+                self.layout();
             }
-            // Waiting for zwp_linux_buffer_params_v1::Created for this surface id
+            let dmg = fm.dmg.unwrap_or((0, 0, fm.w as i32, fm.h as i32));
+            self.screen.attach(Some(&buf), 0, 0);
+            self.screen.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
+            self.screen.frame(&self.qh, Cb::Screen);
+            self.record_commit_stats(fm.seq, fm.time_ns, dmg, fm.w, fm.h, true);
+            self.screen.commit();
+            self.frame_pending = true;
+            self.dmabuf_shown_seq = fm.seq;
+            self.dmabuf_pending = None;
             return;
         }
         if self.dmabuf_active() && self.dmabuf_shown_seq > 0 {
@@ -842,8 +983,85 @@ impl App {
         self.hid.touch2(phase, a, b);
     }
 
+    fn in_display(&self, x: f64, y: f64) -> bool {
+        if !self.screen_rect.contains(x as f32, y as f32) {
+            return false;
+        }
+        if !self.bezel {
+            return true;
+        }
+        let corner = (62.0 / 402.0) * self.screen_rect.w.min(self.screen_rect.h);
+        draw::sd_squircle(x as f32, y as f32, &self.screen_rect, corner) <= 0.0
+    }
+
     fn button_at(&self, x: f64, y: f64) -> Option<&'static str> {
         self.buttons.iter().find(|(r, _)| r.grow(4.0).contains(x as f32, y as f32)).map(|(_, n)| *n)
+    }
+
+    /// Outer resize grip in the transparent padding / outer rim around the floating phone chassis.
+    fn resize_edge(&self, x: f64, y: f64) -> Option<xdg_toplevel::ResizeEdge> {
+        if !self.bezel || self.fullscreen || self.args.ssd {
+            return None;
+        }
+        let (x, y) = (x as f32, y as f32);
+        let b = self.body_rect;
+        if b.w <= 0.0 || b.h <= 0.0 {
+            return None;
+        }
+        let inner = b.grow(-4.0);
+        if inner.contains(x, y) {
+            return None;
+        }
+        let corner = 28.0f32;
+        let left = x < b.x + corner;
+        let right = x > b.x + b.w - corner;
+        let top = y < b.y + corner;
+        let bottom = y > b.y + b.h - corner;
+        use xdg_toplevel::ResizeEdge;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeEdge::TopLeft),
+            (_, true, true, _) => Some(ResizeEdge::TopRight),
+            (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+            (_, true, _, true) => Some(ResizeEdge::BottomRight),
+            (true, _, _, _) if x < b.x + 4.0 => Some(ResizeEdge::Left),
+            (_, true, _, _) if x > b.x + b.w - 4.0 => Some(ResizeEdge::Right),
+            (_, _, true, _) if y < b.y + 4.0 => Some(ResizeEdge::Top),
+            (_, _, _, true) if y > b.y + b.h - 4.0 => Some(ResizeEdge::Bottom),
+            _ => None,
+        }
+    }
+
+    fn update_cursor(&mut self) {
+        let Some(d) = &self.cursor_dev else { return };
+        let (x, y) = self.ptr;
+        use wp_cursor_shape_device_v1::Shape;
+        let shape = if self.in_display(x, y)
+            || self.button_at(x, y).is_some()
+            || self.tb_close.grow(3.0).contains(x as f32, y as f32)
+            || self.tb_home.grow(3.0).contains(x as f32, y as f32)
+            || self.tb_rotate.grow(3.0).contains(x as f32, y as f32)
+        {
+            Shape::Default
+        } else if self.titlebar_rect.contains(x as f32, y as f32) {
+            Shape::Grab
+        } else if let Some(edge) = self.resize_edge(x, y) {
+            use xdg_toplevel::ResizeEdge;
+            match edge {
+                ResizeEdge::TopLeft | ResizeEdge::BottomRight => Shape::NwseResize,
+                ResizeEdge::TopRight | ResizeEdge::BottomLeft => Shape::NeswResize,
+                ResizeEdge::Left | ResizeEdge::Right => Shape::EwResize,
+                ResizeEdge::Top | ResizeEdge::Bottom => Shape::NsResize,
+                _ => Shape::Default,
+            }
+        } else if self.bezel && !self.fullscreen && self.body_rect.contains(x as f32, y as f32) {
+            Shape::Grab
+        } else {
+            Shape::Default
+        };
+        if self.ptr_cursor != Some(shape) {
+            self.ptr_cursor = Some(shape);
+            d.set_shape(self.ptr_enter_serial, shape);
+        }
     }
 
     fn release_all(&mut self) {
@@ -925,10 +1143,12 @@ impl App {
             47 => self.paste(),                           // V
             48 => {
                 // B
+                let zoom = self.zoom();
                 self.bezel = !self.bezel;
+                self.sync_decoration();
                 self.layout_key = None;
                 if self.floating {
-                    self.want_size = Some(self.size_for(SizeMode::Points(1.0)));
+                    self.want_size = Some(self.size_for(SizeMode::Points(zoom)));
                     self.apply_want_size();
                 }
                 self.layout();
@@ -995,9 +1215,11 @@ impl App {
         let Ok(o) = std::fs::read_to_string(self.args.data.join("orientation")) else { return };
         if let Some(r) = hid::orientation_rot(&o) {
             if r != self.rot {
+                let zoom = self.zoom();
                 self.rot = r;
-                if self.floating && !self.fullscreen {
-                    self.win = self.size_for(SizeMode::Points(self.zoom()));
+                if self.configured && self.floating && !self.fullscreen {
+                    self.win = self.size_for(SizeMode::Points(zoom));
+                    self.want_size = Some(self.win);
                 }
                 self.layout_key = None;
                 self.layout();
@@ -1007,10 +1229,8 @@ impl App {
 
     /// The window's size now as a factor of the phone's points (kept across a turn)
     fn zoom(&self) -> f32 {
-        let (uw, uh) = self.upright_panel();
-        let (bx, by) = if self.bezel { self.bezel_margins(uw, uh) } else { (0.0, 0.0) };
-        let pts = (uw + 2.0 * bx).max(uh + 2.0 * by) / self.args.dev_scale;
-        (self.win.0.max(self.win.1) as f32 / pts).max(0.1)
+        let (w, h) = self.upright_panel();
+        self.args.dev_scale * self.screen_rect.w.max(self.screen_rect.h) / w.max(h)
     }
 
     fn summary(&self) {
@@ -1019,11 +1239,12 @@ impl App {
         unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
         let cpu = ru.ru_utime.tv_sec as f64 + ru.ru_utime.tv_usec as f64 / 1e6 + ru.ru_stime.tv_sec as f64 + ru.ru_stime.tv_usec as f64 / 1e6;
         let el = self.stats.started.elapsed().as_secs_f64();
-        let med = |v: &Vec<f64>| {
+        let med = |samples: &Samples| {
+            let v = &samples.0;
             if v.is_empty() {
                 return "-".to_string();
             }
-            let mut s = v.clone();
+            let mut s: Vec<_> = v.iter().copied().collect();
             s.sort_by(|a, b| a.partial_cmp(b).unwrap());
             format!("median {:.1} ms, p95 {:.1} ms, n {}", s[s.len() / 2], s[(s.len() * 95 / 100).min(s.len() - 1)], s.len())
         };
@@ -1099,7 +1320,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u32> for App {
         match ev {
             zwp_linux_buffer_params_v1::Event::Created { buffer } => {
                 params.destroy();
-                if let Some(entry) = app.dmabuf_surfaces.get_mut(sid) {
+                if let Some(entry) = app.dmabuf_surfaces.iter_mut().find(|e| e.params == *params) {
                     if let Some(old) = entry.buf.replace(buffer) {
                         old.destroy();
                     }
@@ -1112,15 +1333,10 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u32> for App {
             }
             zwp_linux_buffer_params_v1::Event::Failed => {
                 params.destroy();
+                if !app.dmabuf_surfaces.iter().any(|e| e.params == *params) { return; }
                 eprintln!("isim-view: compositor rejected dma-buf surface {sid}; falling back to wl_shm");
                 app.dmabuf_disabled = true;
-                app.dmabuf_client = None;
-                app.dmabuf_pending = None;
-                for (_, mut e) in app.dmabuf_surfaces.drain() {
-                    if let Some(b) = e.buf.take() {
-                        b.destroy();
-                    }
-                }
+                app.reset_dmabuf();
                 if let Some(r) = &app.ring {
                     r.stamp(Duration::from_secs(3));
                 }
@@ -1182,32 +1398,20 @@ impl Dispatch<WpPresentation, ()> for App {
 }
 
 impl Dispatch<WpPresentationFeedback, u64> for App {
-    fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, seq: &u64, _: &Connection, _: &QueueHandle<Self>) {
-        let pos = app.stats.pending_fb.iter().position(|(s, _)| s == seq);
-        match ev {
-            wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } => {
-                let t = ((tv_sec_hi as u64) << 32 | tv_sec_lo as u64) * 1_000_000_000 + tv_nsec as u64;
-                if refresh > 0 {
-                    app.stats.present_refresh_ns = refresh;
-                }
-                if let Some(prev) = app.stats.last_presented_ns {
-                    let dt_ms = t.saturating_sub(prev) as f64 / 1e6;
-                    if dt_ms > 0.5 && dt_ms < 250.0 {
-                        app.stats.present_intervals_ms.push(dt_ms);
-                    }
-                }
-                app.stats.last_presented_ns = Some(t);
-                if let Some(i) = pos {
-                    let (_, c) = app.stats.pending_fb.remove(i);
-                    app.stats.commit_to_present.push(t.saturating_sub(c) as f64 / 1e6);
+    fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, committed: &u64, _: &Connection, _: &QueueHandle<Self>) {
+        if let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } = ev {
+            let t = ((tv_sec_hi as u64) << 32 | tv_sec_lo as u64) * 1_000_000_000 + tv_nsec as u64;
+            if refresh > 0 {
+                app.stats.present_refresh_ns = refresh;
+            }
+            if let Some(prev) = app.stats.last_presented_ns {
+                let dt_ms = t.saturating_sub(prev) as f64 / 1e6;
+                if dt_ms > 0.5 && dt_ms < 250.0 {
+                    app.stats.present_intervals_ms.push(dt_ms);
                 }
             }
-            wp_presentation_feedback::Event::Discarded => {
-                if let Some(i) = pos {
-                    app.stats.pending_fb.remove(i);
-                }
-            }
-            _ => {}
+            app.stats.last_presented_ns = Some(t);
+            app.stats.commit_to_present.push(t.saturating_sub(*committed) as f64 / 1e6);
         }
     }
 }
@@ -1247,12 +1451,16 @@ impl Dispatch<XdgToplevel, ()> for App {
         match ev {
             xdg_toplevel::Event::Configure { width, height, states } => {
                 app.cfg_size = (width, height);
-                let st: Vec<u32> = states.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])).collect();
-                app.fullscreen = st.contains(&(xdg_toplevel::State::Fullscreen as u32));
-                let fixed = st.iter().any(|s| matches!(*s, 1 | 2 | 5 | 6 | 7 | 8)); // maximized, fullscreen, tiled
+                let mut st = states.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes);
+                let was_fs = app.fullscreen;
+                app.fullscreen = st.clone().any(|s| s == xdg_toplevel::State::Fullscreen as u32);
+                if was_fs != app.fullscreen {
+                    app.sync_decoration();
+                }
+                let fixed = st.clone().any(|s| matches!(s, 1 | 2 | 5 | 6 | 7 | 8)); // maximized, fullscreen, tiled
                 app.floating = !fixed;
                 let was = app.suspended;
-                app.suspended = st.contains(&9); // suspended (xdg-shell v6): not shown at all
+                app.suspended = st.any(|s| s == 9); // suspended (xdg-shell v6): not shown at all
                 if was && !app.suspended {
                     app.present();
                 }
@@ -1290,28 +1498,32 @@ impl Dispatch<WlPointer, ()> for App {
         match ev {
             wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
                 app.ptr_surf = surface.data::<Surf>().copied().unwrap_or(Surf::Other);
+                app.ptr_enter_serial = serial;
+                app.ptr_cursor = None;
                 app.ptr = app.win_pos(app.ptr_surf, surface_x, surface_y);
-                if let Some(d) = &app.cursor_dev {
-                    d.set_shape(serial, wp_cursor_shape_device_v1::Shape::Default);
-                }
+                app.update_cursor();
             }
             wl_pointer::Event::Leave { .. } => {
                 if app.drag == Drag::None {
                     app.ptr_surf = Surf::Other;
+                    app.ptr_cursor = None;
                 }
             }
             wl_pointer::Event::Motion { surface_x, surface_y, .. } => {
                 app.ptr = app.win_pos(app.ptr_surf, surface_x, surface_y);
                 app.ptr_moved = true;
+                if app.drag == Drag::None {
+                    app.update_cursor();
+                }
             }
-            wl_pointer::Event::Button { button, state, .. } => {
+            wl_pointer::Event::Button { serial, button, state, .. } => {
                 let down = matches!(state, WEnum::Value(wl_pointer::ButtonState::Pressed));
                 if button != 0x110 {
                     return; // BTN_LEFT only
                 }
                 let (x, y) = app.ptr;
                 if down && app.drag == Drag::None {
-                    if app.screen_rect.contains(x as f32, y as f32) {
+                    if app.in_display(x, y) {
                         if app.alt > 0 || app.mods & 8 != 0 {
                             app.drag = Drag::Pinch;
                             app.pinch("down", x, y);
@@ -1319,10 +1531,30 @@ impl Dispatch<WlPointer, ()> for App {
                             app.drag = Drag::Touch;
                             app.finger_down(x, y);
                         }
+                    } else if app.titlebar_rect.h > 0.0 && app.tb_close.grow(3.0).contains(x as f32, y as f32) {
+                        app.quit = true;
+                    } else if app.titlebar_rect.h > 0.0 && app.tb_home.grow(3.0).contains(x as f32, y as f32) {
+                        app.drag = Drag::Button("home");
+                        app.input_mark("button");
+                        app.hid.button("home", true);
+                    } else if app.titlebar_rect.h > 0.0 && app.tb_rotate.grow(3.0).contains(x as f32, y as f32) {
+                        app.hid.send("rotate right");
+                    } else if app.titlebar_rect.contains(x as f32, y as f32) {
+                        if let Some(seat) = app.seat.clone() {
+                            app.toplevel._move(&seat, serial);
+                        }
                     } else if let Some(b) = app.button_at(x, y) {
                         app.drag = Drag::Button(b);
                         app.input_mark("button");
                         app.hid.button(b, true);
+                    } else if !app.fullscreen {
+                        if let Some(seat) = app.seat.clone() {
+                            if let Some(edge) = app.resize_edge(x, y) {
+                                app.toplevel.resize(&seat, serial, edge);
+                            } else if app.body_rect.contains(x as f32, y as f32) || !app.bezel {
+                                app.toplevel._move(&seat, serial);
+                            }
+                        }
                     }
                 } else if !down {
                     match app.drag {
@@ -1399,7 +1631,7 @@ impl Dispatch<WlKeyboard, ()> for App {
             }
             wl_keyboard::Event::Enter { keys, .. } => {
                 // modifiers already held as the window got focus
-                for c in keys.chunks_exact(4).map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]])) {
+                for c in keys.as_chunks::<4>().0.iter().copied().map(u32::from_ne_bytes) {
                     match c {
                         29 | 97 => app.ctrl += 1,
                         42 | 54 => app.shift += 1,
@@ -1450,12 +1682,10 @@ impl Dispatch<WlTouch, ()> for App {
                     app.touch_id = None;
                 }
             }
-            wl_touch::Event::Cancel => {
-                if app.touch_id.is_some() {
-                    let (x, y) = app.touch_pos;
-                    app.finger("up", x, y);
-                    app.touch_id = None;
-                }
+            wl_touch::Event::Cancel if app.touch_id.is_some() => {
+                let (x, y) = app.touch_pos;
+                app.finger("up", x, y);
+                app.touch_id = None;
             }
             _ => {}
         }
@@ -1535,10 +1765,7 @@ fn main() {
     let toplevel = xdg_surface.get_toplevel(&qh, ());
     toplevel.set_title(args.title.clone());
     toplevel.set_app_id("org.aurorasilicon.isim.view".into());
-    if let Some(d) = &decomgr {
-        let deco = d.get_toplevel_decoration(&toplevel, &qh, ());
-        deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
-    }
+    let deco = decomgr.as_ref().map(|d| d.get_toplevel_decoration(&toplevel, &qh, ()));
     if args.fullscreen {
         toplevel.set_fullscreen(None);
     }
@@ -1547,10 +1774,11 @@ fn main() {
     screen_sub.set_desync();
     let screen_vp = viewporter.get_viewport(&screen, &qh, ());
 
-    // the letterbox: one opaque black pixel (stretched by the root's viewport)
-    let px = memfd_with("isim-view-black", &[0, 0, 0, 0xff]);
-    let pool = shm.create_pool(px.as_fd(), 4, &qh, ());
+    // fullscreen letterbox (opaque black) and transparent floating background (premultiplied alpha 0)
+    let px = memfd_with("isim-view-bg", &[0, 0, 0, 0xff, 0, 0, 0, 0]);
+    let pool = shm.create_pool(px.as_fd(), 8, &qh, ());
     let black = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Xrgb8888, &qh, ());
+    let clear = pool.create_buffer(4, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
     pool.destroy();
 
     let data_device = match (&ddm, &seat) {
@@ -1583,6 +1811,7 @@ fn main() {
         root,
         root_vp,
         toplevel,
+        deco,
         xdg_surface,
         screen,
         screen_sub,
@@ -1590,6 +1819,7 @@ fn main() {
         overlay: None,
         _frac: frac,
         black,
+        clear,
         configured: false,
         cfg_size: (0, 0),
         win: (0, 0),
@@ -1600,6 +1830,11 @@ fn main() {
         rot: 0,
         bezel,
         screen_rect: Rect::default(),
+        body_rect: Rect::default(),
+        titlebar_rect: Rect::default(),
+        tb_close: Rect::default(),
+        tb_home: Rect::default(),
+        tb_rotate: Rect::default(),
         buttons: vec![],
         layout_key: None,
         want_size: None,
@@ -1610,7 +1845,7 @@ fn main() {
         shown: None,
         dmabuf_disabled: false,
         dmabuf_client: None,
-        dmabuf_surfaces: HashMap::new(),
+        dmabuf_surfaces: VecDeque::new(),
         dmabuf_pending: None,
         dmabuf_shown_seq: 0,
         panel,
@@ -1629,6 +1864,8 @@ fn main() {
         ptr_surf: Surf::Other,
         ptr: (0.0, 0.0),
         ptr_moved: false,
+        ptr_enter_serial: 0,
+        ptr_cursor: None,
         drag: Drag::None,
         touch_id: None,
         touch_moved: false,
@@ -1648,18 +1885,18 @@ fn main() {
             total_px: 0,
             present_refresh_ns: 0,
             last_presented_ns: None,
-            present_intervals_ms: vec![],
+            present_intervals_ms: Samples::default(),
             last_input: None,
-            input_lat: vec![],
-            pub_to_commit: vec![],
-            commit_to_present: vec![],
-            pending_fb: vec![],
+            input_lat: Samples::default(),
+            pub_to_commit: Samples::default(),
+            commit_to_present: Samples::default(),
             clock: libc::CLOCK_MONOTONIC as u32,
             started: Instant::now(),
         },
         quit: false,
     };
     let _ = (&app.ddm, &app.seat, &app.pointer, &app.keyboard, &app.touch, &app.data_device, &app.xdg_surface);
+    app.sync_decoration();
     app.orientation_changed();
     app.root.commit();
 

@@ -200,29 +200,27 @@ devices +0.05). With early listen, the socket is up at +0.008 s.
 
 x86Sim shows a device in a browser: `x86sim serve` encodes the screen as H.264/JPEG over a WebSocket, and a Chromium
 `--app` window plays it. Native has its own window instead: `tools/native/view` (`isim-view`), a small Wayland
-client. Its protocol code is pure Rust, so the aarch64 build links nothing beyond glibc (0.85 MB stripped).
+client. The viewer uses the desktop sans-serif face selected by Fontconfig (`fc-match`), with common
+DejaVu and Noto font paths as fallbacks. The Rust renderer draws the frame and antialiased title at the
+output scale when the layout changes. The aarch64 cross-build needs no desktop development libraries.
 
-```
-tools/native/build.sh viewer                       # cargo build (--cross aarch64 viewer: the aarch64 binary, on pc)
-tools/native/build.sh view                         # or: isim-view <dev> [--bezel] [--size points|pixels|F] [--fullscreen]
-ISIM_VIEW_ARGS=--bezel tools/native/build.sh view
+```sh
+tools/native/build.sh viewer                      # or build.sh --cross aarch64 viewer
+tools/native/isim view                            # floating device, 85% of point size, 20 px padding
+tools/native/isim view --size points --pad 12
+tools/native/isim view --no-bezel --fullscreen
 ```
 
-- **Zero-copy.** The window maps `<dev>/simfb.ring` once and gives the compositor a `wl_shm` pool over the ring
-  file, with one `wl_buffer` per slot. A new frame is one `attach`+`commit` of the slot simfb just published, and
-  the viewer never touches pixels. simfb never writes the latest slot, so the compositor can read it at its leisure.
-- **Present on damage, no polling.**
-  - A thread waits on the ring's seq futex (simfb v2 wakes it on each publish) and pokes the main loop through an
-    eventfd.
-  - simfb republishes an unchanged frame at most once a second; the viewer skips those.
-  - Frame callbacks throttle a busy screen to the compositor's rate. A hidden window stops presenting.
-  - While the window is visible, a 1 s timer keeps the ring's `want_ns` ahead; otherwise simfb publishes at most 1/s.
-  - inotify notices a new boot's ring and changes to `<data>/orientation`.
-- **Scaling.** The window opens at the phone's size in points (panel px / `SIMULATOR_MAINSCREEN_SCALE`). A
-  `wp_viewport` scales the screen to whatever size the compositor gives, keeping the aspect (letterboxed) and
-  honouring fractional scale. `--size pixels` (Ctrl+Shift+0) asks for one screen pixel per output pixel.
-- **Bezel-free by default.** `--bezel` (Ctrl+Shift+B) adds a drawn frame: a subsurface with an empty input region.
-  Its side buttons are clickable: volume, action and side/lock.
+- **Display.** On compatible Wayland hosts, isim-view passes simfb's IOSurface memory to the compositor
+  via `/dev/udmabuf` and the Linux dma-buf protocol. When import fails or `--shm` is requested, the viewer
+  maps the frame ring as a `wl_shm` pool, waits on its futex and compares slots to limit damage. Both paths
+  use compositor frame callbacks. A new boot's ring and socket are detected automatically.
+- **Scaling.** `--size` takes a factor of the phone's point size, `points` (1.0) or `pixels` (one screen
+  pixel per output pixel). The screen keeps its aspect ratio and zoom across rotation and bezel toggles.
+- **Window.** Drag the titlebar or bezel to move, and the padding to resize. The close button exits the viewer
+  and leaves the device running. Home, rotate and the side buttons send device input. Use `--ssd` to request
+  desktop decorations, `--no-bezel` to hide the frame, or `--pad PX` to change the outer space.
+- **Timing.** `--stats` reports session counts and latency percentiles for the latest 8192 samples per metric.
 - **Rotation.** On `rotate left|right`, simhid writes `<data>/orientation`. The screen subsurface then turns via
   `set_buffer_transform`, so the compositor rotates it without a copy. Input is unrotated the way the launcher does
   it.
@@ -296,8 +294,8 @@ whole 2.1 GB cache resident.
 With the `sbp` set and Metal through mtlvk, a device's first boot takes 42–45 s to reach home, and icons fill in
 10–15 s after that. A warm boot of the same device reaches home in 10.0 s with everything drawn by home+1 s.
 docs/native/GOLDEN.md describes seeding new devices from a golden device so that a first boot behaves like a warm
-one. mkdev parks Spotlight.app by default (`SIMULATOR_ISIM_PARK`, set from `ISIM_PARK`): libsimshim stops it before
-its initializers run, which saves about 190 MB PSS. This replaces the JIT's `X86SIM_A64_SLIM_PARK`.
+one. Spotlight runs normally. Setting `ISIM_PARK=Spotlight.app` prevents its initializers from running
+and leaves Search unresponsive. The static poster option parks only the wallpaper extension once a snapshot exists.
 MTLCompilerService (Metal's compiler: `newLibraryWithSource`, function specialization, one service instance per
 Metal client) exits after 30 s idle: this simulator build compiles out Apple's own idle timer, so every poster
 extension or app that once compiled a shader kept one alive. libsimshim counts the requests in its connection
