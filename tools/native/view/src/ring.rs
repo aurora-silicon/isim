@@ -122,6 +122,39 @@ impl Ring {
         HDR + i * self.slot_bytes as usize
     }
 
+    /// Mapped pixel slice for slot `i`, checked against ring length.
+    pub fn slot_slice(&self, i: usize, len: usize) -> Option<&[u8]> {
+        let off = self.slot_offset(i);
+        if off.checked_add(len)? > self.len {
+            return None;
+        }
+        // SAFETY: offset + len is inside the shared mapping alive for &self
+        Some(unsafe { std::slice::from_raw_parts(self.base.add(off), len) })
+    }
+
+    /// Bounding rectangle of pixels that changed between `prev_idx` (when still holding `prev_seq`) and `curr`.
+    /// Returns `None` if identical, or `Some((x, y, w, h))` in buffer coordinates. Falls back to full frame if the
+    /// previous slot was overwritten or trimmed while comparing.
+    pub fn diff_rect(&self, prev_idx: usize, prev_seq: u64, curr: &Slot) -> Option<(i32, i32, i32, i32)> {
+        let full = Some((0, 0, curr.w as i32, curr.h as i32));
+        if prev_idx >= self.nslots as usize || prev_idx == curr.idx || prev_seq == 0 {
+            return full;
+        }
+        let prev = self.slot(prev_idx);
+        if prev.seq != prev_seq || prev.w != curr.w || prev.h != curr.h || prev.stride != curr.stride {
+            return full;
+        }
+        let bytes = (curr.stride as usize).checked_mul(curr.h as usize)?;
+        let a = self.slot_slice(prev_idx, bytes)?;
+        let b = self.slot_slice(curr.idx, bytes)?;
+        let r = diff_pixels(a, b, curr.w, curr.h, curr.stride);
+        // Verify neither slot was recycled or MADV_REMOVEd during the scan
+        if self.slot(prev_idx).seq != prev_seq || self.slot(curr.idx).seq != curr.seq {
+            return full;
+        }
+        r
+    }
+
     /// The size of the screen as the header gives it (before any frame)
     pub fn size(&self) -> (u32, u32) {
         (self.u32(16), self.u32(20))
@@ -206,5 +239,96 @@ impl Drop for Waiter {
         if let Some(t) = self.th.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Fast bounding-box diff of two BGRA/XRGB framebuffers.
+/// Scans top-down and bottom-up with slice equality (auto-vectorized memcmp), then tightens horizontal bounds only
+/// over changed rows. Returns `None` if every pixel is identical.
+pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Option<(i32, i32, i32, i32)> {
+    let (w, h, stride) = (w as usize, h as usize, stride as usize);
+    let row_bytes = w.checked_mul(4)?;
+    if w == 0 || h == 0 || stride < row_bytes {
+        return None;
+    }
+    let need = stride.checked_mul(h)?;
+    if prev.len() < need || curr.len() < need {
+        return Some((0, 0, w as i32, h as i32));
+    }
+    let mut y_min = h;
+    for y in 0..h {
+        let o = y * stride;
+        if prev[o..o + row_bytes] != curr[o..o + row_bytes] {
+            y_min = y;
+            break;
+        }
+    }
+    if y_min == h {
+        return None;
+    }
+    let mut y_max = y_min;
+    for y in (y_min..h).rev() {
+        let o = y * stride;
+        if prev[o..o + row_bytes] != curr[o..o + row_bytes] {
+            y_max = y;
+            break;
+        }
+    }
+    let mut x_min = w;
+    let mut x_max = 0usize;
+    for y in y_min..=y_max {
+        let o = y * stride;
+        let pa = &prev[o..o + row_bytes];
+        let pb = &curr[o..o + row_bytes];
+        if pa == pb {
+            continue;
+        }
+        if x_min > 0 {
+            for x in 0..x_min {
+                let p = x * 4;
+                if pa[p..p + 4] != pb[p..p + 4] {
+                    x_min = x;
+                    break;
+                }
+            }
+        }
+        if x_max < w {
+            for x in (x_max..w).rev() {
+                let p = x * 4;
+                if pa[p..p + 4] != pb[p..p + 4] {
+                    x_max = x + 1;
+                    break;
+                }
+            }
+        }
+        if x_min == 0 && x_max == w {
+            break;
+        }
+    }
+    if x_min >= x_max {
+        return None;
+    }
+    Some((x_min as i32, y_min as i32, (x_max - x_min) as i32, (y_max - y_min + 1) as i32))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::diff_pixels;
+
+    #[test]
+    fn diff_identical_and_single_pixel() {
+        let (w, h, stride) = (16, 12, 80); // 16*4=64 + 16 pad bytes
+        let a = vec![0x22u8; stride * h];
+        let mut b = a.clone();
+        assert_eq!(diff_pixels(&a, &b, w as u32, h as u32, stride as u32), None);
+        // Padding change only -> ignored
+        b[3 * stride + 68] = 0xff;
+        assert_eq!(diff_pixels(&a, &b, w as u32, h as u32, stride as u32), None);
+        // Single pixel at (7, 5)
+        b[5 * stride + 7 * 4 + 1] = 0x99;
+        assert_eq!(diff_pixels(&a, &b, w as u32, h as u32, stride as u32), Some((7, 5, 1, 1)));
+        // Second pixel at (12, 9)
+        b[9 * stride + 12 * 4] = 0x11;
+        assert_eq!(diff_pixels(&a, &b, w as u32, h as u32, stride as u32), Some((7, 5, 6, 5)));
     }
 }

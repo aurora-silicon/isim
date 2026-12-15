@@ -46,7 +46,7 @@ def read_ring(path, wait_s, info):
     if magic != MAGIC:
         raise SystemExit(f"{path}: not a simfb ring (magic {magic:#x})")
     now = time.clock_gettime_ns(time.CLOCK_REALTIME)
-    struct.pack_into("<Q", m, 48, now + 3_000_000_000)  # want_ns: frames wanted for 3 s
+    struct.pack_into("<Q", m, 48, now + 400_000_000)  # want_ns: wake lazy_tick (25 ms) without forcing 3 s of ring copies
     deadline = time.time() + wait_s
     while True:
         seq, latest = struct.unpack_from("<QI", m, 32)

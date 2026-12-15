@@ -21,8 +21,23 @@
 #include <Block.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <errno.h>
+
+extern int x86sim_syscall(int, ...) __asm("_syscall");
+#define SYS_X86SIM_MEMFD_FOR_REGION 599
+
+static double simfb_hz(void) {
+	static double cached = -1.0;
+	if (cached < 0.0) {
+		const char* e = getenv("SIMFB_HZ");
+		cached = (e && *e) ? atof(e) : 60.0;
+		if (cached < 0.0) cached = 0.0;
+	}
+	return cached;
+}
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -125,6 +140,23 @@ struct disp {
 	// id of the display's newest present (a newer one makes that copy moot)
 	struct waiting recopy;
 	uint64_t last_present;
+	// zero-copy dma-buf scanout socket (exports IOSurface memfds via syscall 599 + SCM_RIGHTS)
+	bool dmabuf_tried;
+	int dmabuf_listen;
+	dispatch_source_t dmabuf_accept_src;
+	char dmabuf_sock_path[1024];
+	uint64_t dmabuf_seq;
+	IOSurfaceRef dmabuf_last_s;
+	IOSurfaceRef dmabuf_prev_s;
+	uint64_t dmabuf_last_submit_ns;
+	bool dmabuf_last_sent;
+	struct {
+		int fd;
+		dispatch_source_t rd_src;
+		struct { uint32_t sid, w, h, stride; size_t alloc; uint64_t off; } sent[16];
+		size_t nsent;
+	} dmabuf_clients[4];
+	size_t dmabuf_nclients;
 };
 static struct disp disps[MAX_DISPLAYS];
 static int ndisps;
@@ -258,7 +290,9 @@ static void fill_mode(SFBDisplayRef d, SFBDisplayMode* m) {
 	m->height = disp_of(d)->h;
 	m->pixel_format = 'BGRA';
 	m->colorspace = 1;
-	m->refresh_centihz = 6000;
+	double hz = simfb_hz();
+	if (hz <= 0.0) hz = 60.0;
+	m->refresh_centihz = (uint32_t)lround(hz * 100.0);
 	// x86Sim: 0x0C is the mode's preferred UI scale (QuartzCore -[CADisplayMode preferredScale] returns it when
 	// non-zero; else 2 for a virtual device or a mode at least 1080 high). It was 0, so the 1080p Apple TV's mode said
 	// 2 and FrontBoard made its display "960x540@2x": UIScreen.scale 2 (Apple: 1), HeadBoard asked for 3840x2160
@@ -602,6 +636,7 @@ static void file_write(const void* px, uint32_t w, uint32_t h, uint32_t stride, 
 		path = getenv("SIMFB_OUT");
 		if (!path) { snprintf(buf, sizeof(buf), "%s/framebuffer.bgra", getenv("HOME") ?: "/tmp"); path = buf; }
 	}
+	if (!path[0] || !strcmp(path, "none")) { file_last_ns = now_ns(); return; }
 	uint32_t hdr[4] = { w, h, stride, (uint32_t)seq };
 	char tmp[1100];
 	snprintf(tmp, sizeof(tmp), "%s.tmp", path);
@@ -663,10 +698,239 @@ static bool lazy_wanted(struct disp* D) {
 static void lazy_release(struct disp* D) {
 	if (D->lazy_s) { CFRelease(D->lazy_s); CFRelease(D->lazy_sc); D->lazy_s = NULL; D->lazy_sc = NULL; }
 }
+// Zero-copy dma-buf scanout protocol (fixed 56-byte little-endian messages over AF_UNIX SOCK_STREAM).
+// op == 1 (SURFACE): exports a swapchain IOSurface memfd via SCM_RIGHTS once per (client, surface_id).
+// op == 2 (FRAME): notifies viewers to attach the cached dma-buf wl_buffer for surface_id (zero CPU copy).
+typedef struct __attribute__((packed)) {
+	uint32_t op;       // 1 = SURFACE (with 1 SCM_RIGHTS fd), 2 = FRAME
+	uint32_t sid;      // IOSurfaceID
+	uint64_t f0;       // SURFACE: offset in memfd;     FRAME: monotonic seq
+	uint64_t f1;       // SURFACE: alloc_size;          FRAME: wall_ns()
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t f2;       // SURFACE: fourcc ('XR24');     FRAME: age_us
+	uint32_t dmg_x;    // FRAME: damage rect (dmg_w == 0 => full frame)
+	uint32_t dmg_y;
+	uint32_t dmg_w;
+	uint32_t dmg_h;
+} dmabuf_msg;
+_Static_assert(sizeof(dmabuf_msg) == 56, "dmabuf_msg size");
+
+#define DMABUF_OP_SURFACE 1u
+#define DMABUF_OP_FRAME   2u
+#define DMABUF_FOURCC_XR24 0x34325258u
+
+static void dmabuf_drop_client(struct disp* D, size_t idx) {   // on dump_q
+	if (idx >= D->dmabuf_nclients) return;
+	if (D->dmabuf_clients[idx].rd_src) {
+		dispatch_source_cancel(D->dmabuf_clients[idx].rd_src);
+		dispatch_release(D->dmabuf_clients[idx].rd_src);
+	} else if (D->dmabuf_clients[idx].fd >= 0) {
+		close(D->dmabuf_clients[idx].fd);
+	}
+	D->dmabuf_nclients--;
+	if (idx < D->dmabuf_nclients)
+		D->dmabuf_clients[idx] = D->dmabuf_clients[D->dmabuf_nclients];
+	memset(&D->dmabuf_clients[D->dmabuf_nclients], 0, sizeof(D->dmabuf_clients[0]));
+	D->dmabuf_clients[D->dmabuf_nclients].fd = -1;
+}
+
+static bool dmabuf_send_msg(int fd, const dmabuf_msg* msg, int send_fd) {
+	int flags = 0;
+#ifdef MSG_NOSIGNAL
+	flags |= MSG_NOSIGNAL;
+#endif
+	if (send_fd >= 0) {
+		struct iovec iov = { (void*)msg, sizeof(*msg) };
+		union { struct cmsghdr c; char buf[CMSG_SPACE(sizeof(int))]; } u;
+		memset(&u, 0, sizeof(u));
+		struct msghdr m = { 0 };
+		m.msg_iov = &iov; m.msg_iovlen = 1;
+		m.msg_control = u.buf; m.msg_controllen = sizeof(u.buf);
+		struct cmsghdr* c = CMSG_FIRSTHDR(&m);
+		c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
+		memcpy(CMSG_DATA(c), &send_fd, sizeof(int));
+		ssize_t n;
+		do { n = sendmsg(fd, &m, flags); } while (n < 0 && errno == EINTR);
+		return n == (ssize_t)sizeof(*msg);
+	}
+	const char* p = (const char*)msg;
+	size_t left = sizeof(*msg);
+	while (left) {
+		ssize_t n = send(fd, p, left, flags);
+		if (n < 0) { if (errno == EINTR) continue; return false; }
+		if (n == 0) return false;
+		p += n; left -= (size_t)n;
+	}
+	return true;
+}
+
+static bool dmabuf_push_client(struct disp* D, size_t ci, IOSurfaceRef s, uint64_t seq, uint64_t t_wall, uint32_t age_us) {
+	void* base = IOSurfaceGetBaseAddress(s);
+	size_t alloc = IOSurfaceGetAllocSize(s);
+	uint32_t w = (uint32_t)IOSurfaceGetWidth(s);
+	uint32_t h = (uint32_t)IOSurfaceGetHeight(s);
+	uint32_t stride = (uint32_t)IOSurfaceGetBytesPerRow(s);
+	uint32_t sid = IOSurfaceGetID(s);
+	if (!base || !alloc || !w || !h || stride < w * 4 || !sid) return false;
+	bool known = false;
+	for (size_t k = 0; k < D->dmabuf_clients[ci].nsent; k++) {
+		if (D->dmabuf_clients[ci].sent[k].sid == sid &&
+		    D->dmabuf_clients[ci].sent[k].w == w &&
+		    D->dmabuf_clients[ci].sent[k].h == h &&
+		    D->dmabuf_clients[ci].sent[k].stride == stride &&
+		    D->dmabuf_clients[ci].sent[k].alloc == alloc) {
+			known = true;
+			break;
+		}
+	}
+	if (!known) {
+		uint64_t off = 0; uint32_t shared = 0;
+		int mfd = x86sim_syscall(SYS_X86SIM_MEMFD_FOR_REGION, (uint64_t)(uintptr_t)base, (uint64_t)alloc, &off, &shared);
+		if (mfd < 0) return false;
+		dmabuf_msg sm = {
+			.op = DMABUF_OP_SURFACE, .sid = sid,
+			.f0 = off, .f1 = (uint64_t)alloc,
+			.width = w, .height = h, .stride = stride, .f2 = DMABUF_FOURCC_XR24,
+			.dmg_x = 0, .dmg_y = 0, .dmg_w = 0, .dmg_h = 0,
+		};
+		bool ok = dmabuf_send_msg(D->dmabuf_clients[ci].fd, &sm, mfd);
+		close(mfd);
+		if (!ok) return false;
+		size_t slot = D->dmabuf_clients[ci].nsent;
+		if (slot >= 16) {
+			memmove(&D->dmabuf_clients[ci].sent[0], &D->dmabuf_clients[ci].sent[1], 15 * sizeof(D->dmabuf_clients[ci].sent[0]));
+			slot = 15;
+		} else {
+			D->dmabuf_clients[ci].nsent++;
+		}
+		D->dmabuf_clients[ci].sent[slot].sid = sid;
+		D->dmabuf_clients[ci].sent[slot].w = w;
+		D->dmabuf_clients[ci].sent[slot].h = h;
+		D->dmabuf_clients[ci].sent[slot].stride = stride;
+		D->dmabuf_clients[ci].sent[slot].alloc = alloc;
+		D->dmabuf_clients[ci].sent[slot].off = off;
+	}
+	dmabuf_msg fm = {
+		.op = DMABUF_OP_FRAME, .sid = sid,
+		.f0 = seq, .f1 = t_wall,
+		.width = w, .height = h, .stride = stride, .f2 = age_us,
+		.dmg_x = 0, .dmg_y = 0, .dmg_w = 0, .dmg_h = 0,
+	};
+	return dmabuf_send_msg(D->dmabuf_clients[ci].fd, &fm, -1);
+}
+
+static size_t dmabuf_broadcast(struct disp* D, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q; surface locked
+	if (D->dmabuf_last_s != s) {
+		if (D->dmabuf_prev_s) CFRelease(D->dmabuf_prev_s);
+		D->dmabuf_prev_s = D->dmabuf_last_s;
+		D->dmabuf_last_s = (IOSurfaceRef)CFRetain(s);
+	}
+	D->dmabuf_last_submit_ns = submit_ns;
+	D->dmabuf_last_sent = false;
+	if (!D->dmabuf_nclients) return 0;
+	uint64_t seq = ++D->dmabuf_seq;
+	uint64_t tw = wall_ns();
+	uint64_t age = submit_ns ? (now_ns() - submit_ns) / 1000 : 0;
+	uint32_t age_us = age > 0xffffffffu ? 0xffffffffu : (uint32_t)age;
+	size_t sent = 0;
+	for (size_t i = 0; i < D->dmabuf_nclients; ) {
+		if (dmabuf_push_client(D, i, s, seq, tw, age_us)) {
+			sent++;
+			i++;
+		} else {
+			dmabuf_drop_client(D, i);
+		}
+	}
+	if (sent > 0) D->dmabuf_last_sent = true;
+	return sent;
+}
+
+static void dmabuf_accept(struct disp* D) {   // on dump_q
+	for (;;) {
+		int cfd = accept(D->dmabuf_listen, NULL, NULL);
+		if (cfd < 0) break;
+		fcntl(cfd, F_SETFL, fcntl(cfd, F_GETFL, 0) | O_NONBLOCK);
+#ifdef SO_NOSIGPIPE
+		int one = 1;
+		setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+		if (D->dmabuf_nclients >= 4) { close(cfd); continue; }
+		size_t ci = D->dmabuf_nclients++;
+		memset(&D->dmabuf_clients[ci], 0, sizeof(D->dmabuf_clients[ci]));
+		D->dmabuf_clients[ci].fd = cfd;
+		dispatch_source_t rs = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)cfd, 0, dump_q);
+		dispatch_source_set_event_handler(rs, ^{
+			char tmp[64];
+			ssize_t r = recv(cfd, tmp, sizeof(tmp), MSG_DONTWAIT);
+			if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
+				for (size_t k = 0; k < D->dmabuf_nclients; k++) {
+					if (D->dmabuf_clients[k].fd == cfd) { dmabuf_drop_client(D, k); break; }
+				}
+			}
+		});
+		dispatch_source_set_cancel_handler(rs, ^{ close(cfd); });
+		D->dmabuf_clients[ci].rd_src = rs;
+		dispatch_resume(rs);
+		fprintf(stderr, "simfb: display %u: dma-buf viewer connected (%zu active)\n", D->id, D->dmabuf_nclients);
+		if (D->dmabuf_last_s) {
+			IOSurfaceLock(D->dmabuf_last_s, kIOSurfaceLockReadOnly, NULL);
+			uint64_t seq = ++D->dmabuf_seq;
+			bool ok = dmabuf_push_client(D, ci, D->dmabuf_last_s, seq, wall_ns(), 0);
+			IOSurfaceUnlock(D->dmabuf_last_s, kIOSurfaceLockReadOnly, NULL);
+			if (!ok) dmabuf_drop_client(D, ci);
+		}
+	}
+}
+
+static void dmabuf_init(struct disp* D) {   // on dump_q
+	if (D->dmabuf_tried) return;
+	D->dmabuf_tried = true;
+	D->dmabuf_listen = -1;
+	const char* en = getenv("SIMFB_DMABUF");
+	if (en && (!strcmp(en, "0") || !strcmp(en, "false"))) return;
+	const char* env_sock = (D == &disps[0]) ? getenv("SIMFB_DMABUF_SOCK") : NULL;
+	if (env_sock && *env_sock) {
+		snprintf(D->dmabuf_sock_path, sizeof(D->dmabuf_sock_path), "%s", env_sock);
+	} else {
+		size_t l = strlen(D->ring_path);
+		if (l > 5 && !strcmp(D->ring_path + l - 5, ".ring"))
+			snprintf(D->dmabuf_sock_path, sizeof(D->dmabuf_sock_path), "%.*s.dmabuf.sock", (int)(l - 5), D->ring_path);
+		else
+			snprintf(D->dmabuf_sock_path, sizeof(D->dmabuf_sock_path), "%s.dmabuf.sock", D->ring_path);
+	}
+	struct sockaddr_un a = { 0 };
+	if (strlen(D->dmabuf_sock_path) >= sizeof(a.sun_path)) {
+		fprintf(stderr, "simfb: dma-buf socket path too long: %s\n", D->dmabuf_sock_path);
+		return;
+	}
+	int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+	if (fd < 0) return;
+	fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+	a.sun_family = AF_UNIX;
+	strncpy(a.sun_path, D->dmabuf_sock_path, sizeof(a.sun_path) - 1);
+	unlink(D->dmabuf_sock_path);
+	if (bind(fd, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(fd, 4) != 0) {
+		fprintf(stderr, "simfb: dma-buf listen %s failed: errno %d\n", D->dmabuf_sock_path, errno);
+		close(fd);
+		return;
+	}
+	D->dmabuf_listen = fd;
+	dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, dump_q);
+	dispatch_source_set_event_handler(src, ^{ dmabuf_accept(D); });
+	D->dmabuf_accept_src = src;
+	dispatch_resume(src);
+	fprintf(stderr, "simfb: dma-buf socket %s\n", D->dmabuf_sock_path);
+}
+
 static void lazy_tick(void) {   // on dump_q
 	for (int i = 0; i < ndisps; i++) {
 		struct disp* D = &disps[i];
-		if (!D->lazy_s || (!lazy_wanted(D) && now_ns() - D->ring_pub_ns < lazy_ns)) continue;
+		if (!D->lazy_s) continue;
+		bool wanted = lazy_wanted(D);
+		// While a zero-copy dma-buf viewer is attached and no shm reader asked for ring frames, skip periodic ring copies.
+		if (!wanted && (D->dmabuf_nclients > 0 || now_ns() - D->ring_pub_ns < lazy_ns)) continue;
 		IOSurfaceRef s = D->lazy_s; SFBSwapchainRef sc = D->lazy_sc;
 		D->lazy_s = NULL; D->lazy_sc = NULL;
 		atomic_store(&D->ring->held, 0);
@@ -674,6 +938,20 @@ static void lazy_tick(void) {   // on dump_q
 		dump(sc, s, D->lazy_t0ns);
 		CFRelease(s); CFRelease(sc);
 	}
+}
+static void lazy_arm_timer(void) {
+	if (!lazy_timer) {
+		lazy_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
+		dispatch_source_set_timer(lazy_timer, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), 25 * NSEC_PER_MSEC, 10 * NSEC_PER_MSEC);
+		dispatch_source_set_event_handler(lazy_timer, ^{ lazy_tick(); });
+		dispatch_resume(lazy_timer);
+	}
+}
+static void lazy_store(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {
+	if (D->ring) atomic_store(&D->ring->held, 1);
+	lazy_release(D);
+	D->lazy_s = (IOSurfaceRef)CFRetain(s); D->lazy_sc = (SFBSwapchainRef)CFRetain(sc); D->lazy_t0ns = submit_ns;
+	lazy_arm_timer();
 }
 static bool lazy_hold(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q
 	if (lazy_ns == 1) {
@@ -686,24 +964,45 @@ static bool lazy_hold(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64
 		if (D->ring) atomic_store(&D->ring->held, 0);
 		return false;
 	}
-	atomic_store(&D->ring->held, 1);
-	lazy_release(D);
-	D->lazy_s = (IOSurfaceRef)CFRetain(s); D->lazy_sc = (SFBSwapchainRef)CFRetain(sc); D->lazy_t0ns = submit_ns;
+	lazy_store(D, sc, s, submit_ns);
 	if (D->st_lazy++ == 0) fprintf(stderr, "simfb: display %u: no reader, changed frames published at most every %llu ms\n",
 		D->id, (unsigned long long)(lazy_ns / 1000000));
-	if (!lazy_timer) {
-		lazy_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
-		dispatch_source_set_timer(lazy_timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), 100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
-		dispatch_source_set_event_handler(lazy_timer, ^{ lazy_tick(); });
-		dispatch_resume(lazy_timer);
-	}
 	return true;
 }
 
 static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q
 	struct disp* D = sc->d ?: &disps[0];
-	if (lazy_hold(D, sc, s, submit_ns)) return;
+	dmabuf_init(D);
 	uint64_t t0 = now_ns();
+	// Fast zero-copy path: if a dma-buf viewer is attached, notify it before lazy_hold or any 12 MB CPU copy.
+	if (D->dmabuf_nclients > 0 && !(D->dmabuf_last_sent && D->dmabuf_last_s == s && D->dmabuf_last_submit_ns == submit_ns)) {
+		IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+		uint32_t h = (uint32_t)IOSurfaceGetHeight(s), stride = (uint32_t)IOSurfaceGetBytesPerRow(s);
+		ring_open(D, stride, h);
+		size_t sent = dmabuf_broadcast(D, s, submit_ns);
+		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+		if (sent > 0 && D->ring && atomic_load_explicit(&D->ring->seq, memory_order_relaxed) > 0 && !lazy_wanted(D)) {
+			uint64_t dt = now_ns() - t0;
+			struct ring_hdr* ring = D->ring;
+			pthread_mutex_lock(&gpu_lock);
+			ring->st_submits = D->st_submits; ring->st_superseded = D->st_superseded; ring->st_watchdog = D->st_watchdog;
+			ring->st_ready_at_submit = D->st_ready; ring->st_wait_ns = D->st_wait_ns; ring->st_wait_max_ns = D->st_wait_max_ns;
+			pthread_mutex_unlock(&gpu_lock);
+			ring->st_copied++; ring->st_copy_ns += dt; if (dt > ring->st_copy_max_ns) ring->st_copy_max_ns = dt;
+			lazy_store(D, sc, s, submit_ns);
+			return;
+		}
+	} else {
+		// Remember the latest surface so a viewer connecting on an idle screen gets an immediate dma-buf frame.
+		if (D->dmabuf_last_s != s) {
+			if (D->dmabuf_prev_s) CFRelease(D->dmabuf_prev_s);
+			D->dmabuf_prev_s = D->dmabuf_last_s;
+			D->dmabuf_last_s = (IOSurfaceRef)CFRetain(s);
+		}
+		D->dmabuf_last_submit_ns = submit_ns;
+		D->dmabuf_last_sent = false;
+	}
+	if (lazy_hold(D, sc, s, submit_ns)) return;
 	IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
 	uint32_t w = (uint32_t)IOSurfaceGetWidth(s), h = (uint32_t)IOSurfaceGetHeight(s), stride = (uint32_t)IOSurfaceGetBytesPerRow(s);
 	uint64_t seq = ++sc->seq;
@@ -742,9 +1041,11 @@ static void dump(SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // 
 		atomic_store_explicit(&ring->seq, D->ring_frames, memory_order_release);
 		ring_woke(ring_wake((void*)&ring->seq));
 		IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
-		// the file (display 1 only): at most every 2 s, from the ring; the timer writes a newer last frame later
-		if (D == &disps[0] && now_ns() - file_last_ns >= 2000000000ull) file_from_ring();
-		if (D == &disps[0] && !file_timer) {
+		// the file (display 1 only): at most every 2 s, from the ring; skipped when SIMFB_OUT is empty or "none"
+		const char* fo = getenv("SIMFB_OUT");
+		bool want_file = !fo || (fo[0] && strcmp(fo, "none") != 0);
+		if (want_file && D == &disps[0] && now_ns() - file_last_ns >= 2000000000ull) file_from_ring();
+		if (want_file && D == &disps[0] && !file_timer) {
 			file_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dump_q);
 			dispatch_source_set_timer(file_timer, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
 			dispatch_source_set_event_handler(file_timer, ^{ if (now_ns() - file_last_ns >= 1900000000ull) file_from_ring(); });
@@ -816,8 +1117,7 @@ static void present_fire_locked(struct disp* D, size_t i) {   // gpu_lock held: 
 	D->npresent--;
 	stat_frames++;
 	if (!vs_period_ns) {
-		const char* hz = getenv("SIMFB_HZ");
-		double f = hz ? atof(hz) : 60;
+		double f = simfb_hz();
 		vs_period_ns = f > 0 ? (uint64_t)(1e9 / f) : 1;
 	}
 	if (vs_period_ns <= 1) { dispatch_async(dump_q, ^{ dump(sc, s, t0ns); CFRelease(s); CFRelease(sc); }); return; }
@@ -1046,8 +1346,13 @@ EXPORT bool SFBSwapchainSwapSubmit(SFBSwapchainRef sc, CFErrorRef* e) {
 	if (cb) {
 		uint64_t now = mach_absolute_time();
 		CFRetain(sc);
+		double hz = simfb_hz();
+		uint64_t period_ns = hz > 0.0 ? (uint64_t)(1e9 / hz) : 16666666ull;
+		static mach_timebase_info_data_t cb_tb;
+		if (!cb_tb.denom) mach_timebase_info(&cb_tb);
+		uint64_t period_ticks = cb_tb.numer ? (period_ns * cb_tb.denom / cb_tb.numer) : period_ns;
 		dispatch_async(q, ^{
-			cb(NULL, sc, now, now + 16666666, ctx);
+			cb(NULL, sc, now, now + period_ticks, ctx);
 			Block_release(cb);
 			CFRelease(sc);
 		});
