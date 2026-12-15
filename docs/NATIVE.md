@@ -251,6 +251,7 @@ Measured on pc with this setup:
 | Memory | 3.1 MB RSS, 1.0 MB PSS (only the compositor reads the ring's pixels) |
 | Tap → frame committed (simhid line out → fakesim paints 12.6 MB → futex → commit) | median 3.5 ms, p95 6.2 ms |
 | Click → changed pixel on the output (12 taps) | median 17.4 ms, max 17.7 ms: one 60 Hz compositor frame |
+| Live Neo (J700, A18 Pro, kwin_wayland, `neo2` GPU) | 0 idle ticks (3 s), 0.18% CPU over 11 s / 158 frames, 3.6 MB max RSS, publish → commit median 0.1 ms (p95 0.4 ms) |
 
 To reproduce with the test kit:
 1. `python3 tools/native/view/fakesim.py DEV [--animate 60]` starts the stand-in sim.

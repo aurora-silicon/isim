@@ -47,11 +47,13 @@ It then freezes, reclaims and thaws a test slice running `sleep`, and stops it a
 | Neo (J700, 7.3.0-neo-stack+) | 259 | 10 ms | 4 ms | yes | zram 7.3 GB |
 | m3 (J516s) | not run yet (its lead's benchmark window) | | | | |
 
-Still to measure on a booted device:
+Measured on a booted GPU device on Neo (J700, A18 Pro, `neo2`, `ISIM_METAL=all`, `ISIM_SCOPE=1`, 2026-12-15):
 
-- thaw → interactive time (the first frame after a tap through simhid);
-- frozen PSS before and after reclaim;
-- the fault-in cost on the first interaction after a full reclaim.
+- **Freeze (no reclaim):** 5–11 ms; slice `memory.current` holds steady at ~1871 MB (anon 565 MB, file 1099 MB, shmem 659 MB).
+- **Freeze + full `memory.reclaim`:** reclaim takes 0.48 s; slice `memory.current` drops from 1868 MB to **902 MB** (anon 563 → 59 MB, file 1099 → 642 MB, 520 MB swapped to zram; settles around 836–841 MB resident / 702–709 MB in zram across repeated cycles).
+- **Thaw:** 10 ms kernel thaw (~50–61 ms `isim resume` wall).
+- **Thaw → interactive (first swipe through `simhid.sock` → next `simfb.ring` frame):** 60.5 ms without reclaim; **62.8–68.6 ms** (123.6 ms on cycle 5) after full reclaim (~105 MB faulted back in on the first swipe: 836 → 941 MB).
+- **Stability:** 5 consecutive freeze/reclaim/thaw + swipe cycles completed with no crashed daemons (`isim status`: 55 processes, 1047 MB PSS, 2% idle CPU).
 
 ## Boot critical path (`run.sh --bootline`, `tools/native/lean/bootline.py`)
 

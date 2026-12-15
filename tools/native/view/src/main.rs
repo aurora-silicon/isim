@@ -150,8 +150,17 @@ fn parse_args() -> Args {
         .unwrap_or_else(|| PathBuf::from(home).join("isim-native/devices/iphone"));
     let env = sim_env(&dev);
     let get = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
-    // sim.env's paths are the guest's: Darling's /Volumes/SystemRoot is the host's /
-    let host = |v: String| PathBuf::from(v.strip_prefix("/Volumes/SystemRoot").map(str::to_string).unwrap_or(v));
+    // sim.env's paths are the guest's: Darling's /Volumes/SystemRoot is the host's /, and /opt/isim/dev is `dev`
+    let host = |v: String| {
+        let s = v.strip_prefix("/Volumes/SystemRoot").unwrap_or(&v);
+        if let Some(rest) = s.strip_prefix("/opt/isim/dev/") {
+            dev.join(rest)
+        } else if s == "/opt/isim/dev" {
+            dev.clone()
+        } else {
+            PathBuf::from(s)
+        }
+    };
     let ring = ring.or_else(|| get("SIMFB_RING_LINUX").map(host)).or_else(|| get("SIMFB_RING").map(host)).unwrap_or_else(|| dev.join("simfb.ring"));
     let hidp = hidp.or_else(|| get("SIMHID_SOCKET").map(host)).unwrap_or_else(|| dev.join("data/simhid.sock"));
     let data = hidp.parent().map(Path::to_path_buf).unwrap_or_else(|| dev.join("data"));
