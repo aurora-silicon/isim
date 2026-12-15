@@ -21,9 +21,9 @@ plain submodule update.
 
 | Repo | `isim-native` commit | On top of `isim` |
 |---|---|---|
-| isim-darling | `8a667c15` | `9f29f870` sourcekitdInProc only with an x86_64 slice; submodule bump |
+| isim-darling | `2f4543c3` | `9f29f870` sourcekitdInProc only with an x86_64 slice; 8a667c15 submodule bump; 82f127e5 isim component set and DARLING_SWIFT; fbc1bf5b cross-build fixes (clang_version_check, DARLING_BUILD_CC); 2f4543c3 darlingserver bump |
 | isim-darling-dyld | `7d37250c` | 5a19fd7a, 67b222b9, 7d37250c: dyld_sim TSD/CPU-number rewrites and site records |
-| isim-darlingserver | `ca43a6fe` | aa89a64, ad949be, 0503cda, ca43a6fe: arm64 copyinmsg, bank assert, arm64 VA range, 16K memfd/frozen copy |
+| isim-darlingserver | `e2be641c` | aa89a64, ad949be, 0503cda, ca43a6fe, e2be641c: arm64 copyinmsg, bank assert, arm64 VA range, 16K memfd/frozen copy, target-arch exception codes (cross builds) |
 | isim-darling-xnu | `2f095ad5` | 5f8563d9, 17610576, 2f095ad5: aarch64 emulation build, mincore, hw.pagesize |
 `external/dynarmic` belongs to the x86_64 JIT and is not fetched on aarch64 hosts.
 
