@@ -1,0 +1,202 @@
+# isim native: the iOS simulator runtime on arm64 Linux, without a JIT
+
+isim runs Apple's arm64 iOS simulator runtime (iOS 27.3, 24C64) on Apple-silicon Macs running Linux. The
+simulator's code runs **natively** on the CPU. Darling supplies the Darwin side and the Linux GPU supplies Metal.
+There is no dynarmic, no arm64jit, no AOT cache and no translator.
+The x86_64 setup this repo grew out of (x86Sim: the same runtime on x86_64 Linux through a JIT) still builds and
+runs unchanged on x86_64 hosts. Everything here is about aarch64 hosts with 16 KiB pages.
+
+Status (2026-12-15, M3 Pro "m3", Asahi kernel, Honeykrisp Vulkan): SpringBoard reaches its home screen with
+software CoreAnimation. mtlvk's GPU self-tests pass on Honeykrisp with zero-copy buffer imports. Metal for the
+booted device (metalhostd → mtlvk) is wired up and is the next step.
+
+## Layout
+
+```
+ Linux (aarch64, 16 KiB pages)                     Darling (rootless: user + mount namespace)
+ ─────────────────────────────                     ──────────────────────────────────────────
+ tools/native/darling-holder.sh ──nsenter──►  /opt/isim/darling (the DESTDIR install, bind-mounted)
+                                               mldr ─► Darling's arm64 dyld ─► runtime usr/lib/dyld_sim
+                                                      (DYLD_ROOT_PATH = RuntimeRoot)
+                                                      ─► dyld_sim_shared_cache_arm64{,.01..} at 0x1C0000000
+                                                      the cache's libsystem_sim_*_host link Darling's own
+                                                      libsystem_kernel / platform / pthread
+ darlingserver (Mach IPC, VM, memfds)        ◄────── every Darwin process (RPC)
+ mtlvk (Vulkan: Honeykrisp) ◄── AF_UNIX ──────────── metalhostd (MTLSimDriver host side, launchd_sim job)
+ SimFramebuffer ring  <dev>/simfb.ring ◄──────────── backboardd + SimFramebuffer.framework (host/simfb)
+ simfb2png.py / launcher readers                     launchd_sim ◄─ simhost-arm64 ◄─ boot.sh
+                                                     every job: DYLD_INSERT_LIBRARIES = libsimshim (+ simaudio)
+```
+
+## Loading: Darling's dyld, then dyld_sim
+
+Darling's arm64 dyld sees `DYLD_ROOT_PATH` and hands each simulator process to the runtime's own `dyld_sim`
+(`useSimulatorDyld`). dyld_sim maps the simulator shared cache and runs Apple's code as is. Inside the cache, the
+`libsystem_sim_{kernel,platform,pthread}_host` dylibs link Darling's host libsystem, so system calls, Mach traps
+and pthreads go through Darling the same way as for a macOS binary under Darling. Apple's arm64 code runs
+directly. The x86Sim JIT, with its stub dylibs and signature hooks, is not involved. In mldr, the arm64host
+re-exec is `#ifdef __x86_64__`, so it is compiled out.
+
+The environment a simulator process needs (tools/native/mkdev.py writes it into `sim.env`, `boot.sh` and
+launchd_sim's bootstrap plist):
+- `DYLD_ROOT_PATH`, `DYLD_SHARED_CACHE_DIR=<RuntimeRoot>/System/Library/Caches/com.apple.dyld/`.
+- `SIMULATOR_ROOT` and `IPHONE_SIMULATOR_ROOT`. Without `SIMULATOR_ROOT`, libsystem_featureflags traps:
+  "BUG IN CLIENT OF LIBFEATUREFLAGS: No SIMULATOR_ROOT", and Swift/Foundation exit with 133.
+- The CoreSimulator variables: `SIMULATOR_RUNTIME_VERSION`/`_BUILD_VERSION`, `SIMULATOR_UDID`, `_MODEL_IDENTIFIER`,
+  `_MAINSCREEN_*`, `SIMULATOR_CAPABILITIES`, `HOME`/`CFFIXED_USER_HOME`/`TMPDIR`, and so on.
+
+### What native needed, in the order it came up
+
+| # | Symptom | Cause | Fix |
+|---|---|---|---|
+| 1 | "Library not loaded: /usr/lib/libSystem.B.dylib … incompatible platform" | dyld_sim silently skipped the shared cache. Its `F_ADDFILESIGS_RETURN` / `_FOR_DYLD_SIM` fcntl must report coverage up to the cache's code signature, which darlingserver can't parse | The isim-darling-xnu fork answers `F_ADDFILESIGS*` itself and covers the file up to its signature blob |
+| 2 | SIGSEGV in dyld_sim right after `mrs Xt, TPIDRRO_EL0` | On Linux that register reads 0, but Darwin keeps its TSD base there | dyld patch 0001: dyld's mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Darwin TSD reads become `mrs tpidr_el0; ldr <native slot>`, lone reads become a UDF trap that is emulated, and CPU-number reads become rseq loads |
+| 3 | Every sim process spent 0.5 s starting | 95% of samples were in `simScanSites`, which scanned the 1.5 GB of cache text in every process | dyld patch 0002: sites are recorded per mapping in `/private/var/db/dyld/isim-tsd/<cacheUUID>-<fileoff>-<size>` and checked, not rescanned. Only pages that hold a site are made writable. The key includes the size because dyld_sim also maps 0x4000-byte probes at offset 0 |
+| 4 | dyld_sim TSD reads still trapped | dyld_sim masks with `and x8, x8, #0xfffffffffff8` (imms 44), not `#~7` | dyld patch 0003 accepts N=1, immr=61, imms 44..60 |
+| 5 | launchd_sim SIGTRAP: "BUG IN LIBDISPATCH: QoS Maintenance support required" | Upstream Darling's `bsdthread_register` reports no workqueue features. Darling's own libdispatch has that check removed, but Apple's sim libdispatch does not | The forks' `isim` branches: workqueue features plus XNU-style async kevent workqueues for "foreign libSystem" processes (`darling_foreign_libsystem()`), and about 180 other runtime fixes from x86Sim. Their x86_64-only parts build for aarch64 with xnu patch 0001 |
+| 6 | darlingserver abort after "simhost: sent service port" | `bank.c:1093` asserts `ba_thread_group != NULL`, but Darling has no thread groups | darlingserver patch 0002 |
+| 7 | backboardd showed no frames: "failed to query region 0xffff3c08c000 … Failed to decode shmem" | `dtape_region_lookup` cut user addresses off at the x86 limit 0x800000000000, but arm64 Linux user VAs reach 2^48 | darlingserver patch 0003 (`DTAPE_USER_VA_END`, also used for `map->max_offset`) |
+| 8 | SpringBoard SIGTRAP every ~23 s | sqlite checks each FTS tokenizer pointer with `mincore(ptr, 8)` and runs `brk #1` on failure. A 4 KiB-aligned mincore gets EINVAL on 16 KiB pages | xnu patch 0002 aligns to `vm_page_size` and retries at 16K/64K |
+| 9 | The boot overlay stayed up for ~2.5 min ("Accessibility ready in 52 s") | libAccessibility checks `geteuid() == 0`, and Darling returns euid 0. That sent backboardd's main thread into an AX IPC to its own blocked AX server, which then timed out | simshim (be2fc96f): a dyld interpose of `geteuid` returns 501 for callers inside libAccessibility's `__TEXT` and for fileproviderd. It replaces the JIT's `h_geteuid` hook |
+| 10 | Shims made raw `svc` calls with x86_64 Linux syscall numbers | Under the JIT the host was x86_64 | `host: map Linux syscall numbers to arm64` (8f78e4b3): a runtime probe picks the arm64 numbers (gettid, memfd_create, ftruncate, …) in simfb, openurl, fseventsd, bluetoothsim and simshim_net |
+
+### 16 KiB pages
+
+Darwin arm64 already uses 16 KiB pages, but a few places assumed 4 KiB pages from the x86_64 host:
+
+| Where | Fix |
+|---|---|
+| darlingserver: guest memfd imports (syscall 599, zero-copy Metal buffers), region compare at 4 KiB offsets, frozen-copy copyout over 4 KiB-multiple destinations | darlingserver patch 0004 rounds by the host page |
+| `hw.pagesize` sysctl was hard-coded to 4096 (getpagesize()/sysconf in guests) | xnu patch 0003 answers `vm_page_size` |
+| `mincore` alignment | xnu patch 0002 |
+| mtlvk host-pointer import: Honeykrisp's `minImportedHostPointerAlignment` is 0x4000, so 4 KiB-multiple buffers were mirrored | mtlvk (319a4541) takes the page size from sysconf and maps and imports by max(page, import alignment) when the memfd covers it |
+| simfb ring slots: the `MADV_REMOVE` trim got EINVAL | simfb (7abb15af) trims inward to whole host pages, learning the granule on EINVAL |
+| 4 KiB-aligned `mprotect` in the simshim, metalhostd and vkmtl code patches | 38bc2244: `shim_patch_bytes` does a host-page mprotect, then write, then R-X, then `sys_icache_invalidate` |
+
+The Darling patches are in `tools/native/patches/` (README there) until they land on the forks' `isim` branches.
+
+## Rootless Darling
+
+Stock Darling installs `bin/darling` setuid root. isim installs nothing system-wide and needs no root:
+
+- Darling is configured with the prefix `/opt/isim/darling` and installed with `DESTDIR=$ISIM_WORK/dinst`.
+- `tools/native/darling-holder.sh` starts one holder process with `setsid unshare -r -m`. The holder
+  bind-mounts `dinst/opt` at `/opt` inside its new user and mount namespace, writes its pid to
+  `$ISIM_RUN/userns.pid`, and sleeps. It closes inherited fds first, so a caller's pipe is never held open.
+- Each call joins the holder with `nsenter --preserve-credentials -t <pid> -U -m` and runs
+  `/opt/isim/darling/bin/darling "$@"`. That is Darling's own launcher, which now runs as "root" inside the
+  namespace. A `flock` serializes holder start-up. `DPREFIX` defaults to `$ISIM_WORK/dprefix`.
+- `ISIM_DARLING_TREE`, `ISIM_RUN` and `DPREFIX` select another install, holder and prefix, so two Darling trees
+  can run side by side, as on m3 with `darling` and `darling-isim`.
+- The host filesystem is at `/Volumes/SystemRoot` inside Darling. Every path that mkdev.py hands to Darling is
+  the host path under that prefix.
+
+The host only needs unprivileged user namespaces (`unshare -r -m true` must work).
+
+## Graphics, display and input
+
+```
+ iOS sim process (Darling, arm64 Mach-O)                        Linux host (native ELF)
+ UIKit/CoreAnimation ──Metal──► MTLSimDriver (Apple's)
+                                 │ XPC com.apple.metal.simulator[.<proc>]
+                                 ▼
+                           metalhostd (host/metalhostd + vkmtl.m)
+                                 │ AF_UNIX $X86SIM_MTLVK_SOCKET ─────────► mtlvk (linux/mtlvk, metal2vulkan:
+                                                                           AIR→SPIR-V, Vulkan, memfd import of
+                                                                           guest memory via syscall 599)
+ IOSurfaces across processes: iosurfaced (com.apple.IOSurface.Remote)
+ backboardd ── SimFramebuffer.framework (host/simfb): each swap copies BGRA into <dev>/simfb.ring ──► readers
+ backboardd ── SimulatorHID (host/simhid, or Apple's + host/indigohid) ◄── taps/keys from the launcher
+```
+
+- **Who renders:** CoreAnimation renders in backboardd, and apps render their own layers. With Metal, every
+  process gets a device through metalhostd → mtlvk. Without Metal (`ISIM_METAL` unset), CoreAnimation uses its
+  CPU renderer.
+- **simfb doesn't need the GPU:** it receives the final IOSurface from backboardd's display pipeline. A home
+  screen needs only launchd_sim, backboardd, SpringBoard and simfb. Metal improves speed and compatibility.
+- **Screenshots:** `tools/native/simfb2png.py <dev>/simfb.ring out.png --wait 60 --info` (stdlib only). The reader
+  moves the ring's `want_ns` ahead so simfb keeps publishing. The launcher's ring readers (screenshot, viewer,
+  serve) read the same layout (docs/protocols/SIMFB.md).
+- **Metal on the device:** `ISIM_METAL=all` at device creation adds the `com.x86sim.metalhostd` job (MachServices
+  `com.apple.metal.simulator[.<proc>]`). `build.sh boot` starts mtlvk on `<dev>/mtlvk.sock`. metalhostd reaches it
+  with Linux syscalls, so the socket is a host path.
+
+The x86Sim JIT patched some guest code by signature at load time. Natively there is no such hook point, so each
+patch is either unnecessary or done in libsimshim, which `DYLD_INSERT_LIBRARIES` brings into every job. The
+native patches only switch on when libsimshim detects it is running natively:
+
+| JIT patch | Native |
+|---|---|
+| BackBoardServices `-[_BKSHIDUISensorOverseer _connectionLock_connectToRemoteServiceIfNeeded]` → nil (a race that aborted SpringBoard with "we must have a remote target") | libsimshim: a masked signature scan when the image loads, a prologue check, then `mov x0, #0; ret`. `X86SIM_A64_UISENSOR=1` turns it off |
+| RenderBox ImageProvider GPU wait raised from 2000 to 30000 ms | libsimshim rewrites the {250, 2000, 5000} ms table entry to `X86SIM_A64_RB_TIMEOUT_MS` (default 30000; 0 leaves it alone) |
+| `geteuid` → 501 for libAccessibility / fileproviderd | libsimshim dyld interpose (table above, #9) |
+| libobjc `_collecting_in_critical` guard (under the JIT, PCs were host PCs) | Not needed if Darling's `thread_get_state` returns real ARM_THREAD_STATE64 PCs. If wrong, the symptom is rare `objc_msgSend` crashes after cache growth |
+| ASTC decode / fp16 helpers | Not needed: real NEON and fp16 |
+
+`X86SIM_A64_STATS=1` logs each native patch: the image, the address, and whether it worked.
+
+GPU results: on m3 (M3 Pro, Vulkan 1.4, Mesa 26.3 Honeykrisp), `mtlvk selftest` and `mtlvk selftest-compute`
+(AIR→SPIR-V compute) both pass, and buffers are imported as host pointers with no mirroring. `/dev/udmabuf` isn't
+needed. On Neo (A18 Pro), mtlvk starts, but `vkEnumeratePhysicalDevices` fails, and `vulkaninfo` fails as well.
+That is the trial kernel/Mesa pairing on that machine, not isim.
+
+## Measurements
+
+m3, mkdev `sb` job set (34 jobs), software CoreAnimation:
+
+| Run | Boot → first frame | Boot → home (backboardd "Dismissing boot logo") | Procs | PSS | Idle CPU |
+|---|---|---|---|---|---|
+| x86_64 reference (pc, JIT, 127 jobs, warm) | – | 52 s | 79 | 1.7 GB | 12% |
+| native, cold, before the geteuid fix | 2.5 s | 157 s | 48 | 1496 MB | 5.3% of one core |
+| native, warm, with the geteuid fix | 2.0 s | **6.7 s** | 49 | 1495 MB | 3.1% of one core |
+
+- Shared cache: 820 MB PSS, of which 64 MB is private dirty. These are clean file pages shared by every process.
+- Anonymous memory: 288 MB. mldr 41 MB (0.8 MB per process), darling memfds 56 MB, simfb ring 36 MB.
+- Largest processes: SpringBoard 406 MB, Spotlight 223 MB, backboardd 177 MB.
+
+Single processes (warm container, bash `time`):
+
+| Binary | Before the TSD-site records | After |
+|---|---|---|
+| C hello | 0.51 s | 0.030 s |
+| SwiftHello (Foundation) | 0.63 s | 0.10–0.14 s |
+| Darling `/bin/echo` (reference) | 0.010 s | |
+
+A C process uses RSS 21.5 MB, PSS 15.3 MB and 3.0 MB private dirty. Before the records, each process kept the
+whole 2.1 GB cache resident.
+
+## Building and running
+
+On the aarch64 Mac, as a normal user, with clang, cmake, ninja, cargo, python3, util-linux (`unshare`,
+`nsenter`) and, optionally, ccache. Everything goes under `$ISIM_WORK` (default `~/isim-native`):
+
+```sh
+tools/native/build.sh                      # fetch darling install holder mtlvk launcher runtime device
+tools/native/build.sh boot screenshot      # boot in the background, wait for the first frame, PNG in $ISIM_WORK/shots/
+tools/native/build.sh measure shutdown
+```
+
+| Step | What it does |
+|---|---|
+| `fetch` | `external/darling` (aurora-silicon/isim-darling, branch `isim`) through build/submodules.sh, then `git am` of tools/native/patches. Patches already applied are skipped |
+| `darling` | configure once with the m3 flags (build/darling-options.sh, `-DCMAKE_INSTALL_PREFIX=/opt/isim/darling -DENABLE_METAL=OFF -fno-objc-constant-literals`, RelWithDebInfo, clang), then `nice ninja` |
+| `install` | `DESTDIR=$ISIM_WORK/dinst ninja install` plus `private/var/{tmp,log}` |
+| `holder` | writes `$ISIM_WORK/bin/darling` (darling-holder.sh with this work dir) and starts the holder |
+| `shims` | only after changing host/: rebuilds `host/<name>/arm64` and `host/simhost/simhost-arm64` on Linux (needs sdks/). The committed binaries are built by these scripts |
+| `mtlvk`, `launcher` | `cargo build --release` of linux/mtlvk and tools/launcher. On aarch64 the launcher defaults to native mode: no AOT, translator or JIT placement |
+| `runtime` | `$ISIM_RT` if set, else `runtimes/ios-*-$ISIM_RUNTIME_BUILD-arm64`, else `cli/x86sim runtime fetch 24C64` (Apple's CDN, no Apple ID). The result is linked as `$ISIM_WORK/rt` |
+| `device` | `mkdev.py --runtime $ISIM_WORK/rt $ISIM_DEVICE ${ISIM_JOBSET:-sb}` (`ISIM_METAL=all` for Metal) |
+| `boot` | `darling shutdown`, rotates the device's logs, then runs `setsid timeout 1800 darling shell <dev>/boot.sh` (logs in `$ISIM_WORK/runs/`). Starts mtlvk if the device uses Metal, and waits for `simfb.ring` |
+| `screenshot`, `measure`, `shutdown` | simfb2png.py on the ring; measure.py inside the holder's namespaces (PSS/RSS/CPU of mldr and darlingserver); stop the container and mtlvk |
+
+On aarch64, `make` and build/release/build.sh also leave the JIT out: no external/dynarmic, no arm64jit or
+arm64host steps, no `TARGET_i386=OFF`, and an arm64 simhost. The device's audio settings use volume 0, and no
+host audio socket is set.
+
+## Debugging
+
+- `direct.sh` in the device dir is boot.sh without simhost, for gdb. Attach gdb from the holder namespace with
+  `nsenter --preserve-credentials -t $(bin/darling --pid) -U -m gdb -p <pid>`.
+- Per-job logs are in `<dev>/data/var/log/<label>.log`. launchd_sim's own logs are in the same directory.
+  `LOGIPC=1` at device creation logs bootstrap IPC.
+- `X86SIM_A64_STATS=1` (via `ISIM_SIMENV_X86SIM_A64_STATS=1` when making the device) prints what libsimshim patched.

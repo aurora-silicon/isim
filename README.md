@@ -7,6 +7,9 @@
 Run the real iPhone, iPad, Apple TV, Apple Watch and Apple Vision Pro simulators on an ordinary x86-64 Linux PC.
 Build your app, run it, test it, debug it and ship it, without leaving Linux.
 
+**isim native:** on Apple-silicon Macs running Linux, the arm64 runtime runs natively, with no JIT
+([docs/NATIVE.md](docs/NATIVE.md), `tools/native/build.sh`).
+
 [![Latest release](https://img.shields.io/github/v/release/x86sim/x86sim?label=download&color=f59e0b)](https://github.com/x86sim/x86sim/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Platform: Linux x86-64](https://img.shields.io/badge/platform-Linux%20x86--64-informational)](#requirements)
