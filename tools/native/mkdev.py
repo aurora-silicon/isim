@@ -40,10 +40,67 @@ DEV = SB + ["PosterBoard", "installcoordinationd", "com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
          "distnoted.xpc.daemon", "sleepd"]
 EAGER = ["com.apple." + j for j in EAGER]
+SETS = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"], "dev": MIN + DEV}
+
+
+STABLE_MAP = []   # [(real dir, in-sim dir)] when ISIM_STABLE (set in main)
 
 
 def dv(p):
-    return HOSTPFX + os.path.realpath(p)
+    r = os.path.realpath(p)
+    for real, sim in STABLE_MAP:
+        if r == real or r.startswith(real + "/"):
+            return HOSTPFX + sim + r[len(real):]
+    return HOSTPFX + r
+
+
+# Stable in-sim paths (docs/native/GOLDEN.md): the holder bind-mounts the device dir at /opt/isim/dev and the
+# RuntimeRoot at /opt/isim/rt before each boot (darling-holder.sh --bind-dev), so every device sees the same paths
+# and a reflink copy of a booted device's data/ is a valid new device with no path rewrites. ISIM_STABLE=0: real paths.
+STABLE_DEV = "/opt/isim/dev"
+STABLE_RT = "/opt/isim/rt"
+GOLDEN_STRIP = ["var/log", "tmp", "var/run", "Library/Logs", "var/db/diagnostics", "var/db/uuidtext"]
+
+
+def golden_key(jobs, rt):
+    """What a golden data dir depends on: runtime build, device type, job set, Metal and park settings."""
+    try:
+        with open(os.path.join(rt, "System/Library/CoreServices/SystemVersion.plist"), "rb") as f:
+            build = plistlib.load(f)["ProductBuildVersion"]
+    except (OSError, KeyError, plistlib.InvalidFileException):
+        build = "?"
+    with open(os.path.join(REPO, "cli/lib/devicetype-iphone18,1.json"), "rb") as f:
+        dt = hashlib.sha1(f.read()).hexdigest()
+    metal = os.environ.get("ISIM_METAL", "")
+    s = "|".join(["v1", build, dt, ",".join(sorted(jobs)), "" if metal == "0" else metal,
+                  os.environ.get("ISIM_PARK", "Spotlight.app"), os.environ.get("ISIM_STABLE", "1")])
+    return build + "-" + hashlib.sha1(s.encode()).hexdigest()[:12]
+
+
+def seed_from_golden(gold, data, udid):
+    """data/ = a reflink copy of gold/data (0 bytes until written on btrfs), with the golden's UDID replaced by
+    this device's in the files the golden recorded (same length, so sqlite pages and bplist offsets stay put)."""
+    import subprocess
+    with open(os.path.join(gold, "meta.json")) as f:
+        meta = json.load(f)
+    shutil.rmtree(data, ignore_errors=True)
+    subprocess.run(["cp", "-a", "--reflink=auto", os.path.join(gold, "data"), data], check=True)
+    subprocess.run(["chmod", "-R", "u+w", data], check=True)
+    os.utime(data)   # SIMULATOR_BOOT_TIME
+    old, new = meta["udid"].encode(), udid.encode()
+    for rel in meta.get("udid_files", []) if old != new else []:
+        p = os.path.join(data, rel)
+        try:
+            with open(p, "rb") as f:
+                b = f.read()
+        except OSError:
+            continue
+        if old in b:
+            with open(p + ".isim-new", "wb") as f:
+                f.write(b.replace(old, new))
+            shutil.copystat(p, p + ".isim-new")
+            os.replace(p + ".isim-new", p)
+    return meta
 
 
 def main():
@@ -51,22 +108,44 @@ def main():
     ap = argparse.ArgumentParser(description="make a native isim device")
     ap.add_argument("--runtime", default=os.environ.get("ISIM_RT"), help="the runtime's RuntimeRoot (default $ISIM_RT)")
     ap.add_argument("--repo", default=REPO, help="isim checkout with host/ and cli/lib/ (default: this one)")
+    ap.add_argument("--from-golden", metavar="GOLDEN", help="seed data/ from a golden dir (golden/<key>, made by "
+                    "build.sh golden) instead of starting empty")
+    ap.add_argument("--golden-key", action="store_true", help="print the golden key of the job set (given in place "
+                    "of devdir) and the current settings, and exit")
     ap.add_argument("devdir")
     ap.add_argument("jobs", nargs="?", default="min")
     a = ap.parse_args()
+    if a.golden_key:
+        js = SETS.get(a.devdir) or a.devdir.split(",")
+        print(golden_key([j if j.startswith("com.") else "com.apple." + j for j in js], a.runtime))
+        return
     if not a.runtime or not os.path.isdir(os.path.join(a.runtime, "System/Library/LaunchDaemons")):
         ap.error("--runtime (or ISIM_RT) must be an iOS simulator RuntimeRoot")
     RT, HOST = a.runtime, os.path.join(a.repo, "host")
     SIMHOST = HOSTPFX + os.path.realpath(os.path.join(HOST, "simhost/simhost-arm64"))
     dev = os.path.realpath(a.devdir)
     which = a.jobs
-    jobs = {"min": MIN, "tiny": TINY, "slim": MIN + UI_SLIM, "sb": MIN + SB, "sbp": MIN + SB + ["PosterBoard"], "dev": MIN + DEV}.get(which) or which.split(",")
+    jobs = SETS.get(which) or which.split(",")
     jobs = [j if j.startswith("com.") else "com.apple." + j for j in jobs]
     os.makedirs(dev, exist_ok=True)
     rtreal = os.path.realpath(RT)
-    rt = HOSTPFX + rtreal
+    stable = os.environ.get("ISIM_STABLE", "1") != "0"
+    rt = HOSTPFX + (STABLE_RT if stable else rtreal)
     udid = "5D1A0C0E-0000-4000-8000-" + hashlib.sha1(dev.encode()).hexdigest()[:12].upper()
     data = os.path.join(dev, "data")
+    if stable:
+        # in-sim paths of the device dir and the runtime; host tools keep using the real ones
+        STABLE_MAP[:] = [(dev, STABLE_DEV), (rtreal, STABLE_RT)]
+        with open(os.path.join(dev, ".isim-stable"), "w") as f:
+            f.write("%s\n%s\n" % (dev, rtreal))   # build.sh boot: darling --bind-dev <dev> <rt>
+    else:
+        try:
+            os.unlink(os.path.join(dev, ".isim-stable"))
+        except FileNotFoundError:
+            pass
+    if a.from_golden:
+        meta = seed_from_golden(a.from_golden, data, udid)
+        print("seeded from golden", a.from_golden, "(made %s, home %s s)" % (meta.get("created"), meta.get("home_s")))
     home = dv(data)
     climb = "/.." * len(rt.strip("/").split("/"))
 
@@ -270,7 +349,7 @@ def main():
         "Bootstrap": {
             "BinaryOrderPreference": "arm64", "CheckedAllocationsPosixSpawnFlagsGlobal": False,
             "Child": childenv, "ChildDefaults": dict(child), "Self": sim,
-            "Paths": [dv(daemons), HOSTPFX + angels],
+            "Paths": [dv(daemons), dv(angels)],
             "SimulatorRuntimeRoot": rt,
         },
     }
@@ -282,6 +361,9 @@ def main():
     with open(os.path.join(dev, "sim.env"), "w") as f:
         for k, v in sim.items():
             f.write("%s=%s\n" % (k, v))
+    with open(os.path.join(dev, "golden.key"), "w") as f:
+        f.write(golden_key(jobs + ours, RT) + "\n")
+        f.write(udid + "\n")
     # boot script run inside Darling: simhost -> env -> launchd_sim
     q = lambda s: "'" + s.replace("'", "'\\''") + "'"
     args = " ".join(q("%s=%s" % kv) for kv in sim.items())

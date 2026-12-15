@@ -13,7 +13,8 @@
 #   launcher     tools/launcher (cli/x86sim; native mode is the default on aarch64), used by `runtime`
 #   runtime      the iOS simulator runtime: $ISIM_RT if set, else runtimes/ios-*-$ISIM_RUNTIME_BUILD-arm64, else
 #                `cli/x86sim runtime fetch $ISIM_RUNTIME_BUILD` (Apple's CDN, no Apple ID); linked as $ISIM_WORK/rt
-#   device       tools/native/mkdev.py $ISIM_DEVICE $ISIM_JOBSET
+#   device       tools/native/mkdev.py $ISIM_DEVICE $ISIM_JOBSET (seeded from $ISIM_WORK/golden/<key> when one exists)
+#   golden       make $ISIM_WORK/golden/<key> from a settled cold boot of the job set (docs/native/GOLDEN.md)
 #   boot         boot the device in Darling (background) and wait for its first frame
 #   home         wait for the home screen (backboardd dismissing the boot logo) and print the time since boot
 #   screenshot   the latest frame of the device's SimFramebuffer ring as a PNG in $ISIM_WORK/shots/
@@ -27,6 +28,9 @@
 #   ISIM_RUNTIME_BUILD  runtime build to fetch (default 24C64: iOS 27.3)
 #   ISIM_DEVICE         device dir (default $ISIM_WORK/devices/iphone)
 #   ISIM_JOBSET         launchd jobs (default sb: the base set + backboardd, SpringBoard; mkdev.py lists the sets)
+#   ISIM_GOLDEN         0: `device` starts from an empty data dir even when a golden exists
+#   ISIM_GOLDEN_WAIT    seconds `golden` waits for the first-boot work to settle after home (default 300)
+#   ISIM_STABLE         0: real host paths in the device instead of /opt/isim/{dev,rt} (no goldens then)
 #   ISIM_METAL          at `device`: all (or process names) runs Metal through metalhostd and mtlvk on the host GPU
 #                       (Honeykrisp), which `boot` then starts; unset: software CoreAnimation, as the first m3 boots
 #   ISIM_BOOT_TIMEOUT   seconds before the booted container is stopped (default 1800)
@@ -165,8 +169,12 @@ do_runtime() {
 # --- device ----------------------------------------------------------------------------------------------------
 do_device() {
 	[ -d "$W/rt" ] || die "no runtime (step runtime)"
-	step "device: $DEV (${ISIM_JOBSET:-sb})"
-	python3 "$N/mkdev.py" --runtime "$W/rt" "$DEV" "${ISIM_JOBSET:-sb}"
+	local set=${ISIM_JOBSET:-sb} key gold=()
+	# a golden of this job set and these settings seeds the device (docs/native/GOLDEN.md); ISIM_GOLDEN=0: start empty
+	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
+	if [ "${ISIM_GOLDEN:-1}" != 0 ] && [ -f "$W/golden/$key/meta.json" ]; then gold=(--from-golden "$W/golden/$key"); fi
+	step "device: $DEV ($set${gold:+, golden $key})"
+	python3 "$N/mkdev.py" --runtime "$W/rt" "${gold[@]}" "$DEV" "$set"
 }
 
 # --- boot / screenshot / measure / shutdown --------------------------------------------------------------------
@@ -207,6 +215,11 @@ do_boot() {
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
 	rm -f "$DEV/simfb.ring"*
+	# stable in-sim paths: this device at /opt/isim/dev and its runtime at /opt/isim/rt (mkdev.py ISIM_STABLE)
+	if [ -f "$DEV/.isim-stable" ]; then
+		"$W/bin/darling" --bind-dev "$(sed -n 1p "$DEV/.isim-stable")" "$(sed -n 2p "$DEV/.isim-stable")" \
+			|| die "could not bind the device at /opt/isim/dev"
+	fi
 	start_mtlvk
 	step "boot: $DEV (log $W/runs/$T.log)"
 	local t0b t1b
@@ -245,11 +258,64 @@ do_shutdown() {
 	stop_mtlvk
 }
 
+# --- golden ----------------------------------------------------------------------------------------------------
+# Make $W/golden/<key> from a cold boot of a fresh device with the current ISIM_JOBSET/ISIM_METAL/ISIM_PARK
+# (docs/native/GOLDEN.md): boot, wait for home and for the first-boot work to settle (icon store, RenderBox/Metal
+# pipelines, migration), stop, strip logs/runtime state, record the files that hold the UDID. `device` then seeds
+# every new device of that key from it.
+do_golden() {
+	local set=${ISIM_JOBSET:-sb} key G tmp t0 last= now same=0 udid
+	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
+	G=$W/golden/$key tmp=$W/golden/$key.tmp
+	step "golden: $G ($set)"
+	mkdir -p "$W/golden"
+	rm -rf "$tmp"
+	ISIM_GOLDEN=0 ISIM_DEVICE=$tmp "$0" shutdown device boot home
+	# settled: the data dir stopped growing for 10 s and no MTLCompilerService is left (at most ISIM_GOLDEN_WAIT s)
+	t0=$(date +%s)
+	while [ $(( $(date +%s) - t0 )) -lt "${ISIM_GOLDEN_WAIT:-300}" ]; do
+		sleep 2
+		now=$(du -s --apparent-size "$tmp/data" 2>/dev/null | cut -f1)
+		if [ "$now" = "$last" ] && ! grep -qs MTLCompilerService /proc/[0-9]*/cmdline; then
+			same=$((same + 2)); [ $same -lt 10 ] || break
+		else
+			same=0
+		fi
+		last=$now
+	done
+	echo "   settled $(( $(date +%s) - t0 )) s after home"
+	ISIM_DEVICE=$tmp "$0" shutdown
+	sync
+	udid=$(sed -n 2p "$tmp/golden.key")
+	(cd "$tmp/data" && rm -rf var/log tmp var/run Library/Logs var/db/diagnostics var/db/uuidtext && find . -name '*.lock' -delete)
+	python3 - "$tmp" "$udid" "$(cat "$W/run/home.t")" "$(cat "$(ls -t "$W"/runs/boot-*.t0 | head -1)")" <<-'EOF'
+	import json, os, sys, time
+	tmp, udid, th, t0 = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+	files, u = [], udid.encode()
+	for d, _, fs in os.walk(os.path.join(tmp, "data")):
+	    for f in fs:
+	        p = os.path.join(d, f)
+	        try:
+	            if not os.path.islink(p) and u in open(p, "rb").read():
+	                files.append(os.path.relpath(p, os.path.join(tmp, "data")))
+	        except OSError:
+	            pass
+	json.dump({"created": time.strftime("%Y-%m-%d %H:%M:%S"), "udid": udid, "udid_files": files,
+	           "home_s": round(th - t0, 2)}, open(os.path.join(tmp, "meta.json"), "w"), indent=1)
+	print("   %d files hold the UDID" % len(files))
+	EOF
+	rm -rf "$tmp/LaunchDaemons" "$tmp"/simfb.ring* "$tmp/framebuffer.bgra" "$tmp/mtlvk.sock" \
+		"$W/rt/System/Library/LaunchAngels/.isim-"*"-$(basename "$tmp")"
+	rm -rf "$G"
+	mv "$tmp" "$G"
+	echo "   golden $G: $(du -sh "$G/data" | cut -f1)"
+}
+
 STEPS=("$@")
 [ ${#STEPS[@]} -gt 0 ] || STEPS=(fetch darling install holder mtlvk launcher runtime device)
 for s in "${STEPS[@]}"; do
 	case $s in
-	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|home|screenshot|measure|shutdown) "do_$s" ;;
+	fetch|darling|install|holder|shims|mtlvk|launcher|runtime|device|boot|home|screenshot|measure|shutdown|golden) "do_$s" ;;
 	*) die "unknown step $s (see the header of $0)" ;;
 	esac
 done

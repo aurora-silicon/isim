@@ -4,12 +4,15 @@
 # times to first frame and to the home screen, takes screenshots at home+N s, measures the container and stops it.
 # Output (log, screenshots) goes to $ISIM_WORK/runs/<timestamp>/.
 #
-# usage: tools/native/run.sh [--shims] [--mtlvk] [--no-device] [--keep] [SECONDS...]
+# usage: tools/native/run.sh [--shims] [--mtlvk] [--no-device] [--make-golden] [--keep] [SECONDS...]
 #   --shims      rebuild host/<name>/arm64 first (after changing host/)
 #   --mtlvk      rebuild linux/mtlvk first (after changing linux/mtlvk)
 #   --no-device  boot the existing device as it is (a warm boot) instead of recreating it (a first boot)
+#   --make-golden  first (re)make the golden of this job set from a settled cold boot (build.sh golden), then
+#                measure a first boot of a device seeded from it
 #   --keep       leave the device running at the end (default: shut it down)
 #   SECONDS      screenshot offsets after the home screen (default: 0 3 10)
+# A new device is seeded from $ISIM_WORK/golden/<key> when that exists (ISIM_GOLDEN=0: from scratch).
 # Environment: as tools/native/build.sh (ISIM_WORK, ISIM_DEVICE, ISIM_JOBSET, ISIM_METAL, ISIM_PARK, ...).
 # (This replaces m3's runboot.sh / bootshots.sh / measure.sh.)
 set -euo pipefail
@@ -17,14 +20,15 @@ N=$(cd "$(dirname "$0")" && pwd)
 W=${ISIM_WORK:-$HOME/isim-native}
 export ISIM_WORK=$W
 DEV=${ISIM_DEVICE:-$W/devices/iphone}
-pre=() mk=device keep= shots=()
+pre=() mk=device keep= shots=() gold=
 for a in "$@"; do
 	case $a in
 	--shims) pre+=(shims) ;;
 	--mtlvk) pre+=(mtlvk) ;;
 	--no-device) mk= ;;
+	--make-golden) gold=golden ;;
 	--keep) keep=1 ;;
-	*[!0-9.]* | "") echo "usage: $0 [--shims] [--mtlvk] [--no-device] [--keep] [SECONDS...]" >&2; exit 2 ;;
+	*[!0-9.]* | "") echo "usage: $0 [--shims] [--mtlvk] [--no-device] [--make-golden] [--keep] [SECONDS...]" >&2; exit 2 ;;
 	*) shots+=("$a") ;;
 	esac
 done
@@ -33,7 +37,7 @@ run=$W/runs/$(date +%Y%m%d-%H%M%S)
 mkdir -p "$run"
 exec > >(tee "$run/run.log") 2>&1
 echo "run: $run"
-"$N/build.sh" shutdown "${pre[@]}" $mk boot home
+"$N/build.sh" shutdown "${pre[@]}" $gold $mk boot home
 th=$(cat "$W/run/home.t")
 for s in "${shots[@]}"; do
 	python3 - "$th" "$s" <<'EOF'
