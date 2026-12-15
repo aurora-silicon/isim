@@ -32,7 +32,7 @@ Native private dirty by process (MB, `lean/census.py`, 60 s; **D** = Darling's o
 | PosterBoard | 22.9 | 118 | 0 | **not started** once the wallpaper snapshot exists (`lean`) |
 | InputUI | 17.3 | 59 | 0 | on demand; jetsam-lite reaps it |
 | lsd, iconservicesagent, launchd_sim, sleepd, runningboardd, appprotectiond, UserEventAgent, containermanagerd x2 | ~120 | ~290 | 0 | keep (boot, install, launch) |
-| MTLCompilerService | 14.7 | 68 | 0 | idle once the golden carries the shader caches |
+| MTLCompilerService | 14.7 | 68 | 0 | one per Metal client; exits after 30 s idle (simshim, `ISIM_MTLC_IDLE`) |
 | launchservicesd, securityd, eventmonitor, settingsd, usernoted, locationd, mediaremoted, diskarbitrationd, aslmanager (D) | 62 | 81 | 0.15 | **on demand / off** (#4) |
 | fontservicesd, UserFontManager, syslogd (sim) | 17.9 | 35 | 0 | **lazy** (#5, `lean`) |
 
@@ -82,6 +82,7 @@ What `lean` also changes (each overridable):
 | `ISIM_SCALE=2` | 804x1748 @2x screen instead of 1206x2622 @3x (caps, displays[0], `SIMULATOR_MAINSCREEN_*`); points stay 402x874 | 3 |
 | `ISIM_A11Y_LEAN=1` | Reduce Motion + Reduce Transparency (`com.apple.Accessibility`) | off (visible change) |
 | `ISIM_PARK` | UI apps that pause forever at start (simshim) | `Spotlight` (already default) |
+| `ISIM_MTLC_IDLE=<s>` | an MTLCompilerService exits after it has been idle that long (simshim; `0`: never) | 30 |
 
 `ISIM_SCALE` != 3 is part of the golden key (the snapshot is per screen size). The other knobs are not, because they
 do not change `data/`.
@@ -101,6 +102,7 @@ do not change `data/`.
 | 9 | `lean/jetsam-lite.py` | 10-30 MB at home; bounds growth in the xtool loop | opt-in |
 | 10 | Darling `COMPONENTS=isim` + prune | install 332 -> 154 MB (-> ~60 MB pruned) | isim-darling `isim-native` |
 | 11 | darlingserver stack leak | long sessions (x86 ref17 reached 230 MB) | code reading only |
+| 12 | MTLCompilerService idle exit (`ISIM_MTLC_IDLE`, 30 s) | 68 MB PSS / 14.7 MB pd per idle instance (8 on Neo with PosterBoard) | default, Neo A/B pending |
 
 Expected with #1-#5 on a seeded device: about 40 processes, about 450-470 MB private dirty (from 601), about 1.25 GB
 PSS, 3% of one core or less at idle, warm boot about 8-9 s with GPU, no 43 s first boot. #7 and #8 are estimates.
@@ -198,6 +200,25 @@ Then A/B #7 (`ISIM_SCALE=2`, which makes its own golden) and #8 (`ISIM_MALLOC=..
 `lean/dirtymap.py <pid>` (per-mapping private dirty: `anon` is malloc, `cache-DATA` is shared-cache COW; if cache-DATA
 dominates a daemon's floor, malloc knobs will not help).
 
+### MTLCompilerService idle exit (#12) A/B
+
+Same binary, `ISIM_MTLC_IDLE=0` (the old behaviour) against the default 30 s, with the job set and Metal mode that
+showed the services (e.g. `ISIM_METAL=all ISIM_JOBSET=sbp`, PosterBoard and its poster extensions running):
+
+```sh
+export ISIM_METAL=all ISIM_JOBSET=sbp
+ISIM_MTLC_IDLE=0 tools/native/build.sh shutdown device boot home   # A: services stay, as before
+sleep 120; python3 tools/native/lean/mtlc.py; tools/native/build.sh measure screenshot
+tools/native/build.sh shutdown device boot home                    # B: default, exit after 30 s idle
+python3 tools/native/lean/mtlc.py --watch 180 --every 5            # count falls as each goes ("went [pid]")
+python3 tools/native/lean/mtlc.py; tools/native/build.sh measure screenshot
+```
+
+Pass: B ends with fewer (typically no) MTLCompilerServices, `measure`'s PSS drops by about the A total, and B's
+screenshot has the wallpaper and every icon like A's. Then use the phone (open an app, Control Center, the App
+Library) with `mtlc.py --watch` running: a client that compiles again relaunches its service ("started [pid]"),
+which goes again 30 s later, and nothing draws blank or grey.
+
 Must keep working: boot to home, app install/launch (installd, lsd, containermanagerd), the xtool app run, screenshots
 (simfb) and input (indigohid).
 
@@ -209,5 +230,6 @@ Must keep working: boot to home, app install/launch (installd, lsd, containerman
 | `dirtymap.py` | per-mapping private-dirty breakdown of one process |
 | `bootline.py` | boot critical-path timeline from launchd's flat log |
 | `jetsam-lite.py` | native jetsam (idle daemons, suspended apps) |
+| `mtlc.py` | the MTLCompilerService processes: PSS / private dirty table, or `--watch S` for their exits and relaunches |
 | `darling-daemons-lean.sh` | Darling daemon overrides (on demand / off), undo with `ISIM_DARLING_DAEMONS=restore` |
 | `darling/prune-darling-root.py`, `darling/keep-safe.txt`, `darling/darling_used.py` | Darling install prune (dry run by default) and the used-file collector |
