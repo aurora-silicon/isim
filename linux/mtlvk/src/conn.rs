@@ -1088,7 +1088,7 @@ impl State {
                 let (status, copied) = match self.buf_new(id, length, options, off, if has_fd != 0 { fd } else { None }, shared != 0) {
                     Ok(c) => (0, c as u32),
                     Err(e) => {
-                        eprintln!("mtlvk: BUF_NEW {id:#x} len {length}: {e}");
+                        if !crate::hang::is_lost() { eprintln!("mtlvk: BUF_NEW {id:#x} len {length}: {e}"); }
                         (-1, 0)
                     }
                 };
@@ -1138,7 +1138,7 @@ impl State {
                 let (status, rid) = match self.tex_new(id, &mut r) {
                     Ok(rid) => (0, rid),
                     Err(e) => {
-                        eprintln!("mtlvk: TEX_NEW {id:#x}: {e}");
+                        if !crate::hang::is_lost() { eprintln!("mtlvk: TEX_NEW {id:#x}: {e}"); }
                         (-1, 0)
                     }
                 };
@@ -1147,7 +1147,7 @@ impl State {
             }
             TEX_REPLACE => {
                 if let Err(e) = self.tex_replace(&mut r) {
-                    eprintln!("mtlvk: TEX_REPLACE: {e}");
+                        if !crate::hang::is_lost() { eprintln!("mtlvk: TEX_REPLACE: {e}"); }
                 }
                 None
             }
@@ -1177,7 +1177,12 @@ impl State {
                 self.commits += 1;
                 let (queue, cb) = (r.u64(), r.u64());
                 if let Err(e) = self.cb_commit(queue, cb, &mut r) {
-                    eprintln!("mtlvk: command buffer {cb:#x}: {e}");
+                    if self.device.loss().is_some() {
+                        crate::hang::mark_lost();
+                    }
+                    if !crate::hang::is_lost() {
+                        eprintln!("mtlvk: command buffer {cb:#x}: {e}");
+                    }
                     let mut ev = Wr::default();
                     ev.u64(cb).u32(5).u32(1).f64(0.0).f64(0.0);
                     (self.out)(EV_CB_DONE, 0, ev.0);
@@ -1334,7 +1339,7 @@ impl State {
                 let (status, rid) = match self.tex_new_buf(id, buf, &mut r) {
                     Ok(rid) => (0, rid),
                     Err(e) => {
-                        eprintln!("mtlvk: TEX_NEW_BUF {id:#x}: {e}");
+                        if !crate::hang::is_lost() { eprintln!("mtlvk: TEX_NEW_BUF {id:#x}: {e}"); }
                         (-1, 0)
                     }
                 };
@@ -1346,7 +1351,7 @@ impl State {
                 let (status, rid) = match self.tex_view(id, parent, &mut r) {
                     Ok(rid) => (0, rid),
                     Err(e) => {
-                        eprintln!("mtlvk: TEX_VIEW {id:#x} of {parent:#x}: {e}");
+                        if !crate::hang::is_lost() { eprintln!("mtlvk: TEX_VIEW {id:#x} of {parent:#x}: {e}"); }
                         (-1, 0)
                     }
                 };
@@ -1362,6 +1367,7 @@ impl State {
 
     /// Returns whether the buffer is a copy (metalhostd must BUF_WRITE/BUF_READ it).
     fn buf_new(&mut self, id: u64, length: u64, options: u64, off: u64, fd: Option<OwnedFd>, shared: bool) -> Res<bool> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         // Pages from metalhostd are host memory whatever storage mode the app asked for (Private buffers too, for
         // now): every buffer is Shared.
         let _ = options;
@@ -1440,7 +1446,7 @@ impl State {
             } else {
                 host(self).map(|b| (b, "its address")).or_else(|e1| {
                     let r = dmabuf(self).map(|b| (b, "a udmabuf"));
-                    if r.is_ok() {
+                    if r.is_ok() && !crate::hang::is_lost() && self.device.loss().is_none() {
                         eprintln!("mtlvk: buffer {id:#x}: address import refused ({e1}); imported as a udmabuf, as are the buffers after it");
                         crate::udmabuf::FIRST.store(true, Relaxed);
                     }
@@ -1512,6 +1518,7 @@ impl State {
     }
 
     fn cps_new(&mut self, id: u64, f: u64, max_total: u32, multiple: bool, stage_input: Option<StageInputDescriptor>) -> Res<(u32, u32, u32)> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         if let Some((_, name)) = self.func_src.get(&f) {
             self.pso_names.insert(id, name.clone());
         }
@@ -1595,6 +1602,7 @@ impl State {
     }
 
     fn tex_new(&mut self, id: u64, r: &mut Rd) -> Res<u64> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         let desc = Self::texdesc(r)?;
         let t = self.indexed(id, desc.pixel_format, desc.usage, |s, i| s.device.new_texture(&desc, i).map_err(err("new_texture")))?;
         if self.log {
@@ -1613,6 +1621,7 @@ impl State {
     /// A texture over a buffer's bytes: an IOSurface plane (the surface's memfd pages, imported as the buffer) or
     /// `newTextureWithDescriptor:offset:bytesPerRow:`.
     fn tex_new_buf(&mut self, id: u64, buf: u64, r: &mut Rd) -> Res<u64> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         let desc = Self::texdesc(r)?;
         let (offset, bpr, iosurface, planar) = (r.u64(), r.u64(), r.u32(), r.u32());
         let b = self.buf(buf)?.clone();
@@ -1726,6 +1735,7 @@ impl State {
 
     /// x86Sim: newTextureViewWithPixelFormat:[textureType:levels:slices:[swizzle:]]
     fn tex_view(&mut self, id: u64, parent: u64, r: &mut Rd) -> Res<u64> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         let (pf, ttype) = (r.u32(), r.u32());
         let (l0, ln, s0, sn) = (r.u64(), r.u64(), r.u64(), r.u64());
         let (has_swizzle, sw) = (r.u32(), r.u32());
@@ -1811,6 +1821,7 @@ impl State {
     }
 
     fn rps_new(&mut self, id: u64, r: &mut Rd) -> Res<()> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         let (vf, ff) = (r.u64(), r.u64());
         let fname = |f: u64| self.func_src.get(&f).map_or("?", |(_, n)| n.as_str()).to_owned();
         let names = if ff == 0 { fname(vf) } else { format!("{}/{}", fname(vf), fname(ff)) };
@@ -1944,6 +1955,7 @@ impl State {
     }
 
     fn tex_replace(&mut self, r: &mut Rd) -> Res<()> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         let id = r.u64();
         let region = Self::region(r);
         let (level, slice) = (r.u32(), r.u32());
@@ -2011,6 +2023,7 @@ impl State {
     }
 
     fn cb_commit(&mut self, queue: u64, id: u64, r: &mut Rd) -> Res<()> {
+        if crate::hang::is_lost() { return Err("device lost".into()); }
         let q = match self.objs.get(&queue) {
             Some(Obj::Queue(q)) => q.clone(),
             _ => return Err(format!("no queue {queue:#x}")),

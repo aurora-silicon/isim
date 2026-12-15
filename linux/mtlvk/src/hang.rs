@@ -81,6 +81,15 @@ struct Flight {
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static FLIGHT: Mutex<BTreeMap<u64, Flight>> = Mutex::new(BTreeMap::new());
 static ON: AtomicBool = AtomicBool::new(false);
+static DEVICE_LOST: AtomicBool = AtomicBool::new(false);
+
+pub fn is_lost() -> bool {
+    DEVICE_LOST.load(Ordering::Relaxed)
+}
+
+pub fn mark_lost() {
+    DEVICE_LOST.store(true, Ordering::Relaxed);
+}
 /// x86Sim (issue #295): each open connection's client (pid, program, the phone's systemd scope), for the hang lines.
 static PEERS: Mutex<BTreeMap<usize, String>> = Mutex::new(BTreeMap::new());
 
@@ -144,6 +153,7 @@ pub fn start(device: Device) {
             std::thread::sleep(Duration::from_millis(500));
             if !loss_logged {
                 if let Some(loss) = device.loss() {
+                    mark_lost();
                     loss_logged = true;
                     // The runtime ends every command buffer the loss reaches DeviceLost. Recreating the device is not
                     // done: every guest Metal object of every phone on this mtlvk lives on it, and metalhostd does
