@@ -1,14 +1,13 @@
 <div align="center">
 
-# x86Sim
+# isim (built on x86Sim)
 
-### Apple's iOS Simulator on Linux. No Mac required.
+### Apple's iOS Simulator natively on Apple Silicon Linux — no JIT, no Mac required.
 
-Run the real iPhone, iPad, Apple TV, Apple Watch and Apple Vision Pro simulators on an ordinary x86-64 Linux PC.
-Build your app, run it, test it, debug it and ship it, without leaving Linux.
+This repository is Aurora Silicon's native `arm64` port built on [x86Sim](https://github.com/x86sim/x86sim) (GPL-3.0-or-later; see [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md)).
+On Apple Silicon Macs running Linux, the iOS simulator runs natively on the CPU with GPU Metal-to-Vulkan (`mtlvk`) and a zero-copy Wayland viewer (`isim-view`).
 
-**isim native:** on Apple-silicon Macs running Linux, the arm64 runtime runs natively, with no JIT
-([docs/NATIVE.md](docs/NATIVE.md), `tools/native/build.sh`).
+See **[docs/NATIVE.md](docs/NATIVE.md)** for the 5-command quick start (`tools/native/isim`, `tools/native/build.sh`). Upstream x86-64 documentation follows below.
 
 [![Latest release](https://img.shields.io/github/v/release/x86sim/x86sim?label=download&color=f59e0b)](https://github.com/x86sim/x86sim/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
