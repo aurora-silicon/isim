@@ -38,6 +38,38 @@
 #include <unistd.h>
 #include <xpc/xpc.h>
 
+// isim: is this the native arm64 port (Darling on an arm64 Linux kernel, no libarm64jit)? Natively "svc #0xfffe" is
+// an ordinary arm64 Linux system call: 178 is gettid there (> 0), and the long-removed query_module under the JIT's
+// x86_64 numbering (-ENOSYS). Probed once, as in simfb / simshim_net.
+static bool shim_native_arm64(void)
+{
+	static int native = -1;
+	if (native < 0) {
+		register long x0 __asm__("x0") = 0;
+		register long x8 __asm__("x8") = 178;
+		__asm__ volatile("svc #0xfffe" : "+r"(x0) : "r"(x8) : "memory");
+		native = x0 > 0;
+	}
+	return native;
+}
+
+// Writes `n` bytes over an image's code or __TEXT constants. The protection changes over whole 16 KiB pages: a native
+// arm64 Linux host (Apple silicon) has 16 KiB pages and refuses a 4 KiB-aligned mprotect with EINVAL, and the dyld
+// shared cache maps its regions (arm64 images their segments) on 16 KiB boundaries, so such a page never leaves a
+// mapping of one protection. The pages stay executable during the write: natively another thread may be running
+// code on them.
+static bool shim_patch_bytes(void* at, const void* bytes, size_t n)
+{
+	const uintptr_t pg = 16384;
+	uintptr_t lo = (uintptr_t) at & ~(pg - 1), hi = ((uintptr_t) at + n + pg - 1) & ~(pg - 1);
+	if (mprotect((void*) lo, hi - lo, PROT_READ | PROT_WRITE | PROT_EXEC) != 0)
+		return false;
+	memcpy(at, bytes, n);
+	mprotect((void*) lo, hi - lo, PROT_READ | PROT_EXEC);
+	sys_icache_invalidate(at, n);
+	return true;
+}
+
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
 	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
@@ -869,6 +901,132 @@ __attribute__((constructor)) static void shim_mtllib_setup(void)
 	_dyld_register_func_for_add_image(shim_mtllib_added);
 }
 
+// isim (native arm64): two patches libarm64jit applied in every process under the JIT (linux/arm64jit/objc.cpp,
+// sim_service_patches). Natively there is no JIT to apply them, so they're made here, in-process, from dyld's
+// add-image callback (the libraries are in the shared cache, whose text is a private mapping). Only natively: under
+// the JIT these images are already patched there. Same switches as the JIT's.
+//
+// 1. Speed 5: -[_BKSHIDUISensorOverseer _connectionLock_connectToRemoteServiceIfNeeded] -> nil. The simulator
+//    backboardd has no UI sensor server, so BoardServices invalidates SpringBoard's connection. If that invalidation
+//    wins the race against -remoteTarget, SpringBoard aborts (brk, "we must have a remote target"). The method is
+//    objc_direct, so it can't be swizzled: its prologue becomes "mov x0, #0; ret", the result it ends up with on a Mac
+//    as well. It is found by its first 9 instructions (one hit per 27.x BackBoardServices), else at the iOS offset;
+//    either way the prologue is checked. X86SIM_A64_UISENSOR=1 leaves it alone.
+// 2. Issue #333: RB::ImageProvider::wait_for_phase()'s GPU deadline (RenderBox.__TEXT,__const {phase2 250, gpu 2000,
+//    cpu 5000} ms) -> 30000 ms. A cold shader compile (Metal through mtlvk) can take longer than 2 s, and then
+//    SwiftUI.ImageRenderer returns a blank image. The table is found through the unique ms->ns deadline sequence that
+//    loads it, and all three values are checked. X86SIM_A64_RB_TIMEOUT_MS=<ms> sets the deadline; 0 leaves it alone.
+static void shim_patch_bks_ui_sensor(const struct mach_header* mh)
+{
+	static const uint32_t sig[] = {0xd102c3ffu, 0xa9075ff8u, 0xa90857f6u, 0xa9094ff4u, 0xa90a7bfdu,
+	                               0x910283fdu, 0xb4000000u, 0xaa0003f3u, 0x91004000u};
+	static const uint32_t mask[] = {~0u, ~0u, ~0u, ~0u, ~0u, ~0u, 0xff00001fu, ~0u, ~0u};
+	const size_t kn = sizeof sig / sizeof sig[0];
+	unsigned long size = 0;
+	const uint32_t* text = (const uint32_t*) getsectiondata((const struct mach_header_64*) mh, "__TEXT", "__text", &size);
+	const uint32_t* hit = NULL;
+	int hits = 0;
+	for (unsigned long i = 0; text && i + kn <= size / 4; i++) {
+		size_t k = 0;
+		while (k < kn && (text[i + k] & mask[k]) == sig[k])
+			k++;
+		if (k == kn) {
+			hit = &text[i];
+			hits++;
+		}
+	}
+	uint32_t* fn = (uint32_t*) (hits == 1 ? hit : (const uint32_t*) ((const char*) mh + 0xb22c));
+	if (fn[0] != 0xd102c3ffu) {  // sub sp, sp, #0xb0
+		fprintf(stderr, "simshim: BKS UI sensor connect: prologue mismatch at %p (%#x, %d matches); not patched\n", (void*) fn, fn[0], hits);
+		return;
+	}
+	const uint32_t nil_ret[2] = {0xd2800000u, 0xd65f03c0u};  // mov x0, #0; ret
+	if (!shim_patch_bytes(fn, nil_ret, sizeof nil_ret))
+		fprintf(stderr, "simshim: BKS UI sensor connect: mprotect %d; not patched\n", errno);
+	else if (getenv("X86SIM_A64_STATS"))
+		fprintf(stderr, "simshim: BKS UI sensor connect -> nil at %p\n", (void*) fn);
+}
+
+static void shim_patch_rb_timeout(const struct mach_header* mh)
+{
+	uint64_t timeout_ms = 30000;
+	const char* e = getenv("X86SIM_A64_RB_TIMEOUT_MS");
+	if (e) {
+		long v = atol(e);
+		if (v <= 0)
+			return;
+		timeout_ms = (uint64_t) v;
+	}
+	unsigned long tsize = 0, ssize = 0;
+	const uint32_t* text = (const uint32_t*) getsectiondata((const struct mach_header_64*) mh, "__TEXT", "__text", &tsize);
+	const uint8_t* seg = getsegmentdata((const struct mach_header_64*) mh, "__TEXT", &ssize);
+	if (!text || !seg || tsize < 48)
+		return;
+	uintptr_t seg_lo = (uintptr_t) seg, seg_hi = seg_lo + ssize;
+	uint64_t* hit = NULL;
+	int hits = 0;
+	for (unsigned long i = 9; i + 3 <= tsize / 4; i++) {
+		const uint32_t* w = &text[i];
+		// mov w8, #0x4240; movk w8, #0xf, lsl #16 (1_000_000 ns/ms); madd x8, x23, x8, x0
+		if (w[0] != 0x52884808u || w[1] != 0x72a001e8u || w[2] != 0x9b0802e8u)
+			continue;
+		// adrp x9, ...; add x9, x9, #uimm (loads &gpu_timeout_ms), 9 and 8 instructions earlier
+		uint32_t adrp = w[-9], add = w[-8];
+		if ((adrp & 0x9f00001fu) != 0x90000009u || (add & 0xffc003ffu) != 0x91000129u)
+			continue;
+		int64_t imm21 = (int64_t) ((((adrp >> 5) & 0x7ffffu) << 2) | ((adrp >> 29) & 3u));
+		int64_t sext = (int64_t) ((uint64_t) imm21 << 43) >> 43;
+		uintptr_t page = ((uintptr_t) &w[-9] & ~(uintptr_t) 0xfff) + (uintptr_t) (sext * 4096);
+		uintptr_t gpu = page + ((add >> 10) & 0xfffu);
+		if ((gpu & 7u) || gpu < seg_lo + 8 || gpu + 16 > seg_hi)
+			continue;
+		const uint64_t* tbl = (const uint64_t*) (gpu - 8);
+		if (tbl[0] != 250 || tbl[1] != 2000 || tbl[2] != 5000)
+			continue;
+		hit = (uint64_t*) gpu;
+		hits++;
+	}
+	if (hits != 1) {
+		fprintf(stderr, "simshim: RenderBox ImageProvider timeout: %d matches; not patched\n", hits);
+		return;
+	}
+	uint64_t v[2] = {timeout_ms, hit[1] > timeout_ms ? hit[1] : timeout_ms};  // gpu, cpu (never lowered)
+	if (!shim_patch_bytes(hit, v, sizeof v))
+		fprintf(stderr, "simshim: RenderBox ImageProvider timeout: mprotect %d; not patched\n", errno);
+	else if (getenv("X86SIM_A64_STATS"))
+		fprintf(stderr, "simshim: RenderBox ImageProvider GPU timeout 2000 -> %llu ms at %p\n", (unsigned long long) timeout_ms, (void*) hit);
+}
+
+static void shim_native_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) slide;
+	static bool bks_done, rb_done;
+	if (bks_done && rb_done)
+		return;
+	Dl_info info;
+	if (!dladdr(mh, &info) || !info.dli_fname)
+		return;
+	const char* n = info.dli_fname;
+	size_t l = strlen(n);
+	const char* bks = "/BackBoardServices.framework/BackBoardServices";
+	const char* rb = "/RenderBox.framework/RenderBox";
+	if (!bks_done && l >= strlen(bks) && !strcmp(n + l - strlen(bks), bks)) {
+		bks_done = true;
+		const char* e = getenv("X86SIM_A64_UISENSOR");
+		if (!e || atoi(e) != 1)
+			shim_patch_bks_ui_sensor(mh);
+	} else if (!rb_done && l >= strlen(rb) && !strcmp(n + l - strlen(rb), rb)) {
+		rb_done = true;
+		shim_patch_rb_timeout(mh);
+	}
+}
+
+__attribute__((constructor)) static void shim_native_setup(void)
+{
+	if (shim_native_arm64())
+		_dyld_register_func_for_add_image(shim_native_added);
+}
+
 // x86Sim: colour attachments read in fragment shaders (framebuffer fetch) in device builds. Every iPhone GPU can read
 // the render target, so a device build may do it without asking (Rive's renderer in a device build always does).
 // The simulator runtime's compiler refuses such a function: MTLCompilerObject::runFragmentPasses passes a flag from
@@ -906,13 +1064,11 @@ static void shim_mtlc_added(const struct mach_header* mh, intptr_t slide)
 		fprintf(stderr, "simshim: MTLCompiler render-target read flag: %d matches, not patched\n", hits);
 		return;
 	}
-	uintptr_t page = (uintptr_t) hit & ~(uintptr_t) 4095;
-	if (mprotect((void*) page, 4096, PROT_READ | PROT_WRITE) != 0) {
+	const uint32_t mov = 0x52800024u;  // mov w4, #1
+	if (!shim_patch_bytes(hit, &mov, 4)) {
 		fprintf(stderr, "simshim: MTLCompiler render-target read flag: mprotect %d\n", errno);
 		return;
 	}
-	*hit = 0x52800024u;  // mov w4, #1
-	mprotect((void*) page, 4096, PROT_READ | PROT_EXEC);
 	// The runtime's code is translated ahead of time, and the translator finds an AOT block to drop only by its first
 	// instruction: invalidate from up to 4 KB before the patch, so the block holding it (it starts after the last
 	// branch before it) is dropped too, not only blocks that start at the patched instruction.
@@ -1174,11 +1330,8 @@ __attribute__((constructor)) static void shim_wb_init(void)
 	uint32_t* insn = (uint32_t*)((uintptr_t)mh + (0x10001a4f4 - 0x100000000));
 	uint32_t* insn2 = (uint32_t*)((uintptr_t)mh + (0x10001a4a0 - 0x100000000));
 	if (*insn != 0x08dffd17u || *insn2 != 0x52800088u) { fprintf(stderr, "simshim: wakeboardd run check not found (%#x %#x)\n", *insn, *insn2); return; }
-	uintptr_t page = (uintptr_t)insn2 & ~(uintptr_t)4095;
-	if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE) != 0) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
-	*insn = 0x52800037u;    // mov w23, #1
-	*insn2 = 0x528000e8u;   // mov w8, #7
-	mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+	const uint32_t run = 0x52800037u, to7 = 0x528000e8u;  // mov w23, #1; mov w8, #7
+	if (!shim_patch_bytes(insn, &run, 4) || !shim_patch_bytes(insn2, &to7, 4)) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
 	sys_icache_invalidate(insn2, 0x60);
 	fprintf(stderr, "simshim: wakeboardd always runs its compositor\n");
 }
@@ -1260,11 +1413,8 @@ __attribute__((constructor)) static void shim_sfb_init(void)
 		fprintf(stderr, "simshim: SurfBoard headset blank not found (%#x %#x): kept\n", *insn, *insn2);
 		return;
 	}
-	uintptr_t page = (uintptr_t)insn2 & ~(uintptr_t)4095;
-	if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE) != 0) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
-	*insn = 0xd65f03c0u;   // ret
-	*insn2 = 0xd65f03c0u;  // ret
-	mprotect((void*)page, 8192, PROT_READ | PROT_EXEC);
+	const uint32_t ret = 0xd65f03c0u;
+	if (!shim_patch_bytes(insn, &ret, 4) || !shim_patch_bytes(insn2, &ret, 4)) { fprintf(stderr, "simshim: mprotect %d\n", errno); return; }
 	sys_icache_invalidate(insn2, 0x848);
 	fprintf(stderr, "simshim: SurfBoard never blanks the headset (simulator display stays on)\n");
 }
