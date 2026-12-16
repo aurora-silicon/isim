@@ -1,8 +1,51 @@
 diff --git a/src/aurora/vulkan/hk_cmd_buffer.c b/src/aurora/vulkan/hk_cmd_buffer.c
-index c4f3c45483a..b0c447f8f37 100644
+index c4f3c45483a..cddcefe1b1a 100644
 --- a/src/aurora/vulkan/hk_cmd_buffer.c
 +++ b/src/aurora/vulkan/hk_cmd_buffer.c
-@@ -5198,4 +5198,15 @@ hk_g17p_graphics_uniform_ranges(
+@@ -5128,4 +5128,42 @@ hk_g17p_graphics_uniform_ranges(
+    if (!sources)
+       sources = ignored_sources;
++   /* Plane shaders always use GPU memory at execution time. No CPU
++    * access to mapped Metal buffers, including for the promoted matrix.
++    * Rebuild these ranges on rebind rather than replaying a stale VA. */
++   if (unlikely(s->info.isim_plane_format)) {
++      const bool fs = s->info.stage == MESA_SHADER_FRAGMENT;
++      const struct hk_addr_range vb = cmd->state.gfx.vb[fs ? 1 : 0];
++      if (!vb.addr || (vb.addr & 3) || vb.range < (fs ? 36 : 28) ||
++          (!fs && !root_ptr))
++         return hk_g17p_graphics_ranges_refused(range_count, 0);
++
++      if (fs) {
++         const struct agx_tilebuffer_layout *tib = &cmd->state.gfx.render.tilebuffer;
++         const unsigned expected = s->info.isim_plane_format == PIPE_FORMAT_B8G8R8A8_UNORM ? 4 : 0;
++         if (agx_tilebuffer_spills(tib) || agx_tilebuffer_offset_B(tib, 0) != expected)
++            return hk_g17p_graphics_ranges_refused(range_count, 0);
++         /* buffer(0).fill.color is a packed half4 at byte 28. */
++         sources[0] = HK_G17P_RANGE_SOURCE_UPLOADED;
++         ranges[0] = (struct agx3_ioto_uniform_range){
++            .start_halfs = 6, .size_halfs = 4, .address = vb.addr + 28,
++         };
++         *range_count = 1;
++      } else {
++         /* u0..3 supply the CProg pointer. u12..19 hold both XY axes.
++          * The CProg supplies u4..9, so never overlap them here. */
++         sources[0] = HK_G17P_RANGE_SOURCE_ATTRIB_BASE;
++         ranges[0] = (struct agx3_ioto_uniform_range){
++            .start_halfs = 0, .size_halfs = 4,
++            .address = root_ptr + hk_root_descriptor_offset(draw.attrib_base),
++         };
++         sources[1] = HK_G17P_RANGE_SOURCE_UPLOADED;
++         ranges[1] = (struct agx3_ioto_uniform_range){
++            .start_halfs = 12, .size_halfs = 8, .address = vb.addr,
++         };
++         *range_count = 2;
++      }
++      return true;
++   }
++
+    /* A range whose source is not recorded below is not re-derivable: the
+     * compact launcher cache must then republish rather than patch it. */
+@@ -5198,4 +5236,15 @@ hk_g17p_graphics_uniform_ranges(
        }
 
 +      /* Vfx promotes its entire matrix from the second bound buffer. Use
@@ -18,7 +61,7 @@ index c4f3c45483a..b0c447f8f37 100644
 +
        /* The compiler's vertex ABI reserves these independent ranges after
         * attribute bases/clamps. Direct draws already upload baseVertex and
-@@ -5338,4 +5349,12 @@ hk_g17p_graphics_uniform_ranges(
+@@ -5338,4 +5387,12 @@ hk_g17p_graphics_uniform_ranges(
           return hk_g17p_graphics_ranges_refused(range_count, count);
 
 +      /* hk_image_view promotes sampled 2D views to arrays for Mesa's
@@ -31,7 +74,7 @@ index c4f3c45483a..b0c447f8f37 100644
 +
        /* On HAL200 compiler bindpoints 0x31/0x35 are the texture and sampler
         * table addresses, at driver qwords +0xc0/+0xe0. Render state carries
-@@ -5353,21 +5372,32 @@ hk_g17p_graphics_uniform_ranges(
+@@ -5353,21 +5410,32 @@ hk_g17p_graphics_uniform_ranges(
        uint64_t pointers_va;
        if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
 -          !memcmp(cached->pointers, pointers, sizeof(pointers))) {
@@ -74,16 +117,16 @@ index c4f3c45483a..b0c447f8f37 100644
              memcpy(cached->published, published, sizeof(published));
              cached->address = pointers_va;
 diff --git a/src/aurora/vulkan/hk_cmd_draw.c b/src/aurora/vulkan/hk_cmd_draw.c
-index c006c2a2635..031f120ad18 100644
+index c006c2a2635..61e8166f392 100644
 --- a/src/aurora/vulkan/hk_cmd_draw.c
 +++ b/src/aurora/vulkan/hk_cmd_draw.c
-@@ -13492,4 +13492,29 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
+@@ -13492,4 +13492,36 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
  }
 
 +/* The Metal export sequence is specialized for opaque, single-sample
 + * RGBA8, using pixel class pair 0. A different layout needs another shader. */
 +static bool
-+isim_link_compatible(bool fragment, bool vfx, const void *key)
++isim_link_compatible(bool fragment, const struct hk_shader_info *info, const void *key)
 +{
 +   if (!fragment) {
 +      const struct hk_fast_link_key_vs *vs = key;
@@ -92,14 +135,21 @@ index c006c2a2635..031f120ad18 100644
 +
 +   const struct hk_fast_link_key_fs *fs = key;
 +   const struct agx_fs_epilog_key *e = &fs->epilog;
++   const unsigned format = info->isim_plane_format ? info->isim_plane_format :
++      info->isim_vfx ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
++   if (info->isim_plane_format && e->rt_formats[1] != PIPE_FORMAT_NONE &&
++       (e->rt_formats[1] != PIPE_FORMAT_R16G16_FLOAT ||
++        (e->remap[1] >= 0 && !(e->preserve_rt & 2) && e->blend.rt[1].colormask)))
++      return false;
 +   const unsigned replace = agx_pack_blend_standard(
 +      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
 +      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
 +   return !fs->prolog.statistics && !fs->prolog.run_zs_tests &&
 +          !fs->prolog.cull_distance_size && !fs->prolog.line_stipple &&
 +          e->nr_samples == 1 && e->api_sample_mask == 1 &&
-+          e->rt_formats[0] == (vfx ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM) &&
-+          e->remap[0] == 0 && !e->preserve_rt && !e->native_spills &&
++          e->rt_formats[0] == format && e->remap[0] == 0 &&
++          !(e->preserve_rt & ~(info->isim_plane_format ? 2u : 0u)) &&
++          !e->native_spills &&
 +          !e->blend.logicop_enable && !e->blend.alpha_to_coverage &&
 +          !e->blend.alpha_to_one && !e->blend.rt[0].advanced_blend &&
 +          e->blend.rt[0].colormask == 0xf && e->blend.rt[0].mode == replace;
@@ -107,12 +157,12 @@ index c006c2a2635..031f120ad18 100644
 +
  static __attribute__((noinline)) struct hk_linked_shader *
  hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
-@@ -13516,4 +13541,13 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
+@@ -13516,4 +13548,13 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
        if (promote_fast)
           hk_shader_fast_link_promote_locked(shader, linked);
 +   } else if (shader->info.isim_monolithic) {
 +      const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
-+      linked = isim_link_compatible(fs, shader->info.isim_vfx, key)
++      linked = isim_link_compatible(fs, &shader->info, key)
 +                  ? hk_fast_link(dev, fs, shader, NULL, NULL, 0) : NULL;
 +      if (linked) {
 +         linked->fs_color_written = fs ? 1 : 0;
@@ -121,7 +171,7 @@ index c006c2a2635..031f120ad18 100644
 +      }
     } else {
        if (shader->info.stage == MESA_SHADER_VERTEX)
-@@ -18773,4 +18807,7 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
+@@ -18773,4 +18814,7 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
        }
 
 +      if (unlikely(sw_vs->info.isim_vfx))
@@ -129,10 +179,21 @@ index c006c2a2635..031f120ad18 100644
 +
        base_changed |= desc->root.draw.attrib_base[slot] != base;
        clamp_changed |= desc->root.draw.attrib_clamps[slot] != clamp;
-@@ -18782,5 +18819,12 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
+@@ -18782,5 +18826,23 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
     }
 
 -   if (stride_changed)
++   /* The plane CProg imports VB0 from the root. Include VB1 as well
++    * so a colour-only rebind invalidates the fragment launch. */
++   if (unlikely(sw_vs->info.isim_plane_format)) {
++      for (unsigned i = 0; i < 2; ++i) {
++         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr) {
++            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
++            stride_changed = true;
++         }
++      }
++   }
++
 +   /* The matrix is read by uniform DMA, outside the attribute table.
 +    * Include its VA in the root identity even when the vertex base and
 +    * clamp did not change. A cached launch would reuse the old matrix. */
@@ -143,15 +204,16 @@ index c006c2a2635..031f120ad18 100644
 +   } else if (stride_changed)
        hk_root_mark_dirty(desc);
     else if (base_changed || clamp_changed)
-@@ -22489,5 +22533,6 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
+@@ -22489,5 +22551,7 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
  {
     return hw_vs && hw_vs == sw_vs && linked_vs && !linked_vs->sw_indexing &&
 -          !hw_vs->b.info.uses_draw_id;
 +          !hw_vs->b.info.uses_draw_id &&
-+          !(hw_vs->info.isim_monolithic && hw_vs->info.vs.attribs_read);
++          !(hw_vs->info.isim_monolithic &&
++            (hw_vs->info.vs.attribs_read || hw_vs->info.isim_plane_format));
  }
 
-@@ -24254,4 +24299,33 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+@@ -24254,4 +24318,33 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
  }
 
 +/* The Metal quad reads one 16-byte XYUV record per vertex, with no
@@ -185,24 +247,29 @@ index c006c2a2635..031f120ad18 100644
 +
  static __attribute__((hot)) void
  hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
-@@ -24266,4 +24340,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+@@ -24266,4 +24359,17 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
        return;
 
 +   const struct hk_api_shader *vs_obj = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
-+   if (unlikely(vs_obj && vs_obj->variants[HK_VS_VARIANT_HW].info.isim_monolithic &&
-+                vs_obj->variants[HK_VS_VARIANT_HW].info.vs.attribs_read) &&
-+       !isim_draw_valid(cmd, &draw_, vs_obj->variants[HK_VS_VARIANT_HW].info.isim_vfx)) {
-+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
-+      return;
++   if (unlikely(vs_obj && vs_obj->variants[HK_VS_VARIANT_HW].info.isim_monolithic)) {
++      const struct hk_shader_info *vs = &vs_obj->variants[HK_VS_VARIANT_HW].info;
++      const struct hk_addr_range *vb = cmd->state.gfx.vb;
++      if ((vs->isim_plane_format &&
++           (!vb[0].addr || !vb[1].addr || ((vb[0].addr | vb[1].addr) & 3) ||
++            vb[0].range < 28 || vb[1].range < 36)) ||
++          (vs->vs.attribs_read && !isim_draw_valid(cmd, &draw_, vs->isim_vfx))) {
++         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++         return;
++      }
 +   }
 +
     /* This draw consumes the dirty state the cached direct draw relies on
      * seeing; it re-arms at the end if it is a plain direct draw. */
 diff --git a/src/aurora/vulkan/hk_shader.c b/src/aurora/vulkan/hk_shader.c
-index 4bb5349c40c..9e513996157 100644
+index 4bb5349c40c..48f1e46f6c0 100644
 --- a/src/aurora/vulkan/hk_shader.c
 +++ b/src/aurora/vulkan/hk_shader.c
-@@ -27462,2 +27462,392 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
+@@ -27462,2 +27462,457 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
     return s;
  }
 +
@@ -211,6 +278,7 @@ index 4bb5349c40c..9e513996157 100644
 +#include "aurora/compiler/agx3_mem_core.h"
 +#include "aurora/compiler/agx3_sr_core.h"
 +#include "aurora/compiler/agx3_isel_core.h"
++#include "aurora/compiler/agx3_tile_core.h"
 +
 +static bool
 +isim_identity(enum agx_isa_encoding enc, const void *text, size_t size)
@@ -301,8 +369,12 @@ index 4bb5349c40c..9e513996157 100644
 + * Hash the owned bytes before creating any executable mapping. */
 +struct isim_shader_set {
 +   const char *fullscreen, *solid, *color, *quad, *texture, *read_surf, *clear, *vfx, *xc;
++   const char *plane, *plane_half, *plane_byte;
 +};
 +static const struct isim_shader_set isim_3b = {
++   .plane = "1b59438c539273ea2fd32980326684f8fa4f5811b1b90898012401ed34e6cf02",
++   .plane_half = "af5d9e341812aee718180d99524bb37a1b3ba847da28eea826d7c737ca021400",
++   .plane_byte = "f54c3fc090f1be374e0449c0fb01c8c028324df381fb93f726e88131f07e1a24",
 +   .vfx = "dba64ff43645efde8acf7bce3bf92d9881e6e37d31574fd35723b1b0d9dccc7d",
 +   .xc = "3d3e7709f9955123a0d171ac68fc488932b44ca8adde5bf8a7f45faa924e4f89",
 +   .fullscreen = "17310447214ca26bcddf0a7f0ab6cc16eaf5e7d968d57ba2e85ea67875c56426",
@@ -314,6 +386,9 @@ index 4bb5349c40c..9e513996157 100644
 +   .clear = "29004fe06ce534f84d2e25aa65f2bdf3542cdd420b351a7a6f33f7786cc4bb18",
 +};
 +static const struct isim_shader_set isim_3c = {
++   .plane = "729eaa5c17a7faad6fbc8915481761815d23c9f98e52535e87a602b2e49f5e10",
++   .plane_half = "b59b9ca308db70c9d351f4531dc5cae36e99053b79e346a75f252e86c56256f9",
++   .plane_byte = "e159c5eb63af56e1852deecba6003c6c6c823b1c35259421dd744434710d24cb",
 +   .vfx = "db54d21a900e2e919ed588ad685621e95de901fe77e9e365e0a4b66c276a494d",
 +   .xc = "d90407c40429b7c99aefde3f48e8990f7947c369a855cabb1a80ff669cb7f389",
 +   .fullscreen = "bfaac27540feec69f8e9747cc57327aaf0416203ee0a322a8c0cdf4ba448bdbd",
@@ -342,7 +417,7 @@ index 4bb5349c40c..9e513996157 100644
 +   };
 +}
 +
-+enum isim_render_pair { ISIM_FULLSCREEN, ISIM_QUAD, ISIM_VFX, ISIM_READ_CLEAR };
++enum isim_render_pair { ISIM_FULLSCREEN, ISIM_QUAD, ISIM_VFX, ISIM_READ_CLEAR, ISIM_PLANE_HALF, ISIM_PLANE_BYTE };
 +
 +static VkResult
 +isim_render_stage(struct hk_device *dev, struct hk_shader *s,
@@ -351,10 +426,13 @@ index 4bb5349c40c..9e513996157 100644
 +{
 +   const bool quad = pair == ISIM_QUAD;
 +   const bool vfx = pair == ISIM_VFX;
++   const bool plane = pair == ISIM_PLANE_HALF || pair == ISIM_PLANE_BYTE;
 +   const bool m5 = dev->dev.chip == AGX_CHIP_G17S;
 +   const bool fs = stage == MESA_SHADER_FRAGMENT;
 +   const struct isim_shader_set *set = m5 ? &isim_3c : &isim_3b;
 +   const char *hash = pair == ISIM_READ_CLEAR ? (fs ? set->clear : set->read_surf)
++                      : plane ? (!fs ? set->plane :
++                                 pair == ISIM_PLANE_HALF ? set->plane_half : set->plane_byte)
 +                      : vfx ? (fs ? set->xc : set->vfx)
 +                      : quad ? (fs ? set->texture : set->quad)
 +                             : (fs ? set->solid : set->fullscreen);
@@ -376,6 +454,22 @@ index 4bb5349c40c..9e513996157 100644
 +   if (!color && strcmp(hex, hash))
 +      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
 +
++   if (fs && pair == ISIM_PLANE_BYTE) {
++      /* The Metal pipeline places BGRA8 at byte zero. Borealis sorts
++       * by alignment, so its masked RG16F occupies the first four bytes.
++       * Relocate only the audited LSTCOL and keep its payload and mask. */
++      const enum agx_isa_encoding enc = agx_chip_isa_encoding(dev->dev.chip);
++      const unsigned off = m5 ? 36 : 32;
++      uint8_t op[AGX3_TILE_MAX_LENGTH], len;
++      uint8_t *store = (uint8_t *)s->b.binary + off;
++      if (!agx3_tile_store(enc, 0, AGX3_TILE_W8, 15, 0, AGX3_TILE_SAMPLE_1X,
++                           0, op, &len) ||
++          len != size - off - 10 || memcmp(store, op, len) ||
++          !agx3_tile_store(enc, 0, AGX3_TILE_W8, 15, 4, AGX3_TILE_SAMPLE_1X,
++                           0, op, &len) || len != size - off - 10)
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      memcpy(store, op, len);
++   }
 +   if (vfx && !fs) {
 +      /* The audited vertex program begins by reading vertex_id into r0.
 +       * Bound its unchecked 48-byte fetch even on GPU-written indices.
@@ -410,16 +504,28 @@ index 4bb5349c40c..9e513996157 100644
 +      .agx3_staging_halfs = vfx ? (fs ? 0 : 32) : quad ? (fs ? 4 : 12) : (fs ? 0 : 8),
 +      .agx3_root_uniform_usage_valid = true,
 +   };
++   if (plane) {
++      s->info.isim_plane_format = pair == ISIM_PLANE_HALF
++         ? PIPE_FORMAT_R16G16B16A16_FLOAT : PIPE_FORMAT_B8G8R8A8_UNORM;
++      s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
++      s->info.reads_external_memory = true;
++      s->b.info.push_count = fs ? 12 : 20;
++   }
 +   if (fs) {
 +      s->info.fs.g17p_samples = 1;
 +      s->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
 +      s->info.fs.epilog_key.loc_written = 1;
-+      s->info.fs.colour_unit_range = !color && !quad && !vfx;
++      s->info.fs.colour_unit_range = !color && !quad && !vfx && !plane;
 +      s->b.info.outputs = BITFIELD64_BIT(FRAG_RESULT_DATA0);
 +      s->b.info.color_rts_written = 1;
 +      s->b.info.agx3_colour_link.colour_classes = 1;
 +      s->info.agx3_root_uniform = AGX_ABI_FUNI_ROOT;
-+      if (vfx) {
++      if (plane) {
++         /* Both pipelines leave the coverage attachment untouched. Keep
++          * fragments writing that attachment visible through a later plane. */
++         s->b.info.reads_tib = true;
++         s->b.info.early_fragment_tests = true;
++      } else if (vfx) {
 +         s->b.info.varyings.fs = (struct agx_varyings_fs){
 +            .nr_cf = 4, .nr_bindings = 1,
 +            .bindings = {{.slot = VARYING_SLOT_VAR0, .count = 4, .smooth = true}},
@@ -453,7 +559,29 @@ index 4bb5349c40c..9e513996157 100644
 +      s->b.info.outputs = VARYING_BIT_POS;
 +      struct agx_unlinked_uvs_layout *uvs = &s->info.uvs;
 +      uvs->components[VARYING_SLOT_POS] = 4;
-+      if (vfx) {
++      if (plane) {
++         /* The 52-byte constant program imports the buffer address via
++          * TPS halves 8..11, loads translation and depth at byte 16 and
++          * exports tx, ty and depth * 2^-32 to uniform halves 4..9.
++          * Keep the complete, hashed 64-byte prefix with its padding. */
++         struct agx_shader_info *i = &s->b.info;
++         const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {0xf};
++         if ((!m5 && !agx_dev_native_graphics_preamble(&dev->dev)) ||
++             !agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
++            return VK_ERROR_FEATURE_NOT_PRESENT;
++         i->has_preamble = true;
++         i->preamble_size = 52;
++         i->main_offset = 64;
++         i->main_size = size - 64;
++         i->nr_preamble_gprs = 8;
++         i->agx3_preamble_staging_known = true;
++         i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = true;
++         i->preamble_scratch_size = i->agx3_preamble_inputs.storage_bytes;
++         if (!hk_g17p_native_cprog_qualified(i))
++            return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++         s->info.agx3_root_uniform = 20;
++         s->info.agx3_uses_root = true;
++      } else if (vfx) {
 +         s->info.agx3_root_uniform = 40;
 +         s->info.vs.attribs_read = 1;
 +         BITSET_SET_RANGE(s->info.vs.attrib_components_read, 0, 3);
@@ -486,7 +614,7 @@ index 4bb5349c40c..9e513996157 100644
 +         cfg.output_count_1 = cfg.output_count_2 = uvs->size;
 +      }
 +      struct hk_agx3_g17p_vertex_compile_info info;
-+      hk_g17p_vertex_compile_info_init(s, false, &info);
++      hk_g17p_vertex_compile_info_init(s, plane, &info);
 +      if (!hk_agx3_g17p_vertex_program_info(dev->dev.chip, &info,
 +                                             &s->agx3_vdm_state_update))
 +         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
@@ -517,7 +645,11 @@ index 4bb5349c40c..9e513996157 100644
 +
 +   /* Select a single candidate pair. Both stage hashes must then match it. */
 +   enum isim_render_pair pair;
-+   if (vs_size == (m5 ? 256 : 254) && fs_size == (m5 ? 100 : 94))
++   if (vs_size == (m5 ? 186 : 188) && fs_size == 48)
++      pair = ISIM_PLANE_HALF;
++   else if (vs_size == (m5 ? 186 : 188) && fs_size == (m5 ? 60 : 54))
++      pair = ISIM_PLANE_BYTE;
++   else if (vs_size == (m5 ? 256 : 254) && fs_size == (m5 ? 100 : 94))
 +      pair = ISIM_VFX;
 +   else if (vs_size == (m5 ? 130 : 128) && fs_size == (m5 ? 162 : 148))
 +      pair = ISIM_QUAD;
@@ -596,15 +728,16 @@ index 4bb5349c40c..9e513996157 100644
 +   }
 +}
 diff --git a/src/aurora/vulkan/hk_shader.h b/src/aurora/vulkan/hk_shader.h
-index f58b86a67bb..7dcddf54286 100644
+index f58b86a67bb..79189471b53 100644
 --- a/src/aurora/vulkan/hk_shader.h
 +++ b/src/aurora/vulkan/hk_shader.h
-@@ -277,4 +277,7 @@ struct hk_shader_info {
+@@ -277,4 +277,8 @@ struct hk_shader_info {
     /* HK_ROOT_READS_* classes of root bytes the shader may read. */
     uint8_t agx3_root_reads;
 +   /* Private test ICD: complete Metal program, with its own ID fetch or
 +    * pixel export. Do not splice Mesa prologs or epilogs into its text. */
 +   bool isim_monolithic, isim_vfx;
++   uint8_t isim_plane_format; /* PIPE_FORMAT_NONE or audited RT0 format */
     /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
      * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
 diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c

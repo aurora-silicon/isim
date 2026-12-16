@@ -325,6 +325,20 @@ fn exit_with(what: &str, r: Result<(), String>) -> ! {
 }
 
 fn main() {
+    #[cfg(feature = "native-agx")]
+    {
+        Device::require_native_agx();
+        eprintln!("mtlvk: native AGX only, translation disabled");
+        if std::env::var_os("ISIM_AGX_ICD").is_none() {
+            eprintln!("mtlvk: native AGX requires ISIM_AGX_ICD");
+            quit(2);
+        }
+    }
+    #[cfg(not(feature = "native-agx"))]
+    if std::env::vars_os().any(|(key, _)| key.as_bytes().starts_with(b"ISIM_AGX_")) {
+        eprintln!("mtlvk: native AGX requested from a build without --features native-agx");
+        quit(2);
+    }
     startup::init();
     tune_malloc();
     // x86Sim Speed 7: SIGUSR1 -> per-connection object counts on stderr (next request)

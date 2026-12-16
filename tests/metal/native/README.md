@@ -1,20 +1,33 @@
 # Apple-compiled shaders through Borealis
 
-This is a private test overlay. Two single-sample, unblended iOS 27.3
-(24C64) pipelines can bypass SPIR-V in `mtlvk`. Home's `Vfx/Xc` uses indexed
-vertices, a transform and BGRA8. QuartzCore's
-`read_surf_vert/attachment_clear_frag_lpf` clears RGBA8. Other descriptors
-use metal2vulkan. The standalone compute, solid, push-color and textured
-quad probes exercise additional bindings outside the simulator.
+This private overlay builds a separate **native-only** `mtlvk`. It stops on
+the first unimplemented Metal pipeline or refused draw. A missing, mismatched
+or rejected shader cannot trigger a cached translation or a skipped draw.
+The regular build refuses `ISIM_AGX_*` settings. Build the native feature only
+in the patched checkout.
 
-The runtime matches both library digests, functions and the complete
-descriptor. It tries the primary pipeline before committing to the native
-path. Missing sidecars and refused imports fall back to translation.
-The private driver checks the exact paired machine code for the GPU family
-and provides the corresponding uniform, interpolation and attachment layout.
-It bounds Vfx's indexed vertex fetch with an integer select after the vertex
-ID read. The loader reads the matrix from the GPU buffer at draw time.
-The Gen9 quad uses a single-slice 2D texture descriptor for Metal sampling.
+The iOS 27.3 (24C64) Home boot-and-drag capture has 53 render pipelines and
+one compute pipeline. All 54 compiled offline for G15S, G16G, G17P and G17S.
+Three captured pairs currently have runtime imports. A native-only boot on
+G15S created `Vfx/Xc` and stopped at `VfxXg/Xgc` before Home. A longer session
+or other apps may create additional pipelines.
+
+| Native wire test | What the pixel check exercises |
+| --- | --- |
+| Home `Vfx/Xc` | Indexed vertices, half color and a separately rebound transform |
+| RenderBox `plane__vertex/fca16feba4` | BGRA8, masked RG16Float and Stencil8 |
+| RenderBox `plane__vertex/fca15dheba4` | RGBA16Float, masked RG16Float and Stencil8 |
+| QuartzCore `read_surf_vert/attachment_clear_frag_lpf` | RGBA8 scissored clear, separate from the Home capture |
+
+The native loader checks both library digests, function names and the
+complete descriptor. Borealis checks the pair of GPU programs and their
+device family. It bounds the indexed Vfx fetch and loads its matrix from
+the bound GPU buffer at draw time. The plane vertex shader uses Apple's
+constant program. The two stages read separate Metal buffer slots, even
+when they share an allocation. The BGRA8 shader needs a relocated tile
+store because Borealis orders the two attachments by alignment. The driver
+checks the actual layout before each launch. Both plane tests verify the
+masked target still contains its original clear color.
 
 ## Prepare the two builds
 
@@ -25,58 +38,70 @@ Use disposable checkouts. Set `src` to the absolute path of this directory.
 * From the simulator root, run
   `git -C external/metal2vulkan apply "$src/runtime.patch"` at submodule
   `0202d33c69822429e8a249cc6ff04270309cca0c`. Build
-  `cargo build --locked --release --bin mtlvk --bin shaderprobe` in
+  `cargo build --locked --release --features native-agx --bin mtlvk --bin shaderprobe` in
   `linux/mtlvk` for arm64. Only the simulator path needs the runtime patch.
 
-## Generate local sidecars
+## Compile a local capture
 
-In a private scratch directory, set `RT` to the runtime root.
-For Home, first boot a Metal device with the new `mtlvk` and
-`MTLVK_SAVE_VFX` set to an empty, absolute private directory. This saves
-the two original, separate libraries when Home requests the pipeline.
-Copy them into `inputs/` on the x86_64 Linux build host. Keep all
-libraries, extracted code and binary exports local.
+Set `MTLVK_CAPTURE_PIPELINES` to a fresh, private, absolute directory when
+collecting the inputs. Each pipeline gets a hex ID, one library per stage,
+a text descriptor and, for graphics, a state file. Capture happens before
+pipeline creation. A native-only run can only collect through its first
+refusal. Use an existing complete capture for the workload. Check for any
+capture errors in the log. Keep inputs and generated binaries local.
 
-Use the launcher with Darling and the optional Metal tools. Choose
-`g15s` for M3 Pro, `g16g` for M4, `g17p` for Neo or `g17s` for M5 Pro.
+On the x86_64 Linux build host use the launcher with Darling and the
+optional Metal tools. Choose `g15s` for M3 Pro, `g16g` for M4, `g17p` for
+Neo or `g17s` for M5 Pro. `RT` points to the simulator runtime root.
 
 ```sh
 x86sim dev setup metal --native
-chip=g16g
+chip=g15s
 ca="$RT/System/Library/Frameworks/QuartzCore.framework/default.metallib"
-python3 "$src/vfx.py" inputs vfx.metallib
-python3 "$src/sidecar.py" "$chip" vfx.metallib "$src/vfx.mtlp-json" vfx
 python3 "$src/sidecar.py" "$chip" "$ca" "$src/readclear.mtlp-json" readclear
+python3 "$src/batch.py" "$chip" capture compiled --runtime
 ```
 
-`vfx.py` verifies and links the AIR from both libraries. The compiler uses
-vertex binding 0 for the packed stream. The runtime maps Metal slots 1 and
-2 to the stream and matrix. `sidecar.py` runs `applegpu-nt` for one pipeline,
-checks the Mach-O sections and entry points, and writes stages and a manifest
-into a new directory. Use `--metadata` to keep the raw per-stage metadata.
-A shader requiring a nontrivial constant program is rejected.
+The last command exits nonzero if even one captured pipeline cannot
+be exported. For this capture it retains the three test pairs and lists
+51 unavailable IDs in `compiled/report.json`. Without `--runtime` the
+command only compiles and inspects. Use a new output path for each run.
+
+The report records library digests, entry sizes, constant-program inputs,
+uniform ranges, texture and sampler masks. Buffer offsets are bytes.
+Uniform positions and lengths count 16-bit halves. The per-stage `.text`
+preserves callable code at its original offsets. In particular, `Xgc` has
+a helper between the constant program and main. Concatenating just
+`.pre` and `.agx` would lose it. The metadata decoder does not authorize
+execution. Run `python3 -B -m unittest discover` in this directory
+for the synthetic metadata tests.
 
 ## Run on arm64 Linux
 
-Place the output directories, inputs, driver and executables together in
-scratch. Use only this ICD, without layers or a system install. Use the
-same chip and runtime as above.
+In a private scratch directory place the executables, the matching
+driver, the exported `compiled/<chip>-*` pairs and `compiled/inputs`
+directory. Place the clear stages beside the pairs as
+`<chip>-clear.vertex.agx` and `<chip>-clear.fragment.agx`. Set `chip`
+and `ca` as above. Do not install this driver system-wide.
 
 ```sh
 echo '{"file_format_version":"1.0.0","ICD":{"library_path":"./libvulkan_aurora.so","api_version":"1.4.0"}}' > overlay.json
 export VK_DRIVER_FILES="$PWD/overlay.json" VK_LOADER_LAYERS_DISABLE='~all~'
 export ISIM_AGX_ICD="$PWD/libvulkan_aurora.so" ISIM_MTLVK_BIN="$PWD/mtlvk"
-export ISIM_AGX_VFX="$PWD/vfx/$chip" ISIM_AGX_READCLEAR="$PWD/readclear/$chip"
+export ISIM_AGX_PREFIX="$PWD/$chip" MESA_SHADER_CACHE_DISABLE=true
+export MTLVK_CACHE_ROOT="$PWD/cache" MTLVK_FAILED_DIR="$PWD/failed"
 MTLVK_TEST_VFX="$PWD/inputs" ./mtlvk selftest
 MTLVK_TEST_READCLEAR="$ca" ./mtlvk selftest
+MTLVK_TEST_PLANE="$PWD/inputs" ./mtlvk selftest
+MTLVK_TEST_PLANE="$PWD/inputs" MTLVK_PLANE_HALF=1 ./mtlvk selftest
 ```
 
-Check for `direct AGX`, `lowered 0` and 4,096 correct pixels per test.
-Repeat with the relevant prefix unset to check translation. Boot with
-`tools/native/build.sh boot` from the simulator root in the same environment.
-Look for `direct AGX Vfx/Xc` in the mtlvk log. A native hit applies only to
-that pipeline. Blending, specialization, different attachments and other
-shader pairs still take the regular path.
+Check for `direct AGX`, zero lowerings, and 4,096 correct pixels per
+test. Repeat the Vfx test with the prefix set to a missing path. It
+must exit nonzero and print `native AGX required`. Run
+`tools/native/build.sh boot` from the simulator root with the same
+absolute environment paths. Check the native log and shut down the
+isolated device if the host refuses a pipeline.
 
 ## Standalone probes
 

@@ -1286,6 +1286,11 @@ impl State {
                         w.i32(0).u32(tew).u32(max).u32(stat);
                     }
                     Err(e) => {
+                        if cfg!(feature = "native-agx") {
+                            let name = self.pso_names.get(&id).map_or("?", String::as_str);
+                            eprintln!("mtlvk: native AGX required, CPS_NEW {id:#x} {name} failed: {e}");
+                            crate::quit(1);
+                        }
                         eprintln!("mtlvk: CPS_NEW {id:#x}: {e} (its dispatches are skipped)");
                         self.objs.insert(id, Obj::PsoFailed);
                         let max = if max_total == 0 { 1024 } else { max_total.min(1024) };
@@ -1314,6 +1319,11 @@ impl State {
                         w.i32(0).u32(0);
                     }
                     Err(e) => {
+                        if cfg!(feature = "native-agx") {
+                            let name = self.pso_names.get(&id).map_or("?", String::as_str);
+                            eprintln!("mtlvk: native AGX required, RPS_NEW {id:#x} {name} failed: {e}");
+                            crate::quit(1);
+                        }
                         eprintln!("mtlvk: RPS_NEW {id:#x}: {e} (its draws are skipped)");
                         self.objs.insert(id, Obj::RpsFailed);
                         w.i32(0).u32(0);
@@ -1521,6 +1531,12 @@ impl State {
         if crate::hang::is_lost() { return Err("device lost".into()); }
         if let Some((_, name)) = self.func_src.get(&f) {
             self.pso_names.insert(id, name.clone());
+        }
+        if let Some(dir) = std::env::var_os("MTLVK_CAPTURE_PIPELINES") {
+            let header = format!("compute {max_total} multiple {multiple} stage_input {stage_input:?} constants {:?}\n", self.func(f)?.constants);
+            if let Err(e) = self.capture_pipeline(&dir, id, &[("compute", f)], header, None) {
+                eprintln!("mtlvk: capture compute {id:#x}: {e}");
+            }
         }
         let f = self.func(f)?;
         let mut desc = ComputePipelineDescriptor::new(StageSource::Function(f.clone()));
@@ -1804,6 +1820,28 @@ impl State {
         Ok(desc)
     }
 
+    // Private offline compiler inputs. Publish the descriptor last, so readers
+    // never mistake a partial capture for a complete one. No guest paths.
+    fn capture_pipeline(&self, dir: &std::ffi::OsStr, id: u64, funcs: &[(&str, u64)], mut text: String, state: Option<String>) -> Res<()> {
+        let dir = std::path::Path::new(dir);
+        let key = ((self.conn as u128) << 64) | u128::from(id);
+        let save = |suffix: &str, bytes: &[u8]| -> Res<()> {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = dir.join(format!("{key:x}{suffix}"));
+            std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)
+                .and_then(|mut f| f.write_all(bytes)).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        for &(stage, func) in funcs {
+            if func == 0 { continue; }
+            let (lib, name) = self.func_src.get(&func).ok_or_else(|| format!("missing function {func:#x}"))?;
+            let bytes = self.lib_bytes.get(lib).ok_or_else(|| format!("missing library {lib:#x}"))?;
+            save(&format!("-{stage}.metallib"), bytes)?;
+            text.push_str(&format!("{stage}: {name}\n"));
+        }
+        if let Some(data) = state { save(".state", data.as_bytes())?; }
+        save(".txt", text.as_bytes())
+    }
+
     /// x86Sim: write a refused pipeline's libraries and descriptor to var/metal/failed/<id>-*.
     fn dump_failed(&self, id: u64, funcs: &[(&str, u64)], text: &str) {
         let dir = std::env::var("MTLVK_FAILED_DIR").unwrap_or_else(|_| "var/metal/failed".into());
@@ -1898,6 +1936,13 @@ impl State {
         }
         if r.short {
             return Err("truncated RPS_NEW".into());
+        }
+        if let Some(dir) = std::env::var_os("MTLVK_CAPTURE_PIPELINES") {
+            let header = format!("colors {formats:?} depth {df} stencil {sf} samples {samples} topo {topo} vd {has_vd} layouts {nl} attrs {na} a2c {a2c} a2o {a2o} raster {raster}\n");
+            let state = format!("{:?}\n{:?}\n{:?}\n{:?}\n", desc.color_attachments, desc.vertex_descriptor, self.func(vf)?.constants, self.func(ff).ok().map(|f| &f.constants));
+            if let Err(e) = self.capture_pipeline(&dir, id, &[("vert", vf), ("frag", ff)], header, Some(state)) {
+                eprintln!("mtlvk: capture render {id:#x}: {e}");
+            }
         }
         let t0 = std::time::Instant::now();
         let p = match self.device.new_render_pipeline_state(&desc, sampler_ids) {
@@ -2673,6 +2718,10 @@ impl State {
         }
         if let Err(e) = r {
             static SEEN: std::sync::Mutex<Option<std::collections::HashMap<String, u32>>> = std::sync::Mutex::new(None);
+            if cfg!(feature = "native-agx") {
+                eprintln!("mtlvk: native AGX draw refused: {e}");
+                crate::quit(1);
+            }
             let msg = e.to_string();
             let mut g = SEEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let n = g.get_or_insert_with(Default::default).entry(msg.clone()).or_insert(0);
@@ -2707,6 +2756,10 @@ impl State {
                     CUR_PSO.with(|c| *c.borrow_mut() = name.to_string());
                 }
                 self.skip_draws.set(failed || SKIP_PASS.with(|c| c.get()) || skip_named || skip_pso);
+                if cfg!(feature = "native-agx") && self.skip_draws.get() {
+                    eprintln!("mtlvk: native AGX requires every draw, would skip {name}");
+                    crate::quit(1);
+                }
                 if !failed {
                     enc.set_render_pipeline_state(self.rps(id)?).map_err(e)?;
                 }
@@ -3259,18 +3312,21 @@ pub fn selftest(device: &Device) -> Res<()> {
     let (reg, _, _, _, nl) = (r.u64(), r.u64(), r.u64(), r.u32(), r.u32());
     println!("hello: registryID {reg:#x} name {}", String::from_utf8_lossy(r.bytes(nl as usize)));
 
+    let plane = std::env::var_os("MTLVK_TEST_PLANE").map(std::path::PathBuf::from);
+    let half = plane.is_some() && std::env::var_os("MTLVK_PLANE_HALF").is_some();
+    let bpp = if half { 8usize } else { 4 };
     // the app's buffer: a memfd mapped here (as metalhostd maps it), handed over by fd
-    const LEN: usize = 64 * 64 * 4;
+    let len = 64 * 64 * bpp;
     // SAFETY: plain syscalls.
     let memfd = unsafe { libc::memfd_create(c"selftest".as_ptr(), 0) };
-    unsafe { libc::ftruncate(memfd, (2 * LEN) as i64) };
-    let app = unsafe { libc::mmap(std::ptr::null_mut(), 2 * LEN, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
-    let app = unsafe { std::slice::from_raw_parts_mut(app, 2 * LEN) };
-    for (i, b) in app[..LEN].iter_mut().enumerate() {
+    unsafe { libc::ftruncate(memfd, (2 * len) as i64) };
+    let app = unsafe { libc::mmap(std::ptr::null_mut(), 2 * len, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
+    let app = unsafe { std::slice::from_raw_parts_mut(app, 2 * len) };
+    for (i, b) in app[..len].iter_mut().enumerate() {
         *b = (i % 251) as u8;
     }
     let mut w = Wr::default();
-    w.u64(1).u64((2 * LEN) as u64).u64(0).u64(0).u32(1).u32(1);
+    w.u64(1).u64((2 * len) as u64).u64(0).u64(0).u32(1).u32(1);
     let rep = s.handle(BUF_NEW, &w.0, Some(unsafe { OwnedFd::from_raw_fd(libc::dup(memfd)) })).unwrap();
     let mut r = Rd::new(&rep);
     let (st, copied) = (r.u32() as i32, r.u32());
@@ -3279,13 +3335,22 @@ pub fn selftest(device: &Device) -> Res<()> {
         return Err("BUF_NEW failed".into());
     }
     let vfx = std::env::var_os("MTLVK_TEST_VFX").map(std::path::PathBuf::from);
-    let format = if vfx.is_some() { 80 } else { 70 };
-    // texture 64x64 BGRA8 or RGBA8, private, render target
-    let mut w = Wr::default();
-    w.u64(2).u32(2).u32(format).u64(64).u64(64).u64(1).u32(1).u32(1).u64(1).u64(0x20).u64(0x4 | 0x1).u32(0x05040302).u32(1);
-    let rep = s.handle(TEX_NEW, &w.0, None).unwrap();
-    if rep[0] != 0 {
-        return Err("TEX_NEW failed".into());
+    if plane.is_some() && vfx.is_some() {
+        return Err("choose either MTLVK_TEST_PLANE or MTLVK_TEST_VFX".into());
+    }
+    let split = vfx.is_some() || plane.is_some();
+    let format = if half { 115 } else if split { 80 } else { 70 };
+    let stencil = if plane.is_some() { 253 } else { 0 };
+    // texture 64x64 BGRA8, RGBA8 or RGBA16Float, private, render target
+    for (id, pf) in [(2, format), (5, 65), (6, stencil)] {
+        if id != 2 && plane.is_none() {
+            continue;
+        }
+        let mut w = Wr::default();
+        w.u64(id).u32(2).u32(pf).u64(64).u64(64).u64(1).u32(1).u32(1).u64(1).u64(0x20).u64(0x4 | 0x1).u32(0x05040302).u32(1);
+        if s.handle(TEX_NEW, &w.0, None).unwrap()[0] != 0 {
+            return Err(format!("TEX_NEW failed: format {pf}"));
+        }
     }
     let mut w = Wr::default();
     w.u64(3);
@@ -3298,20 +3363,24 @@ pub fn selftest(device: &Device) -> Res<()> {
     // half's first 16 bytes over its last 16 bytes, signal event 4 = 7
     let mut pass = Wr::default();
     for i in 0..MAX_COLOR {
-        pass.u64(if i == 0 { 2 } else { 0 }).u32(0).u32(0).u32(0).u32(2).u32(1).u32(0);
+        let id = if i == 0 { 2 } else if i == 1 && plane.is_some() { 5 } else { 0 };
+        pass.u64(id).u32(0).u32(0).u32(0).u32(2).u32(1).u32(0);
         pass.f64(0.25).f64(0.5).f64(0.75).f64(1.0).u64(0).u32(0).u32(0);
     }
-    for _ in 0..2 {
-        pass.u64(0).u32(0).u32(0).u32(0).u32(0).u32(0).u32(0).f64(0.0).f64(0.0).f64(0.0).f64(0.0).u64(0).u32(0).u32(0);
+    for id in [0, if plane.is_some() { 6 } else { 0 }] {
+        pass.u64(id).u32(0).u32(0).u32(0).u32(2).u32(1).u32(0).f64(0.0).f64(0.0).f64(0.0).f64(0.0).u64(0).u32(0).u32(0);
     }
     pass.u64(64).u64(64).u64(0).u64(1);
     let mut cmds = Wr::default();
     cmds.u32(C_RENDER_PASS).u32(pass.0.len() as u32).bytes(&pass.0);
-    // Optional QuartzCore draw through the same wire path. Keep a border of the original clear.
+    // Optional captured draw through the same wire path. Keep a border of the original clear.
     let readclear = std::env::var_os("MTLVK_TEST_READCLEAR");
     let mut count = 4;
-    if readclear.is_some() || vfx.is_some() {
-        let sources = if let Some(dir) = &vfx {
+    if readclear.is_some() || split {
+        let sources = if let Some(dir) = &plane {
+            let fragment = if half { "fca15dheba4" } else { "fca16feba4" };
+            [("plane__vertex", dir.join("plane__vertex.metallib")), (fragment, dir.join(format!("{fragment}.metallib")))]
+        } else if let Some(dir) = &vfx {
             [("Vfx", dir.join("Vfx.metallib")), ("Xc", dir.join("Xc.metallib"))]
         } else {
             let path = std::path::PathBuf::from(readclear.unwrap());
@@ -3319,22 +3388,26 @@ pub fn selftest(device: &Device) -> Res<()> {
         };
         for (i, (name, path)) in sources.iter().enumerate() {
             let id = 100 + i as u64;
-            let lib = std::fs::read(path).map_err(err("read QuartzCore metallib"))?;
+            let lib = std::fs::read(path).map_err(err("read captured metallib"))?;
             let mut w = Wr::default();
             w.u64(id).u64(lib.len() as u64).bytes(&lib);
             if s.handle(LIB_NEW, &w.0, None).unwrap()[..4] != [0; 4] {
-                return Err("QuartzCore LIB_NEW failed".into());
+                return Err("captured LIB_NEW failed".into());
             }
             let mut w = Wr::default();
             w.u64(id + 2).u64(id).u32(name.len() as u32).u32(0).bytes(name.as_bytes());
             if s.handle(FUNC_NEW, &w.0, None).unwrap()[..4] != [0; 4] {
-                return Err(format!("QuartzCore FUNC_NEW {name}"));
+                return Err(format!("captured FUNC_NEW {name}"));
             }
         }
         let mut w = Wr::default();
         w.u64(104).u64(102).u64(103);
-        w.u32(format).u32(0).u32(1).u32(0).u32(0).u32(1).u32(0).u32(0).u32(15).u32(0).bytes(&[0; 7 * 40]);
-        w.u32(0).u32(0).u32(1).u32(0).u32(0).u32(1).u32(0);
+        // RenderBox keeps RG16Float in slot 1 but masks all its writes.
+        for (pf, mask) in [(format, 15), (if plane.is_some() { 65 } else { 0 }, 0)] {
+            w.u32(pf).u32(0).u32(1).u32(0).u32(0).u32(1).u32(0).u32(0).u32(mask).u32(0);
+        }
+        w.bytes(&[0; 6 * 40]);
+        w.u32(0).u32(stencil).u32(1).u32(0).u32(0).u32(1).u32(0);
         if vfx.is_some() {
             w.u32(1).u32(1).u32(4).u32(1).u32(48).u32(1).u32(1);
             for (i, (fmt, off)) in [(31, 0), (29, 16), (29, 24), (27, 32)].into_iter().enumerate() {
@@ -3348,7 +3421,34 @@ pub fn selftest(device: &Device) -> Res<()> {
         cmds.u32(C_RE_PIPELINE).u32(8).u64(104);
         cmds.u32(C_RE_SCISSOR).u32(32).u64(8).u64(8).u64(48).u64(48);
         count += 2;
-        if vfx.is_some() {
+        if plane.is_some() {
+            // The four vertex IDs select 00, 10, 11, 01. VS slot 0 holds two axes, origin and depth.
+            // FS slot 0 reads half4 at byte 28. Keep their offsets independent despite sharing buffer 1.
+            app[128..140].copy_from_slice(&[0, 0, 1, 0, 2, 0, 0, 0, 2, 0, 3, 0]);
+            app[512..1536].fill(0);
+            for side in 0..2 {
+                let vs = 512 + side * 256;
+                let fs = 1024 + side * 256 + 28;
+                for (i, value) in [1f32, 0., 0., 2., side as f32 - 1., -1., 2147483648.].into_iter().enumerate() {
+                    app[vs + i * 4..vs + i * 4 + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                app[fs + side * 4 + 1] = 0x3c;
+                app[fs + 7] = 0x3c;
+            }
+            for (stage, offset) in [(0, 512), (1, 1024)] {
+                cmds.u32(C_RE_BUFFER).u32(24).u64(1).u64(offset).u32(stage).u32(0);
+            }
+            count += 2;
+            // Left red, offset only the transform, then offset only the color to turn the right blue.
+            for change in [None, Some((0, 768)), Some((1, 1280))] {
+                if let Some((stage, offset)) = change {
+                    cmds.u32(C_RE_BUFFER_OFFSET).u32(16).u64(offset).u32(stage).u32(0);
+                    count += 1;
+                }
+                cmds.u32(C_RE_DRAW_INDEXED).u32(40).u32(3).u32(6).u32(0).u32(1).u64(1).u64(128).u32(0).u32(0);
+                count += 1;
+            }
+        } else if vfx.is_some() {
             // Two indexed quads. Rebind the transform independently of the vertex stream.
             app[128..140].copy_from_slice(&[0, 0, 1, 0, 2, 0, 2, 0, 3, 0, 0, 0]);
             for side in 0..2 {
@@ -3383,10 +3483,10 @@ pub fn selftest(device: &Device) -> Res<()> {
         }
     }
     let mut tb = Wr::default();
-    tb.u64(2).u32(0).u32(0).u64(0).u64(0).u64(0).u64(64).u64(64).u64(1).u64(1).u64(LEN as u64).u64(256).u64(LEN as u64).u64(0);
+    tb.u64(2).u32(0).u32(0).u64(0).u64(0).u64(0).u64(64).u64(64).u64(1).u64(1).u64(len as u64).u64((64 * bpp) as u64).u64(len as u64).u64(0);
     cmds.u32(C_COPY_TB).u32(tb.0.len() as u32).bytes(&tb.0);
     let mut bb = Wr::default();
-    bb.u64(1).u64(0).u64(1).u64((LEN - 16) as u64).u64(16);
+    bb.u64(1).u64(0).u64(1).u64((len - 16) as u64).u64(16);
     cmds.u32(C_COPY_BB).u32(bb.0.len() as u32).bytes(&bb.0);
     let mut sg = Wr::default();
     sg.u64(4).u64(7);
@@ -3401,30 +3501,53 @@ pub fn selftest(device: &Device) -> Res<()> {
     if status != 4 {
         return Err("command buffer failed".into());
     }
-    let px = &app[LEN..LEN + 4];
+    let px = &app[len..len + bpp];
     println!("cleared texel via memfd: {px:?}");
     // the device rounds the clear colour its own way (metal2vulkan-degrade-device-color-conversion): +-1 per channel
-    let clear = if vfx.is_some() { [191u8, 128, 64, 255] } else { [64, 128, 191, 255] };
-    if px.iter().zip(clear).any(|(&g, w)| g.abs_diff(w) > 1) {
+    let clear = if split { [191u8, 128, 64, 255] } else { [64, 128, 191, 255] };
+    if (half && px != [0, 0x34, 0, 0x38, 0, 0x3a, 0, 0x3c]) || (!half && px.iter().zip(clear).any(|(&g, w)| g.abs_diff(w) > 1)) {
         return Err(format!("texel {px:?}"));
     }
     if count > 4 {
-        for (i, pixel) in app[LEN..].chunks_exact(4).enumerate() {
+        let source = if plane.is_some() { "RenderBox plane" } else { "QuartzCore" };
+        for (i, pixel) in app[len..].chunks_exact(bpp).enumerate() {
             let (x, y) = (i % 64, i / 64);
             let inside = (8..56).contains(&x) && (8..56).contains(&y);
-            let expected = match (inside, vfx.is_some(), x < 32) {
+            let expected = match (inside, split, x < 32) {
                 (false, _, _) => px,
                 (true, false, _) => &[0; 4],
+                (true, true, true) if half => &[0, 0x3c, 0, 0, 0, 0, 0, 0x3c],
+                (true, true, false) if half => &[0, 0, 0, 0, 0, 0x3c, 0, 0x3c],
                 (true, true, true) => &[0, 0, 255, 255],
                 (true, true, false) => &[255, 0, 0, 255],
             };
             if pixel != expected {
-                return Err(format!("QuartzCore draw ({x},{y}): {pixel:?}, expected {expected:?}"));
+                let mut tiles = std::collections::BTreeMap::new();
+                for (i, p) in app[len..].chunks_exact(bpp).enumerate() {
+                    let (x, y) = (i % 64, i / 64);
+                    let rect = tiles.entry(p).or_insert((x, y, x, y, 0));
+                    *rect = (rect.0.min(x), rect.1.min(y), rect.2.max(x), rect.3.max(y), rect.4 + 1);
+                }
+                for (p, (left, top, right, bottom, n)) in tiles.iter().take(8) {
+                    eprintln!("{source}: {p:?} {n} pixels within ({left},{top})..({right},{bottom})");
+                }
+                return Err(format!("{source} draw ({x},{y}): {pixel:?}, expected {expected:?}"));
             }
         }
-        println!("QuartzCore draw: 4096 pixels including scissor border ok");
+        if plane.is_some() {
+            let len = 64 * 64 * 4;
+            let mut w = Wr::default();
+            w.u64(5).u64(0).u64(0).u64(0).u64(64).u64(64).u64(1).u32(0).u32(0).u64(256).u64(len as u64).u64(len as u64);
+            let rep = s.handle(TEX_GETBYTES, &w.0, None).unwrap();
+            // RG16Float clear (0.25, 0.5), little endian. Check every masked pixel.
+            if rep.len() != len + 16 || rep[16..].chunks_exact(4).any(|p| p != [0, 0x34, 0, 0x38]) {
+                return Err("RenderBox plane: masked RG16Float attachment changed or readback failed".into());
+            }
+            println!("RenderBox plane: masked RG16Float attachment intact");
+        }
+        println!("{source} draw: 4096 pixels including scissor border ok");
     }
-    if app[LEN - 16..LEN] != app[0..16] {
+    if app[len - 16..len] != app[0..16] {
         return Err("buffer copy not visible".into());
     }
     let mut w = Wr::default();
@@ -3435,12 +3558,13 @@ pub fn selftest(device: &Device) -> Res<()> {
         return Err("event".into());
     }
     // replaceRegion / getBytes round trip on the private texture
-    let src: Vec<u8> = (0..16 * 4).map(|i| i as u8).collect();
+    let src: Vec<u8> = (0..16 * bpp).map(|i| i as u8).collect();
+    let row = (4 * bpp) as u64;
     let mut w = Wr::default();
-    w.u64(2).u64(8).u64(8).u64(0).u64(4).u64(4).u64(1).u32(0).u32(0).u64(16).u64(64).u64(64).bytes(&src);
+    w.u64(2).u64(8).u64(8).u64(0).u64(4).u64(4).u64(1).u32(0).u32(0).u64(row).u64(row * 4).u64(row * 4).bytes(&src);
     s.handle(TEX_REPLACE, &w.0, None);
     let mut w = Wr::default();
-    w.u64(2).u64(8).u64(8).u64(0).u64(4).u64(4).u64(1).u32(0).u32(0).u64(16).u64(64).u64(64);
+    w.u64(2).u64(8).u64(8).u64(0).u64(4).u64(4).u64(1).u32(0).u32(0).u64(row).u64(row * 4).u64(row * 4);
     let rep = s.handle(TEX_GETBYTES, &w.0, None).unwrap();
     if rep[16..] != src[..] {
         return Err(format!("getBytes {:?}", &rep[16..32]));

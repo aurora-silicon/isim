@@ -1,40 +1,100 @@
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -89,4 +89,5 @@
+@@ -89,4 +89,25 @@
  //! (`crate::mesh_draw`), and only they ([`Refusal::MeshDraw`] for a draw of primitives or patches).
 
 +mod agx;
++
++static NATIVE_AGX: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
++
++impl crate::Device {
++    /// Select native-only Metal pipelines before creating the process's first device.
++    pub fn require_native_agx() {
++        NATIVE_AGX.store(true, std::sync::atomic::Ordering::Release);
++    }
++}
++
++pub(crate) fn native_agx() -> bool {
++    NATIVE_AGX.load(std::sync::atomic::Ordering::Acquire)
++}
++
++pub(crate) fn missing_native() -> Error {
++    Error::Vulkan {
++        call: "isim_import_render (native AGX required)",
++        result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
++    }
++}
  use crate::cache::{self, Lowerings};
  use crate::counters::{Counters, FirstUse, Gauge, Metric};
-@@ -501,4 +502,5 @@
+@@ -250,7 +271,8 @@
+             })
+             .chain(bindings.iter().enumerate().filter_map(
+-                |(binding, &DrawBinding { index: slot, .. })| {
++                |(binding, &input)| {
++                    let slot = input.index;
+                     (slot < BUFFER_SLOTS)
+-                        .then_some((Self::index(VERTEX, slot), OffsetUse::Vertex(binding)))
++                        .then_some((Self::index(input.table(), slot), OffsetUse::Vertex(binding)))
+                 },
+             ))
+@@ -302,4 +324,13 @@
+ }
+
++impl DrawBinding {
++    pub(crate) fn table(self) -> usize {
++        match self.stride {
++            BindingStride::FragmentConstants => FRAGMENT,
++            _ => VERTEX,
++        }
++    }
++}
++
+ /// Where a fixed-function vertex binding's stride comes from.
+ #[derive(Clone, Copy)]
+@@ -308,4 +339,6 @@
+     /// dynamic state ([`Draws::strides`]), which each draw binds.
+     Static(u32),
++    /// Native AGX fragment constants carried by a zero-stride Vulkan binding.
++    FragmentConstants,
+     /// The bind's (`MTLBufferLayoutStrideDynamic`), which each draw binds as dynamic state, held
+     /// to what Vulkan's vertex input fetches at: a multiple of `alignment`, the largest component
+@@ -501,4 +534,5 @@
  /// device's map of contents until the map forgets it.
  pub(crate) struct RenderCompiled {
 +    native: Option<agx::Native>,
      core: Arc<Core>,
      /// On a device without the attachment feedback loop, the render pass object of the own inputs
-@@ -1034,4 +1036,5 @@
+@@ -1034,4 +1068,5 @@
  /// vertex layout, attachments, blending, sample count and private sample mask, as the translator
  /// states them.
 +#[derive(Default)]
  struct Fixed {
      bindings: Vec<vk::VertexInputBindingDescription>,
-@@ -1283,4 +1286,9 @@
+@@ -1201,4 +1236,5 @@
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<RenderPipelineState, Error> {
++        if native_agx() { return Err(missing_native()); }
+         let samples = descriptor.raster_sample_count;
+         if !(samples.is_power_of_two() && samples <= 64) {
+@@ -1283,4 +1319,11 @@
                      // its own.
                      let own = (arrays, words, srgb, chroma.any()) == (0, 0, [0; 2], false);
-+                    if own {
-+                        if let Some(native) = agx::load(core, descriptor, *content) {
-+                            return Ok(core.kernels.keep_render(key, Arc::new(native), &core.counters));
++                    if native_agx() {
++                        if !own {
++                            return Err(missing_native());
 +                        }
++                        let native = agx::load(core, descriptor, *content).ok_or_else(missing_native)?;
++                        return Ok(core.kernels.keep_render(key, Arc::new(native), &core.counters));
 +                    }
                      let record = match own {
                          true => recorded(core, descriptor, content),
-@@ -2426,4 +2434,5 @@
+@@ -2426,4 +2469,5 @@
          };
          Ok(RenderCompiled {
 +            native: None,
              core: Arc::clone(core),
              pass,
-@@ -3039,4 +3048,7 @@
+@@ -3039,4 +3083,7 @@
              // its constants fixed; the formats are the attachments' the translator maps for the
              // device, for the features device creation enabled.
 +            if let Some(native) = &self.native {
@@ -42,7 +102,7 @@
 +            }
              unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
          })
-@@ -3570,4 +3582,7 @@
+@@ -3570,4 +3617,7 @@
              (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
          }
 +        if let Some(native) = &self.native {
@@ -50,9 +110,66 @@
 +        }
          release(&self.core, &self.stages);
          if let Some(twin) = &mut self.words {
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -502,11 +502,7 @@
+     ) -> Result<(), Error> {
+         self.vertex.clear();
+-        for &DrawBinding {
+-            binding,
+-            index,
+-            stride,
+-        } in &draws.bindings
+-        {
+-            let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
++        for &input in &draws.bindings {
++            let DrawBinding { binding, index, stride } = input;
++            let (buffer, offset) = match tables[input.table()].buffers.get(index as usize) {
+                 Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset)?,
+                 Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
+@@ -516,4 +512,5 @@
+             };
+             let stride = match stride {
++                BindingStride::FragmentConstants => 0,
+                 BindingStride::Static(stride) => u64::from(stride),
+                 BindingStride::PerBind { alignment, end } => {
+@@ -619,5 +616,5 @@
+             .any(|&(table, slot, _)| tables[table].buffer(slot).is_some_and(copied))
+             || (draws.bindings.iter())
+-                .any(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index).is_some_and(copied))
++                .any(|&input| tables[input.table()].buffer(input.index).is_some_and(copied))
+             || (draws.textures.iter()).any(|&(table, slot, access)| {
+                 access.writes()
+@@ -5657,5 +5654,5 @@
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let vertex_reads = (draws.bindings.iter())
+-            .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
++            .filter_map(|&input| tables[input.table()].buffer(input.index))
+             .chain(index.into_iter().flatten().map(BufferObject::object))
+             .chain(factors);
+@@ -5816,5 +5813,5 @@
+             .chain(
+                 (draws.bindings.iter())
+-                    .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index)),
++                    .filter_map(|&input| tables[input.table()].buffer(input.index)),
+             )
+             .chain(index.into_iter().flatten().map(BufferObject::object))
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1242,4 +1242,10 @@
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<ComputePipelineState, Error> {
++        if crate::render::native_agx() {
++            return Err(Error::Vulkan {
++                call: "native AGX compute pipeline",
++                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
++            });
++        }
+         if descriptor.support_indirect_command_buffers {
+             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/render/agx.rs
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,364 @@
 +// Private direct-AGX adapter. The driver independently checks both programs.
 +// Only the audited iOS 27.3 libraries and their exact pipeline layouts.
 +use super::*;
@@ -101,7 +218,15 @@
 +    }
 +}
 +
-+fn matches(d: &RenderPipelineDescriptor, vfx: bool) -> bool {
++#[derive(PartialEq, Eq, Clone, Copy)]
++enum Pair {
++    Clear,
++    Vfx,
++    Plane8,
++    Plane16,
++}
++
++fn matches(d: &RenderPipelineDescriptor, pair: Pair) -> bool {
 +    use metal2vulkan::metal::VertexFormat::*;
 +    use metal2vulkan::pipeline::{
 +        VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
@@ -123,10 +248,23 @@
 +    else {
 +        return false;
 +    };
-+    let (vh, fh, vn, fname) = if vfx {
-+        (VS, FS, "Vfx", "Xc")
-+    } else {
-+        (LIB, LIB, "read_surf_vert", "attachment_clear_frag_lpf")
++    const PLANE: &[u8; 32] = &[
++        90, 108, 249, 217, 162, 125, 202, 86, 184, 139, 111, 40, 38, 252, 117, 105, 203, 5, 117,
++        138, 95, 140, 29, 40, 36, 174, 171, 91, 231, 34, 50, 211,
++    ];
++    const F8: &[u8; 32] = &[
++        27, 120, 105, 47, 129, 217, 12, 51, 165, 179, 136, 110, 14, 111, 54, 203, 9, 75, 106, 167,
++        118, 218, 238, 12, 123, 154, 52, 102, 160, 117, 41, 82,
++    ];
++    const F16: &[u8; 32] = &[
++        65, 17, 92, 99, 211, 50, 193, 157, 180, 40, 120, 54, 75, 30, 165, 122, 218, 199, 217, 17,
++        226, 134, 239, 214, 200, 30, 47, 9, 24, 45, 108, 86,
++    ];
++    let (vh, fh, vn, fname) = match pair {
++        Pair::Vfx => (VS, FS, "Vfx", "Xc"),
++        Pair::Clear => (LIB, LIB, "read_surf_vert", "attachment_clear_frag_lpf"),
++        Pair::Plane8 => (PLANE, F8, "plane__vertex", "fca16feba4"),
++        Pair::Plane16 => (PLANE, F16, "plane__vertex", "fca15dheba4"),
 +    };
 +    if v.function.library_content_hash() != vh
 +        || f.function.library_content_hash() != fh
@@ -144,7 +282,7 @@
 +    let mut expected = RenderPipelineDescriptor::new(plain(v));
 +    expected.fragment = Some(plain(f));
 +    expected.input_primitive_topology = d.input_primitive_topology;
-+    if vfx {
++    if pair == Pair::Vfx {
 +        let mut vd = VertexDescriptor::new();
 +        vd.layouts
 +            .insert(1, VertexBufferLayoutDescriptor::new(Some(48)));
@@ -157,10 +295,16 @@
 +        }
 +        expected.vertex_descriptor = Some(vd);
 +    }
-+    expected.color_attachments[0] = Some(ColorAttachmentDescriptor::new(if vfx {
-+        PixelFormat::BGRA8Unorm
-+    } else {
-+        PixelFormat::RGBA8Unorm
++    if matches!(pair, Pair::Plane8 | Pair::Plane16) {
++        expected.stencil_format = Some(PixelFormat::Stencil8);
++        let mut aux = ColorAttachmentDescriptor::new(PixelFormat::RG16Float);
++        aux.write_mask = metal2vulkan::metal::ColorWriteMask::try_from(0u32).unwrap();
++        expected.color_attachments[1] = Some(aux);
++    }
++    expected.color_attachments[0] = Some(ColorAttachmentDescriptor::new(match pair {
++        Pair::Clear => PixelFormat::RGBA8Unorm,
++        Pair::Plane16 => PixelFormat::RGBA16Float,
++        Pair::Vfx | Pair::Plane8 => PixelFormat::BGRA8Unorm,
 +    }));
 +    d == &expected
 +}
@@ -170,15 +314,24 @@
 +    d: &RenderPipelineDescriptor,
 +    digest: Hash256,
 +) -> Option<RenderCompiled> {
-+    let vfx = matches!(&d.vertex,StageSource::Function(v) if v.function.info().name=="Vfx");
-+    if !matches(d, vfx) {
++    let (StageSource::Function(v), Some(StageSource::Function(f))) = (&d.vertex, &d.fragment)
++    else {
++        return None;
++    };
++    let (pair, suffix) = match (v.function.info().name, f.function.info().name) {
++        ("Vfx", "Xc") => (Pair::Vfx, "vfx"),
++        ("read_surf_vert", "attachment_clear_frag_lpf") => (Pair::Clear, "clear"),
++        ("plane__vertex", "fca16feba4") => (Pair::Plane8, "fca16feba4"),
++        ("plane__vertex", "fca15dheba4") => (Pair::Plane16, "fca15dheba4"),
++        _ => return None,
++    };
++    if !matches(d, pair) {
 +        return None;
 +    }
-+    let base = std::path::PathBuf::from(std::env::var_os(if vfx {
-+        "ISIM_AGX_VFX"
-+    } else {
-+        "ISIM_AGX_READCLEAR"
-+    })?);
++    let mut prefix = std::env::var_os("ISIM_AGX_PREFIX")?;
++    prefix.push("-");
++    prefix.push(suffix);
++    let base = std::path::PathBuf::from(prefix);
 +    let icd = CString::new(std::env::var_os("ISIM_AGX_ICD")?.as_bytes()).ok()?;
 +    // Only the single, explicitly selected private ICD may receive device handles.
 +    if std::env::var_os("VK_LOADER_LAYERS_DISABLE")? != "~all~"
@@ -198,25 +351,31 @@
 +    let vs = std::fs::read(base.with_extension("vertex.agx")).ok()?;
 +    let fs = std::fs::read(base.with_extension("fragment.agx")).ok()?;
 +    if !matches!(
-+        (vfx, vs.len(), fs.len()),
-+        (false, 94, 48) | (false, 92, 52) | (true, 254, 94) | (true, 256, 100)
++        (pair, vs.len(), fs.len()),
++        (Pair::Clear, 94, 48)
++            | (Pair::Clear, 92, 52)
++            | (Pair::Vfx, 254, 94)
++            | (Pair::Vfx, 256, 100)
++            | (Pair::Plane8, 188, 54)
++            | (Pair::Plane8, 186, 60)
++            | (Pair::Plane16, 188 | 186, 48)
 +    ) {
 +        return None;
 +    }
 +    let samples = vk::SampleCountFlags::TYPE_1;
 +    let mut fixed = Fixed {
 +        samples,
-+        colors: vec![if vfx {
-+            vk::Format::B8G8R8A8_UNORM
-+        } else {
-+            vk::Format::R8G8B8A8_UNORM
++        colors: vec![match pair {
++            Pair::Clear => vk::Format::R8G8B8A8_UNORM,
++            Pair::Plane16 => vk::Format::R16G16B16A16_SFLOAT,
++            Pair::Vfx | Pair::Plane8 => vk::Format::B8G8R8A8_UNORM,
 +        }],
 +        blends: vec![vk::PipelineColorBlendAttachmentState::default()
 +            .color_write_mask(vk::ColorComponentFlags::RGBA)],
 +        ..Default::default()
 +    };
 +    let mut bindings = vec![];
-+    if vfx {
++    if pair == Pair::Vfx {
 +        // Slot 1 supplies packed vertices. Slot 2 is a per-draw float4x4.
 +        for (binding, index, stride) in [(0, 1, 48), (1, 2, 0)] {
 +            bindings.push(DrawBinding {
@@ -235,6 +394,26 @@
 +                    .binding(binding)
 +                    .format(vk::Format::R32G32B32A32_SFLOAT),
 +            );
++        }
++    }
++    if matches!(pair, Pair::Plane8 | Pair::Plane16) {
++        fixed.stencil = vk::Format::S8_UINT;
++        fixed.colors.push(vk::Format::R16G16_SFLOAT);
++        fixed
++            .blends
++            .push(vk::PipelineColorBlendAttachmentState::default());
++        for (binding, stride) in [
++            (0, BindingStride::Static(0)),
++            (1, BindingStride::FragmentConstants),
++        ] {
++            bindings.push(DrawBinding {
++                binding,
++                index: 0,
++                stride,
++            });
++            fixed
++                .bindings
++                .push(vk::VertexInputBindingDescription::default().binding(binding));
 +        }
 +    }
 +    let pass = if core.feedback_loop {
@@ -334,7 +513,11 @@
 +        draws,
 +        numbered: vec![],
 +        constexprs: vec![],
-+        imageblock_sample: Some(4),
++        imageblock_sample: Some(match pair {
++            Pair::Plane8 => 8,
++            Pair::Plane16 => 12,
++            _ => 4,
++        }),
 +        samples: 1,
 +        indirect: false,
 +        mesh: None,
@@ -342,15 +525,12 @@
 +        content: (0, 0, [0; 2], Chroma::default()),
 +        twin: OnceLock::new(),
 +    };
-+    // A rejected primary pipeline leaves the normal translator available.
++    // Refuse the pipeline immediately if the driver rejects its primary variant.
 +    compiled.finish().ok()?;
 +    eprintln!(
-+        "mtlvk: direct AGX {}",
-+        if vfx {
-+            "Vfx/Xc"
-+        } else {
-+            "read_surf_vert/attachment_clear_frag_lpf"
-+        }
++        "mtlvk: direct AGX {}/{}",
++        v.function.info().name,
++        f.function.info().name
 +    );
 +    Some(compiled)
 +}

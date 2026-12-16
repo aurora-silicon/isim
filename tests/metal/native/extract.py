@@ -71,7 +71,7 @@ def check_preamble(chip, stage, prefix):
     raise ValueError(f"{stage} requires an unsupported constant program")
 
 
-def extract(data, chip, stage="compute", metadata=None, *, standalone=False):
+def extract(data, chip, stage="compute", metadata=None, *, standalone=False, constant_program=False):
     name = f"__{stage}".encode()
     inner, *_ = section(data, CHIPS[chip], 13, name)
     if metadata:
@@ -93,6 +93,8 @@ def extract(data, chip, stage="compute", metadata=None, *, standalone=False):
         entries.append(addr - base)
         symbol = names[pos:names.index(b"\0", pos)]
         if symbol == b"_agc.main.constant_program":
+            if constant is not None:
+                raise ValueError("ambiguous constant program")
             constant = addr - base
         elif symbol == b"_agc.main":
             if start is not None:
@@ -104,6 +106,10 @@ def extract(data, chip, stage="compute", metadata=None, *, standalone=False):
         if constant != 0 or len(entries) != 2:
             raise ValueError(f"unexpected {stage} entry points")
         check_preamble(chip, stage, text[:start])
+    if constant_program:
+        if constant is None:
+            raise ValueError("missing constant program")
+        start = constant
     return text[start:min((x for x in entries if x > start), default=end)]
 
 
@@ -113,10 +119,12 @@ if __name__ == "__main__":
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--stage", choices=("compute", "vertex", "fragment"), default="compute")
-    parser.add_argument("--metadata", choices=METADATA)
+    part = parser.add_mutually_exclusive_group()
+    part.add_argument("--metadata", choices=METADATA)
+    part.add_argument("--constant-program", action="store_true")
     args = parser.parse_args()
     try:
-        result = extract(args.input.read_bytes(), args.chip, args.stage, args.metadata)
+        result = extract(args.input.read_bytes(), args.chip, args.stage, args.metadata, constant_program=args.constant_program)
     except (ValueError, StructError) as e:
         parser.error(str(e))
     args.output.write_bytes(result)
