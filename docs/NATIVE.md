@@ -218,7 +218,8 @@ tools/native/isim view --no-bezel --fullscreen
 - **Refresh rate.** Run `ISIM_HZ=120 tools/native/isim boot` with the device stopped to save a fixed 120 Hz
   guest mode. Use `ISIM_HZ=60` on the next boot to revert. This preserves installed apps. iOS drag, pinch and
   scroll updates follow rates up to 120 Hz. The compositor and monitor limit visible frames. Adaptive
-  ProMotion is unsupported.
+  ProMotion inside the guest is unsupported. On the M3 Pro internal ProMotion display, a synthetic
+  1206×2622 feed at 120 Hz presented 1,195 frames in 10 seconds under KWin via shared memory.
 - **Scaling.** `--size` takes a factor of the phone's point size, `points` (1.0) or `pixels` (one screen
   pixel per output pixel). The screen keeps its aspect ratio and zoom across rotation and bezel toggles.
 - **Window.** Drag the titlebar or bezel to move, and the padding to resize. The close button exits the viewer
@@ -227,7 +228,11 @@ tools/native/isim view --no-bezel --fullscreen
 - **Timing.** `--stats` reports session counts and latency percentiles for the latest 8192 samples per metric.
   With Wayland presentation feedback, input → presented measures the time from the last marked input to
   presentation of a newer frame. The viewer excludes frames submitted before input when simfb reports
-  their age. An unrelated animation can still supply the next frame.
+  their age. An unrelated animation can still supply the next frame. Presented fps counts compositor
+  feedback over the whole session, including idle time, even when the output reports no fixed refresh.
+  To compare gesture recognition with rendering delay, start at Home and run
+  `python3 host/simfb/drag_latency.py "$ISIM_DEVICE"`. This sends real drags, checks the HID socket
+  and times the next submission and publication. It cannot identify a changed pixel.
 - **Rotation.** On `rotate left|right`, simhid writes `<data>/orientation`. The screen subsurface then turns via
   `set_buffer_transform`, so the compositor rotates it without a copy. Input is unrotated the way the launcher does
   it.

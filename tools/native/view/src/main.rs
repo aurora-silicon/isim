@@ -96,7 +96,7 @@ struct Args {
     fullscreen: bool,
     title: String,
     stats: bool,
-    exit_after: Option<f64>,
+    exit_after: Option<Duration>,
     /// the panel's size and scale from sim.env (before the first frame)
     panel: (u32, u32),
     dev_scale: f32,
@@ -138,7 +138,10 @@ fn parse_args() -> Args {
             "--fullscreen" => fullscreen = true,
             "--stats" => stats = true,
             "--title" => title = Some(val("--title")),
-            "--exit-after" => exit_after = Some(val("--exit-after").parse().unwrap_or_else(|_| die("--exit-after SECS"))),
+            "--exit-after" => {
+                let secs = val("--exit-after").parse().unwrap_or_else(|_| die("--exit-after SECS"));
+                exit_after = Some(Duration::try_from_secs_f64(secs).unwrap_or_else(|_| die("--exit-after SECS")));
+            }
             "--size" => {
                 size = match val("--size").as_str() {
                     "points" => SizeMode::Points(1.0),
@@ -292,6 +295,7 @@ struct Stats {
     republish_skipped: u64,
     damage_px: u64,
     total_px: u64,
+    presented: u64,
     present_refresh_ns: u32,
     last_presented_ns: Option<u64>,
     present_intervals_ms: Samples,
@@ -1263,8 +1267,13 @@ impl App {
         } else {
             "-".to_string()
         };
+        let presented = if self.presentation.is_some() {
+            format!("{} ({:.1} fps)", self.stats.presented, self.stats.presented as f64 / el.max(1e-9))
+        } else {
+            "-".to_string()
+        };
         eprintln!(
-            "isim-view: summary: {:.1} s, mode {mode} (dmabuf {}, shm {}), cpu {:.3} s ({:.2}%), max rss {} KB, frames {}, republishes skipped {}, avg damage {:.1}%, output {hz_str}",
+            "isim-view: summary: {:.1} s, mode {mode} (dmabuf {}, shm {}), cpu {:.3} s ({:.2}%), max rss {} KB, frames {}, republishes skipped {}, avg damage {:.1}%, output {hz_str}, presented {presented}",
             el,
             self.stats.dmabuf_frames,
             self.stats.shm_frames,
@@ -1397,9 +1406,9 @@ impl Dispatch<WpPresentationFeedback, (u64, Option<f64>)> for App {
     fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, timing: &(u64, Option<f64>), _: &Connection, _: &QueueHandle<Self>) {
         if let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } = ev {
             let t = ((tv_sec_hi as u64) << 32 | tv_sec_lo as u64) * 1_000_000_000 + tv_nsec as u64;
-            if refresh > 0 {
-                app.stats.present_refresh_ns = refresh;
-            }
+            // A variable-refresh compositor may report no fixed output period.
+            app.stats.presented += 1;
+            app.stats.present_refresh_ns = refresh;
             if let Some(prev) = app.stats.last_presented_ns {
                 let dt_ms = t.saturating_sub(prev) as f64 / 1e6;
                 if dt_ms > 0.5 && dt_ms < 250.0 {
@@ -1883,6 +1892,7 @@ fn main() {
             republish_skipped: 0,
             damage_px: 0,
             total_px: 0,
+            presented: 0,
             present_refresh_ns: 0,
             last_presented_ns: None,
             present_intervals_ms: Samples::default(),
@@ -1932,7 +1942,7 @@ fn main() {
     if !app.try_connect_dmabuf() && !app.check_ring(efd) {
         eprintln!("isim-view: waiting for {} (the device is not booted yet)", app.args.ring.display());
     }
-    let deadline = app.args.exit_after.map(|s| Instant::now() + Duration::from_secs_f64(s));
+    let deadline = app.args.exit_after.map(|d| app.stats.started.checked_add(d).unwrap_or_else(|| die("--exit-after is too large")));
 
     let mut buf = [0u8; 4096];
     while !app.quit {
@@ -1970,8 +1980,14 @@ fn main() {
             libc::pollfd { fd: sfd, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: dfd, events: libc::POLLIN, revents: 0 },
         ];
+        // End timed runs on their own deadline, including when the screen is idle.
+        let timeout = if let Some(d) = deadline {
+            let left = d.saturating_duration_since(Instant::now());
+            if left.is_zero() { break; }
+            left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128) as i32
+        } else { -1 };
         // SAFETY: poll on our fds
-        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) };
         if n < 0 {
             drop(guard);
             continue;
@@ -2064,9 +2080,6 @@ fn main() {
             if !app.dmabuf_active() && app.ring.is_none() && ring_watch >= 0 {
                 // (a missed rename: cheap stat once a second while there is no ring)
                 app.check_ring(efd);
-            }
-            if deadline.is_some_and(|d| Instant::now() >= d) {
-                app.quit = true;
             }
         }
         if fds[4].revents & libc::POLLIN != 0 {

@@ -289,10 +289,9 @@ pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Opt
         let o = y * stride;
         let pa = &prev[o..o + row_bytes];
         let pb = &curr[o..o + row_bytes];
-        if pa == pb {
-            continue;
-        }
-        if x_min > 0 {
+        // Only a change outside the accumulated bounds can expand them.
+        // Compare those strips in bulk before locating the edge pixel.
+        if x_min > 0 && pa[..x_min * 4] != pb[..x_min * 4] {
             for x in 0..x_min {
                 let p = x * 4;
                 if pa[p..p + 4] != pb[p..p + 4] {
@@ -301,7 +300,7 @@ pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Opt
                 }
             }
         }
-        if x_max < w {
+        if x_max < w && pa[x_max * 4..] != pb[x_max * 4..] {
             for x in (x_max..w).rev() {
                 let p = x * 4;
                 if pa[p..p + 4] != pb[p..p + 4] {
@@ -331,6 +330,16 @@ mod tests {
         assert!(!s.is_republish(2, 9, 3));
         assert!(!s.is_republish(1, 11, 3));
         assert!(!s.is_republish(2, 13, 3));
+    }
+
+    #[test]
+    fn diff_expands_both_edges_on_later_rows() {
+        let a = [0u8; 4 * 64];
+        let mut b = a;
+        for (x, y) in [(7, 0), (2, 1), (13, 1), (6, 2), (9, 3)] {
+            b[y * 64 + x * 4 + 3] = 1;
+        }
+        assert_eq!(diff_pixels(&a, &b, 15, 4, 64), Some((2, 0, 12, 4)));
     }
 
     #[test]
