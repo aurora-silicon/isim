@@ -6,6 +6,7 @@
 //   wheel ...                             a command, as simhid takes it
 // stdout: what the gesture sends, a line each, prefixed by the clock in ms:
 //   <ms> touch down|move|up <x> <y> | <ms> at <x> <y> | <ms> scroll pointer|crown <phase> <dx> <dy> | <ms> key <usage>
+#include "../../host/indigohid/indigo.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,8 @@ int main(void) {
 		double a, b;
 		if (sscanf(line, "kind %15s", k) == 1) {
 			for (int i = 0; i < 5; i++) if (!strcmp(k, kinds[i])) kind = i;
+		} else if (sscanf(line, "hz %lf", &a) == 1 && a > 0) {
+			wheel_frame_ns = ind_touch_period(a);
 		} else if (sscanf(line, "screen %lf %lf", &a, &b) == 2) {
 			scr_w = a; scr_h = b;
 		} else if (sscanf(line, "wait %lf", &a) == 1) {

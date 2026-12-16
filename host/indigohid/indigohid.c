@@ -327,7 +327,7 @@ static void send_touch(struct screen* s, const char* phase, double x, double y, 
 	if (type == IND_NS_LDOWN) s->edge = edge;
 	double p[2] = { x, y };
 	uint8_t* m = ind_touch(&s->st, p, NULL, s->target, type, 1, 1, (unsigned)s->edge, now_ns());
-	if (m) send_msg(m);   // NULL: a move within 16 ms of the last message, dropped as SimulatorKit drops it
+	if (m) send_msg(m);   // NULL: a move within the input interval
 }
 
 static void send_touch2(struct screen* s, const char* phase, double x1, double y1, double x2, double y2) {
@@ -1069,6 +1069,8 @@ int main(void) {
 		if (ew && eh && atof(ew) > 0 && atof(eh) > 0) xr_fov[1] = atof(eh) / atof(ew);
 	}
 	read_displays();
+	const char* rate = getenv("SIMFB_HZ");
+	if (platform == P_IOS && rate) wheel_frame_ns = ind_touch_period(atof(rate));
 	{
 		const char* e = getenv("SIMHID_TOUCH_SETTLE_MS");
 		if (e && *e) touch_settle_ns = (uint64_t)atoll(e) * 1000000ull;

@@ -151,22 +151,33 @@ static inline uint8_t* ind_create_digitizer(uint32_t target, int builtin, const 
 // IndigoHIDMessageForMouseNSEvent(CGPoint* p, CGPoint* p2, IndigoHIDTarget target, NSEventType type, NSSize size,
 // IndigoHIDEdge edge): the touchscreen. One finger = 2 payloads (the hand, then the finger), a second finger (Simulator's
 // Option-drag pinch) a third. Its state lives in this struct (SimulatorKit keeps it in statics): the last message's time
-// (moves within 16 ms of it are dropped: NULL), and the second finger's.
+// (moves within the input interval are dropped), and the second finger's.
+static uint64_t ind_move_ns = 16000000;
+
+// Configure once before handling input. Leave the same 4% tolerance for host jitter
+// at high refresh rates. Return the interval for synthesized wheel moves.
+static inline uint64_t ind_touch_period(double hz) {
+	if (!(hz > 60)) hz = 60;
+	if (hz > 120) hz = 120;
+	ind_move_ns = (uint64_t)(960000000.0 / hz);
+	return hz == 60 ? 16000000 : (uint64_t)(1000000000.0 / hz);
+}
+
 struct ind_touch_state { uint64_t last_ns; int had_second; double second[2]; };
 
 static inline uint8_t* ind_touch(struct ind_touch_state* st, const double* p, const double* p2, uint32_t target,
 	unsigned type, double w, double h, unsigned edge, uint64_t ns) {
 	static const uint32_t edges[5] = { 0, 0x02040000, 0x08040000, 0x01040000, 0x04040000 };
 	int second = p2 != NULL || st->had_second;
-	uint8_t* m = ind_new(second ? 3 : 2);
-	if (!m) return NULL;
 	uint32_t mask = edge <= 4 ? edges[edge] : 0x40000, touching = 0;
 	if (type <= 7) {
 		if ((1u << type) & 0xa) { mask |= 3; touching = 1; }            // mouse down
 		else if ((1u << type) & 0x14) { mask |= 3; touching = 0; }      // mouse up
 		else if ((1u << type) & 0xc0) { mask |= 4; touching = 1; }      // dragged
 	}
-	if (!(mask & 0x802) && ns - st->last_ns <= 15999999) { free(m); return NULL; }
+	if (!(mask & 0x802) && ns - st->last_ns < ind_move_ns) return NULL;
+	uint8_t* m = ind_new(second ? 3 : 2);
+	if (!m) return NULL;
 	// payload 0, the hand
 	ind_u32(m, 0x20, IND_T_DIGITIZER);
 	ind_u64(m, 0x24, ns);

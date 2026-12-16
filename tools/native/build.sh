@@ -65,6 +65,7 @@
 #                       thawed and reclaimed as one cgroup (steps suspend/resume/scope; tools/native/check-freeze.sh)
 #   ISIM_RECLAIM        at `suspend`: how much memory.reclaim to ask for (e.g. 512M, all)
 #   ISIM_VIEW_BIN       at `view`: the isim-view to run (default tools/native/view/target/release/isim-view)
+#   ISIM_HZ             native guest display rate, e.g. 120. Saved at device creation or the next boot.
 #   ISIM_VIEW_ARGS      at `view`: more isim-view options (--bezel, --size pixels, --fullscreen, --stats)
 #   ISIM_MTLVK_BIN      at `boot`: the mtlvk to run (default linux/mtlvk/target/release/mtlvk)
 #   ISIM_MTLVK_CACHE    at `boot`: mtlvk's cache root (default <device>/data/var/isim/mtlvk, which goldens carry;
@@ -425,6 +426,9 @@ do_boot() {
 	"$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
+	if [ -n "${ISIM_HZ:-}" ] && ! grep -Fqx "SIMFB_HZ=$ISIM_HZ" "$DEV/sim.env"; then
+		python3 "$N/mkdev.py" --refresh "$DEV"
+	fi
 	local ring_t= rt fw
 	if [ -r "$DEV/sim.env" ]; then
 		# CoreSpotlight loads localized strings by absolute host path. Without them the

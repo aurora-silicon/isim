@@ -17,7 +17,7 @@ W=$T/work
 DEVN=isimtest$$
 export ISIM_WORK=$W ISIM_ANY_ARCH=1 ISIM_DEVICE=$W/devices/$DEVN
 export DPREFIX=$W/dprefix
-unset ISIM_SCOPE
+unset ISIM_SCOPE ISIM_HZ
 I=$N/isim
 fails=0
 cleanup() {
@@ -78,6 +78,15 @@ esac
 EOF
 chmod +x "$D/darling"
 echo "#!/bin/sh" > "$ISIM_DEVICE/boot.sh"
+echo "exec /usr/bin/env 'HOME=/fake path' /fake/launchd_sim" >> "$ISIM_DEVICE/boot.sh"
+cp "$ISIM_DEVICE/boot.sh" "$ISIM_DEVICE/direct.sh"
+mkdir -p "$ISIM_DEVICE/data/var/run"
+python3 - "$ISIM_DEVICE" <<'PY'
+import pathlib, plistlib, sys
+dev = pathlib.Path(sys.argv[1])
+(dev / "capabilities.plist").write_bytes(plistlib.dumps({"capabilities": {"displays": [{"refreshRate": 60}]}}))
+(dev / "data/var/run/launchd_bootstrap.plist").write_bytes(plistlib.dumps({"Bootstrap": {"Self": {}, "Child": {}}}))
+PY
 echo "SIMULATOR_ROOT=/Volumes/SystemRoot/fake runtime" > "$ISIM_DEVICE/sim.env"
 fw=System/Library/Frameworks/CoreSpotlight.framework
 mkdir -p "$DPREFIX/${fw%/*}"
@@ -92,7 +101,16 @@ timeit "help" "$I" help
 timeit "status (no device running)" "$I" status
 check "status: down" "$I" status
 expect "status says down" "$DEVN: down"
-check "boot" "$I" boot
+ISIM_HZ=120 check "boot" "$I" boot
+check "120 Hz on an existing device" python3 - "$ISIM_DEVICE" <<'PY'
+import pathlib, plistlib, shlex, sys
+dev = pathlib.Path(sys.argv[1])
+boot = plistlib.loads((dev / "data/var/run/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
+assert boot["Self"]["SIMFB_HZ"] == boot["Child"]["SIMFB_HZ"] == "120"
+assert plistlib.loads((dev / "capabilities.plist").read_bytes())["capabilities"]["displays"][0]["refreshRate"] == 120
+for script in ("boot.sh", "direct.sh"):
+    assert shlex.split((dev / script).read_text().splitlines()[-1])[2:] == ["SIMFB_HZ=120", "HOME=/fake path", "/fake/launchd_sim"]
+PY
 check "Spotlight uses this runtime" test "$(readlink "$DPREFIX/$fw")" = "/Volumes/SystemRoot/fake runtime/$fw"
 check "status: up" "$I" status
 expect "status says up" "$DEVN: up"

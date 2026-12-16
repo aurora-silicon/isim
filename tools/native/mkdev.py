@@ -33,7 +33,7 @@ Lean (docs/native/LEAN.md):
     the simfb ring and the poster snapshot). Experimental.
   ISIM_A11Y_LEAN=1: Reduce Motion + Reduce Transparency (no blur backdrops or zoom animations; changes the look).
 """
-import argparse, json, os, plistlib, shutil, hashlib
+import argparse, json, math, os, plistlib, shutil, hashlib
 
 HOSTPFX = "/Volumes/SystemRoot"
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -165,6 +165,41 @@ def seed_from_golden(gold, data, udid):
     return meta
 
 
+def update_refresh(dev, hz):
+    """Update only the display configuration of a stopped native device."""
+    from pathlib import Path
+    import shlex
+    dev = Path(dev)
+    caps = dev / "capabilities.plist"
+    launch = dev / "data/var/run/launchd_bootstrap.plist"
+    config = plistlib.loads(caps.read_bytes())
+    boot = plistlib.loads(launch.read_bytes())
+    config["capabilities"]["displays"][0]["refreshRate"] = round(float(hz)) or 60
+    for key in ("Self", "Child"):
+        boot["Bootstrap"][key]["SIMFB_HZ"] = hz
+    # The generated env and launch scripts must match launchd's child environment.
+    env = dev / "sim.env"
+    lines = [s for s in env.read_text().splitlines() if not s.startswith("SIMFB_HZ=")]
+    value = "SIMFB_HZ=" + hz
+    changes = {caps: plistlib.dumps(config), launch: plistlib.dumps(boot)}
+    for name in ("boot.sh", "direct.sh"):
+        path = dev / name
+        header, sep, args = path.read_text().rpartition("\nexec ")
+        if not sep:
+            raise ValueError(f"missing exec in {path}")
+        cmd = [s for s in shlex.split(args) if not s.startswith("SIMFB_HZ=")]
+        cmd.insert(cmd.index("/usr/bin/env") + 1, value)
+        changes[path] = (header + sep + shlex.join(cmd) + "\n").encode()
+    # Write sim.env last. An interrupted update will be retried at the next boot.
+    changes[env] = ("\n".join(lines + [value]) + "\n").encode()
+    for path, content in changes.items():
+        if path.read_bytes() != content:
+            tmp = path.with_name(path.name + ".isim-new")
+            tmp.write_bytes(content)
+            shutil.copymode(path, tmp)
+            tmp.replace(path)
+
+
 def main():
     global RT, HOST, SIMHOST
     ap = argparse.ArgumentParser(description="make a native isim device")
@@ -174,9 +209,22 @@ def main():
                     "build.sh golden) instead of starting empty")
     ap.add_argument("--golden-key", action="store_true", help="print the golden key of the job set (given in place "
                     "of devdir) and the current settings, and exit")
+    ap.add_argument("--refresh", action="store_true", help="apply ISIM_HZ to a stopped device")
     ap.add_argument("devdir")
     ap.add_argument("jobs", nargs="?", default="min")
     a = ap.parse_args()
+    hz = os.environ.get("ISIM_HZ")
+    if hz or a.refresh:
+        try:
+            rate = float(hz or "")
+        except ValueError:
+            ap.error("ISIM_HZ must be a number")
+        if not math.isfinite(rate) or not (rate == 0 or 1 <= rate <= 1000):
+            ap.error("ISIM_HZ must be 1–1000 Hz or 0 for immediate presentation")
+        hz = str(int(rate)) if rate.is_integer() else str(rate)
+    if a.refresh:
+        update_refresh(a.devdir, hz)
+        return
     if a.golden_key:
         js = SETS.get(a.devdir) or a.devdir.split(",")
         print(golden_key([j if j.startswith("com.") else "com.apple." + j for j in js], a.runtime))
@@ -374,14 +422,8 @@ def main():
         sd = caps["capabilities"]["ScreenDimensionsCapability"]
         sd.update({"main-screen-scale": SCALE, "main-screen-width": W, "main-screen-height": H})
         caps["capabilities"]["displays"][0].update({"scale": SCALE, "width": W, "height": H})
-    hz_env = os.environ.get("ISIM_HZ", "")
-    if hz_env:
-        try:
-            hz_val = int(round(float(hz_env)))
-            if hz_val > 0:
-                caps["capabilities"]["displays"][0]["refreshRate"] = hz_val
-        except ValueError:
-            pass
+    if hz:
+        caps["capabilities"]["displays"][0]["refreshRate"] = round(rate) or 60
     if os.environ.get("ISIM_A11Y_LEAN", "") not in ("", "0"):
         axp = os.path.join(data, "Library/Preferences/com.apple.Accessibility.plist")
         ax = {}
@@ -453,8 +495,8 @@ def main():
             sim["SIMFB_RING"] = dv(dev) + "/simfb.ring"
         sim["SIMFB_DMABUF_SOCK"] = dv(dev) + "/simfb.dmabuf.sock"
         sim["SIMFB_OUT"] = (dv(dev) + "/framebuffer.bgra") if os.environ.get("ISIM_FB_FILE", "") not in ("", "0") else "none"
-        if os.environ.get("ISIM_HZ"):
-            sim["SIMFB_HZ"] = os.environ["ISIM_HZ"]
+        if hz:
+            sim["SIMFB_HZ"] = hz
     if hid:
         sim["SIMULATOR_HID_SYSTEM_MANAGER"] = dv(hid)
     # Park the wallpaper extension only after a usable snapshot exists.

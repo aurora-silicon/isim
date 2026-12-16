@@ -2,6 +2,7 @@
 // SimulatorKit on a Mac), printed the same way: "<case> <hex of bytes 0x18..size>", timestamps zeroed. test_indigo.py
 // builds this with the host compiler and compares its output with goldens.txt (indigodump's).
 #include <stdio.h>
+#include <assert.h>
 #include "../../host/indigohid/indigo.h"
 
 static void dump(const char* name, uint8_t* m) {
@@ -82,6 +83,19 @@ int main(void) {
 		dump("pointer_event", ind_pointer_event(3, -4, 0, 1, ch, 3, 0x36, t));
 		dump("scroll_event", ind_scroll_event(0.5, -6, 0, 0x2000000, 2, 0, 0x36, t));
 	}
+	// 120 Hz must accept consecutive samples. Reject sub-frame noise and always deliver the lift.
+	ind_touch_period(120);
+	const double xy[] = {0.5, 0.5};
+	for (unsigned i = 0; i <= 120; ++i) {
+		uint8_t* m = ind_touch(&st, xy, NULL, IND_TGT_TOUCH, i ? IND_NS_LDRAGGED : IND_NS_LDOWN, 1, 1, 0, clk);
+		assert(m);
+		free(m);
+		assert(!ind_touch(&st, xy, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 1000000));
+		clk += 8333333;
+	}
+	uint8_t* up = ind_touch(&st, xy, NULL, IND_TGT_TOUCH, IND_NS_LUP, 1, 1, 0, clk - 8000000);
+	assert(up);
+	free(up);
 	printf("keyboard_type %u\n", kbtype);
 	return 0;
 }
