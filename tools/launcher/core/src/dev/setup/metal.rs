@@ -24,6 +24,15 @@ use std::process::{Command, Stdio};
 pub const PINNED: &str = "27B47";
 const ASSET_TYPE: &str = "com.apple.MobileAsset.MetalToolchain";
 const KEEP: &[&str] = &["bin/metal", "bin/air-lld", "bin/metallib", "lib/clang", "lib/metalfe", "ToolchainInfo.plist"];
+const NATIVE_RUNTIME: &str = "lib/applegpu-nt";
+const NATIVE: &[&str] = &["bin/air-nt", "bin/applegpu-nt", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib"];
+// air-nt reads its plugins relative to the toolchain. The stock config also loads
+// legacy platform wrappers which require several more compiler generations.
+const NATIVE_CONFIG: &str = "- plugin: native
+  path: lib/libapplegpu-nt.dylib
+- plugin: native
+  path: lib/libMTLPasses.dylib
+";
 const SHIM_C: &str = include_str!("../../../../../../build/metal-shim.c");
 const DVIEW: &str = "/Volumes/SystemRoot";
 
@@ -52,6 +61,22 @@ pub fn installed() -> Option<PathBuf> {
 
 fn has_metal_bin(dir: &Path) -> bool {
     dir.join("bin/metal").is_file()
+}
+
+fn has_native_files(dir: &Path) -> bool {
+    NATIVE.iter().all(|p| dir.join(p).is_file())
+        && std::fs::read_dir(dir.join(NATIVE_RUNTIME)).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|f| f.path().extension() == Some(OsStr::new("metallib"))))
+        })
+}
+
+fn configure_native(dir: &Path) -> Result<()> {
+    let config = dir.join("lib/air-nt/config.yaml");
+    if std::fs::read_to_string(&config).as_deref().ok() != Some(NATIVE_CONFIG) {
+        std::fs::create_dir_all(dir.join("lib/air-nt"))?;
+        std::fs::write(config, NATIVE_CONFIG)?;
+    }
+    Ok(())
 }
 
 fn find_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -205,8 +230,8 @@ fn partial_download(root: &Path, build: &str) -> PathBuf {
     root.join("downloads").join(format!("metal-{build}.aar"))
 }
 
-/// `x86sim dev setup metal [BUILD]`
-pub fn install(build: Option<&str>, say: Say) -> Result<i32> {
+/// `x86sim dev setup metal [BUILD] [--native]`
+pub fn install(build: Option<&str>, native: bool, say: Say) -> Result<i32> {
     let build = build.filter(|b| !b.is_empty()).unwrap_or(PINNED);
     anyhow::ensure!(valid_build(build), "{build:?} is not an Apple build id (letters and digits, like {PINNED})");
     say(&format!("== metal: install {build}"));
@@ -220,20 +245,26 @@ pub fn install(build: Option<&str>, say: Say) -> Result<i32> {
         bail!("another x86sim dev setup metal is running ({})", root.display());
     }
 
-    if has_metal_bin(&dest) {
+    let upgrade = has_metal_bin(&dest);
+    if upgrade {
         if !dest.join("libmetalshim.dylib").is_file() {
             say("== metal: build shim");
             build_shim(&dest, say)?;
         }
-        link_current(&root, &name)?;
-        say(&format!("metal: already installed at {}", dest.display()));
-        return Ok(0);
+        if !native || has_native_files(&dest) {
+            if native {
+                configure_native(&dest)?;
+            }
+            link_current(&root, &name)?;
+            say(&format!("metal: already installed at {}", dest.display()));
+            return Ok(0);
+        }
     }
 
     let ipsw = find_tool(&["ipsw"]).context("ipsw not found (run x86sim dev setup toolchain)")?;
     let sevenz = find_tool(&["7zz", "7z"]).context("7z / 7zz not found (install 7-Zip: the toolchain is in a disk image)")?;
     let lipo = shims::llvm_lipo().context("no lipo found (install the Darwin SDK or llvm-lipo)")?;
-    if macos_sdk().is_none() {
+    if !upgrade && macos_sdk().is_none() {
         bail!("no MacOSX.sdk found (run x86sim dev setup sdk first)");
     }
 
@@ -314,21 +345,28 @@ pub fn install(build: Option<&str>, say: Say) -> Result<i32> {
     let ex = tmp.0.join("x");
     let mut c = Command::new(&sevenz);
     c.args(["x", "-snld", "-y"]).arg(format!("-o{}", ex.display())).arg(&dmg);
-    for k in KEEP {
+    let extra = if native { NATIVE } else { &[] };
+    let base = if upgrade { &[] } else { KEEP };
+    for k in base.iter().chain(extra) {
         c.arg(format!("{tc_rel}/{k}"));
+    }
+    if native {
+        // The translator needs the target-specific runtime libraries to emit pipelines.
+        c.arg(format!("{tc_rel}/{NATIVE_RUNTIME}"));
     }
     c.arg("-r").stdout(Stdio::null());
     let st = c.status().context("running 7z x")?;
     anyhow::ensure!(st.success(), "7z x failed ({st})");
 
     let extracted = ex.join(&tc_rel);
-    anyhow::ensure!(has_metal_bin(&extracted), "extracted Metal toolchain missing bin/metal");
+    anyhow::ensure!(upgrade || has_metal_bin(&extracted), "extracted Metal toolchain missing bin/metal");
+    anyhow::ensure!(!native || has_native_files(&extracted), "Metal toolchain {build} lacks the native translator or its runtime");
 
     // thin to x86_64: Darling runs that slice
-    for bin in ["metal", "air-lld", "metallib"] {
-        let p = extracted.join("bin").join(bin);
+    for name in ["bin/metal", "bin/air-lld", "bin/metallib"].iter().chain(extra) {
+        let p = extracted.join(name);
         if p.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            let thin = extracted.join("bin").join(format!("{bin}.x86_64"));
+            let thin = p.with_extension("x86_64");
             let st = Command::new(&lipo).args(["-thin", "x86_64"]).arg(&p).arg("-output").arg(&thin).status().context("running lipo")?;
             if st.success() && thin.is_file() {
                 std::fs::rename(&thin, &p)?;
@@ -338,22 +376,39 @@ pub fn install(build: Option<&str>, say: Say) -> Result<i32> {
         }
     }
 
-    say("== metal: build shim");
-    build_shim(&extracted, say)?;
+    if upgrade {
+        // Merge only the new files. The existing compiler, linker and shim stay usable.
+        let runtime = dest.join(NATIVE_RUNTIME);
+        std::fs::create_dir_all(&runtime)?;
+        for entry in std::fs::read_dir(extracted.join(NATIVE_RUNTIME))? {
+            let entry = entry?;
+            std::fs::rename(entry.path(), runtime.join(entry.file_name()))?;
+        }
+        for k in NATIVE {
+            std::fs::rename(extracted.join(k), dest.join(k))?;
+        }
+        configure_native(&dest)?;
+    } else {
+        if native {
+            configure_native(&extracted)?;
+        }
+        say("== metal: build shim");
+        build_shim(&extracted, say)?;
 
-    if let Some(obj) = asset.as_object() {
-        let mut scrubbed = obj.clone();
-        scrubbed.remove("ArchiveDecryptionKey");
-        let _ = std::fs::write(extracted.join("asset.json"), serde_json::to_string_pretty(&scrubbed)?);
+        if let Some(obj) = asset.as_object() {
+            let mut scrubbed = obj.clone();
+            scrubbed.remove("ArchiveDecryptionKey");
+            let _ = std::fs::write(extracted.join("asset.json"), serde_json::to_string_pretty(&scrubbed)?);
+        }
+
+        let _ = std::fs::remove_dir_all(&dest);
+        std::fs::rename(&extracted, &dest)?;
     }
-
-    let _ = std::fs::remove_dir_all(&dest);
-    std::fs::rename(&extracted, &dest)?;
     link_current(&root, &name)?;
     // installed: the archive is not needed again (an install that failed after the download kept it for the next run)
     let _ = std::fs::remove_file(&aar);
     let _ = std::fs::remove_dir(aar.parent().unwrap());
-    say(&format!("metal: {} (metal and metallib use it)", dest.display()));
+    say(&format!("metal: installed at {}", dest.display()));
     Ok(0)
 }
 
@@ -688,11 +743,14 @@ impl Drop for Container {
     }
 }
 
-/// Runs Apple's `metal` or `metallib` from the installed Metal toolchain under Darling (`x86sim tool metal|metallib`:
-/// Swift Build's Metal tasks, xcrun, build/linux-metal.sh). Compiles at the same time share one container and run in
-/// parallel ([`Container`]).
+/// Runs `metal`, `metallib` or `applegpu-nt` under Darling. Concurrent compiles share
+/// one container and run in parallel ([`Container`]).
 pub fn run(tool: &str, args: &[OsString]) -> Result<i32> {
-    let tc = installed().context("Metal shaders need Apple's Metal toolchain: x86sim dev setup metal (downloads it from Apple, no Apple ID)")?;
+    let tc = if tool == "applegpu-nt" {
+        installed().filter(|t| has_native_files(t) && t.join("lib/air-nt/config.yaml").is_file()).context("install the native translator with x86sim dev setup metal --native")?
+    } else {
+        installed().context("Metal shaders need Apple's Metal toolchain: x86sim dev setup metal (downloads it from Apple, no Apple ID)")?
+    };
     let shim = tc.join("libmetalshim.dylib");
     if !shim.is_file() {
         build_shim(&tc, &mut |_| {}).context("Metal toolchain is missing libmetalshim.dylib; run x86sim dev setup metal")?;
@@ -807,6 +865,27 @@ mod tests {
     }
 
     #[test]
+    fn native_needs_runtime_and_only_the_current_plugins() {
+        let t = tempdir(&std::env::temp_dir(), "x86sim-metal-native").unwrap();
+        for file in NATIVE {
+            let path = t.0.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        assert!(!has_native_files(&t.0));
+        std::fs::create_dir(t.0.join(NATIVE_RUNTIME)).unwrap();
+        assert!(!has_native_files(&t.0));
+        std::fs::write(t.0.join(NATIVE_RUNTIME).join("ei_rt_hal200.metallib"), "").unwrap();
+        assert!(has_native_files(&t.0));
+        configure_native(&t.0).unwrap();
+        let config = std::fs::read_to_string(t.0.join("lib/air-nt/config.yaml")).unwrap();
+        assert_eq!(config.lines().filter(|s| *s == "- plugin: native").count(), 2);
+        for path in config.lines().filter_map(|s| s.strip_prefix("  path: ")) {
+            assert!(t.0.join(path).is_file());
+        }
+    }
+
+    #[test]
     fn finds_both_metal_and_metal_toolchain_dirs() {
         let t = std::env::temp_dir().join(format!("x86sim-metal-find-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&t);
@@ -880,7 +959,7 @@ mod tests {
         for b in ["", "../27B47", "27B47/x", "27 B47", "27B47\n", ".", "-rf", "aaaaaaaaaaaaaaaaa"] {
             assert!(!valid_build(b), "{b:?}");
         }
-        assert!(install(Some("../../x"), &mut |_| {}).is_err());
+        assert!(install(Some("../../x"), false, &mut |_| {}).is_err());
         // the partial download does not depend on the process: a second run resumes the first one's
         let r = Path::new("/d/metal");
         assert_eq!(partial_download(r, "27B47"), Path::new("/d/metal/downloads/metal-27B47.aar"));
