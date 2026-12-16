@@ -1177,6 +1177,10 @@ impl State {
                 self.commits += 1;
                 let (queue, cb) = (r.u64(), r.u64());
                 if let Err(e) = self.cb_commit(queue, cb, &mut r) {
+                    if cfg!(feature = "native-agx") {
+                        eprintln!("mtlvk: native command buffer {cb:#x} refused: {e}");
+                        crate::quit(1);
+                    }
                     if self.device.loss().is_some() {
                         crate::hang::mark_lost();
                     }
@@ -1937,15 +1941,33 @@ impl State {
         if r.short {
             return Err("truncated RPS_NEW".into());
         }
-        if let Some(dir) = std::env::var_os("MTLVK_CAPTURE_PIPELINES") {
+        let mut request = Wr::default();
+        let compiler = cfg!(feature = "native-agx") && std::env::var_os("ISIM_AGX_COMPILER").is_some();
+        let capture = std::env::var_os("MTLVK_CAPTURE_PIPELINES");
+        if capture.is_some() || compiler {
             let header = format!("colors {formats:?} depth {df} stencil {sf} samples {samples} topo {topo} vd {has_vd} layouts {nl} attrs {na} a2c {a2c} a2o {a2o} raster {raster}\n");
             let state = format!("{:?}\n{:?}\n{:?}\n{:?}\n", desc.color_attachments, desc.vertex_descriptor, self.func(vf)?.constants, self.func(ff).ok().map(|f| &f.constants));
-            if let Err(e) = self.capture_pipeline(&dir, id, &[("vert", vf), ("frag", ff)], header, Some(state)) {
-                eprintln!("mtlvk: capture render {id:#x}: {e}");
+            if compiler && ff != 0 {
+                let (vl, vn) = self.func_src.get(&vf).ok_or("missing vertex")?;
+                let (fl, fn_) = self.func_src.get(&ff).ok_or("missing fragment")?;
+                request.text(&format!("{header}vert: {vn}\nfrag: {fn_}\n")).text(&state);
+                for lib in [vl, fl] {
+                    let bytes = self.lib_bytes.get(lib).ok_or("missing library")?;
+                    request.u32(bytes.len() as u32).bytes(bytes);
+                }
+            }
+            if let Some(dir) = capture {
+                if let Err(e) = self.capture_pipeline(&dir, id, &[("vert", vf), ("frag", ff)], header, Some(state)) {
+                    eprintln!("mtlvk: capture render {id:#x}: {e}");
+                }
             }
         }
         let t0 = std::time::Instant::now();
-        let p = match self.device.new_render_pipeline_state(&desc, sampler_ids) {
+        #[cfg(feature = "native-agx")]
+        let result = self.device.native_render_pipeline_state(&desc, &request.0, sampler_ids);
+        #[cfg(not(feature = "native-agx"))]
+        let result = self.device.new_render_pipeline_state(&desc, sampler_ids);
+        let p = match result {
             Ok(p) => p,
             Err(e) => {
                 self.dump_failed(id, &[("vert", vf), ("frag", ff)], &format!("{e}\ncolors [{}] depth {df} stencil {sf} samples {samples}\n", formats.join(" ")));
@@ -2360,6 +2382,8 @@ impl State {
         let t_commit2 = t_commit.clone();
         let token = std::sync::Arc::new(std::sync::OnceLock::<u64>::new());
         let token2 = token.clone();
+        let draws = sum.draws + sum.indirect_draws;
+        let dispatches = sum.dispatches + sum.indirect_dispatches;
         cb.add_completed_handler(move |cb: &CommandBuffer| {
             if let Some(&t) = token2.get() {
                 crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed));
@@ -2400,6 +2424,15 @@ impl State {
                 );
             }
             let ok = matches!(cb.status(), CommandBufferStatus::Completed);
+            if cfg!(feature = "native-agx") {
+                if !ok {
+                    eprintln!("mtlvk: native command buffer {id:#x} failed on GPU");
+                    crate::quit(1);
+                }
+                if KNOBS.log_passes {
+                    eprintln!("mtlvk: native completed {id:#x} draws {draws} dispatches {dispatches}");
+                }
+            }
             let mut w = Wr::default();
             w.u64(id).u32(if ok { 4 } else { 5 }).u32(if ok { 0 } else { 1 }).f64(cb.gpu_start_time() as f64 / 1e9).f64(cb.gpu_end_time() as f64 / 1e9);
             out(EV_CB_DONE, 0, w.0);
@@ -2611,6 +2644,9 @@ impl State {
             C_CS_PIPELINE => {
                 let id = c.u64();
                 let failed = matches!(self.objs.get(&id), Some(Obj::PsoFailed));
+                if failed && cfg!(feature = "native-agx") {
+                    return Err(format!("native compute pipeline {id:#x} unavailable"));
+                }
                 self.skip_draws.set(failed);
                 if !failed {
                     enc.set_compute_pipeline_state(self.pso(id)?).map_err(e)?;
@@ -3296,8 +3332,15 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     }
 }
 
+#[cfg(feature = "native-agx")]
+mod siri;
+
 /// Exercises the handlers on this GPU the way metalhostd drives them, with a memfd as the app's memory.
 pub fn selftest(device: &Device) -> Res<()> {
+    #[cfg(feature = "native-agx")]
+    if let Some(path) = std::env::var_os("MTLVK_TEST_SIRI") {
+        return siri::run(device, std::path::Path::new(&path));
+    }
     let (tx, rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
     let tx = Mutex::new(tx);
     let mut s = State::new(
@@ -3311,6 +3354,34 @@ pub fn selftest(device: &Device) -> Res<()> {
     let mut r = Rd::new(&h);
     let (reg, _, _, _, nl) = (r.u64(), r.u64(), r.u64(), r.u32(), r.u32());
     println!("hello: registryID {reg:#x} name {}", String::from_utf8_lossy(r.bytes(nl as usize)));
+
+    #[cfg(feature = "native-agx")]
+    if let Some(path) = std::env::var_os("MTLVK_TEST_RENDER_SET") {
+        let data = std::fs::read(path).map_err(err("read render set"))?;
+        let mut rd = Rd::new(&data);
+        let count = rd.u32();
+        if count == 0 || count > 4096 {
+            return Err("invalid render set count".into());
+        }
+        for index in 0..count {
+            for op in [LIB_NEW, FUNC_NEW, LIB_NEW, FUNC_NEW, RPS_NEW] {
+                let len = rd.u32() as usize;
+                let msg = rd.bytes(len);
+                if rd.short || len < 8 || len > 16 << 20 {
+                    return Err(format!("invalid render set entry {index}"));
+                }
+                let reply = s.handle(op, msg, None).ok_or("missing pipeline reply")?;
+                if reply.get(..4) != Some(&[0; 4]) {
+                    return Err(format!("render set entry {index} op {op}"));
+                }
+                if op == RPS_NEW {
+                    s.rps(Rd::new(msg).u64())?;
+                }
+            }
+        }
+        println!("native render set: {count} pipelines created");
+        return Ok(());
+    }
 
     let plane = std::env::var_os("MTLVK_TEST_PLANE").map(std::path::PathBuf::from);
     let half = plane.is_some() && std::env::var_os("MTLVK_PLANE_HALF").is_some();

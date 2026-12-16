@@ -1,10 +1,435 @@
+diff --git a/src/aurora/compiler/agx3_graphics_program.c b/src/aurora/compiler/agx3_graphics_program.c
+index 6cc14bb2617..44a80b2c0d8 100644
+--- a/src/aurora/compiler/agx3_graphics_program.c
++++ b/src/aurora/compiler/agx3_graphics_program.c
+@@ -227,4 +227,6 @@ graphics_program_write_unpublished(
+        (desc->writes_sample_mask && !desc->fragment) ||
+        (!desc->fragment && desc->colour_classes) ||
++       (desc->owns_pixel_class_1 &&
++        (!desc->fragment || desc->colour_classes != 1)) ||
+        (desc->colour_classes &
+         ~BITFIELD_MASK(AGX3_G17P_MAX_COLOUR_PARTITIONS)) ||
+@@ -245,4 +247,5 @@ graphics_program_write_unpublished(
+    const enum agx_ioto_g17p_program_stage stage =
+       !desc->fragment ? AGX_IOTO_G17P_PROGRAM_VERTEX_COMPUTE :
++      desc->owns_pixel_class_1 ? AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT :
+       desc->writes_sample_mask ? AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT :
+                                 AGX_IOTO_G17P_PROGRAM_FRAGMENT;
+@@ -255,5 +258,5 @@ graphics_program_write_unpublished(
+    size_t generated_relocation_count = 0;
+    if (!desc->uniform_range_count) {
+-      if (desc->preshader) {
++      if (desc->preshader || desc->owns_pixel_class_1) {
+          if (!agx_ioto_g17p_program_compose_with_preshader(
+                 desc->program_va, NULL, 0, NULL, 0, &tail, stage, colour_classes,
+@@ -325,5 +328,5 @@ graphics_program_write_unpublished(
+       if (!body_generated ||
+           copy_offset > body_size ||
+-          !(desc->preshader
++          !(desc->preshader || desc->owns_pixel_class_1
+                ? agx_ioto_g17p_program_compose_with_preshader(
+                     desc->program_va, body, copy_offset, body + copy_offset,
+@@ -425,5 +428,6 @@ agx3_g17p_vertex_inline_imm_program_generate(
+    if (!agx_chip_native_agx3(chip) || !desc || !uniform_halfs || !program ||
+        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
+-       desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
++       desc->fragment || desc->writes_sample_mask || desc->owns_pixel_class_1 ||
++       desc->colour_classes ||
+        desc->preloaded_root || desc->constant_program.code_size ||
+        desc->preshader || desc->threadgroup_memory_size_B ||
+@@ -555,4 +559,5 @@ graphics_program_shape_equal(
+        a->patchable != b->patchable ||
+        a->writes_sample_mask != b->writes_sample_mask ||
++       a->owns_pixel_class_1 != b->owns_pixel_class_1 ||
+        a->colour_classes != b->colour_classes ||
+        a->imageblock.sample_size_B != b->imageblock.sample_size_B ||
+@@ -821,5 +826,5 @@ g18g_graphics_program_generate(
+          desc->threadgroup_memory_size_B > 32768 ||
+          (desc->threadgroup_memory_size_B & 63))) ||
+-       desc->colour_classes > 7 ||
++       desc->owns_pixel_class_1 || desc->colour_classes > 7 ||
+        (!desc->fragment && desc->colour_classes) ||
+        /* Admitted imageblock shapes: 32x32 1x with 0 (depth-only) or 8-byte
+diff --git a/src/aurora/compiler/agx3_graphics_program.h b/src/aurora/compiler/agx3_graphics_program.h
+index db533c19240..4b2019266d0 100644
+--- a/src/aurora/compiler/agx3_graphics_program.h
++++ b/src/aurora/compiler/agx3_graphics_program.h
+@@ -58,4 +58,6 @@ struct agx3_g17p_graphics_program_desc {
+    bool fragment;
+    bool writes_sample_mask;
++   /* The imported fragment owns both low pixel classes in addition to RT0. */
++   bool owns_pixel_class_1;
+    uint8_t colour_classes;
+    struct agx_ioto_g17p_imageblock imageblock;
+diff --git a/src/aurora/compiler/agx3c_graphics_program.c b/src/aurora/compiler/agx3c_graphics_program.c
+index 108a04ef8b0..6aed2a3503c 100644
+--- a/src/aurora/compiler/agx3c_graphics_program.c
++++ b/src/aurora/compiler/agx3c_graphics_program.c
+@@ -48,5 +48,9 @@ g17g_graphics_program_generate(
+         stage != AGX_IOTO_G17G_PROGRAM_VERTEX &&
+         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
+-        stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT) ||
++        stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
++        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) ||
++       (desc->owns_pixel_class_1 &&
++        (stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
++         !desc->fragment || desc->colour_classes != 1)) ||
+        !desc->nr_gprs || desc->nr_gprs > 256 ||
+        desc->scratch_size > UINT16_MAX * 4u ||
+@@ -265,4 +269,5 @@ agx3_g17g_graphics_program_generate(
+       !desc                      ? AGX_IOTO_G17G_PROGRAM_VERTEX
+       : !desc->fragment          ? AGX_IOTO_G17G_PROGRAM_VERTEX
++      : desc->owns_pixel_class_1 ? AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT
+       : desc->writes_sample_mask ? AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT
+                                  : AGX_IOTO_G17G_PROGRAM_FRAGMENT;
+@@ -331,4 +336,5 @@ agx3_g17g_graphics_program_template_generate(
+    const enum agx_ioto_g17g_program_stage stage =
+       !desc->fragment ? AGX_IOTO_G17G_PROGRAM_VERTEX
++      : desc->owns_pixel_class_1 ? AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT
+       : desc->writes_sample_mask ? AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT
+                                  : AGX_IOTO_G17G_PROGRAM_FRAGMENT;
+@@ -367,5 +373,6 @@ agx3_g17g_vertex_inline_imm_program_generate(
+    if (!agx_chip_g17_m5(chip) || !desc || !uniform_halfs || !program ||
+        dword_count == 0 || dword_count > AGX3_INLINE_IMM_MAX_DWORDS ||
+-       desc->fragment || desc->writes_sample_mask || desc->colour_classes ||
++       desc->fragment || desc->writes_sample_mask || desc->owns_pixel_class_1 ||
++       desc->colour_classes ||
+        desc->preloaded_root || desc->constant_program.code_size ||
+        desc->preshader || desc->threadgroup_memory_size_B ||
+diff --git a/src/aurora/lib/agx_ioto_program_core.c b/src/aurora/lib/agx_ioto_program_core.c
+index 3cf371f12d6..7fe904814c0 100644
+--- a/src/aurora/lib/agx_ioto_program_core.c
++++ b/src/aurora/lib/agx_ioto_program_core.c
+@@ -715,8 +715,15 @@ agx_ioto_g17p_program_compose_with_preshader(
+    case AGX_IOTO_G17P_PROGRAM_FRAGMENT:
+    case AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT:
++   case AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT:
+       if (!g17p_fragment_pixrel_compose(
+-             colour_classes,
+-             stage == AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT, pixrel))
++             colour_classes, stage != AGX_IOTO_G17P_PROGRAM_FRAGMENT, pixrel))
+          return false;
++      /* Xgc consumes 7 and 8, then releases 2, 1 and 12. The loader
++       * releases the complement (GPU_METADATA_2 field 1 = 0x2f0). */
++      if (stage == AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT) {
++         if (colour_classes != 1)
++            return false;
++         pixrel[3] &= ~2u;
++      }
+       protocol = pixrel;
+       protocol_size = sizeof(pixrel);
+@@ -1062,4 +1069,5 @@ agx_ioto_m5_resource_program_compose_classes(
+         stage != AGX_IOTO_G17G_PROGRAM_FRAGMENT &&
+         stage != AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT &&
++        stage != AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT &&
+         stage != AGX_IOTO_G17G_PROGRAM_EOT &&
+         stage != AGX_IOTO_G17G_PROGRAM_BACKGROUND &&
+@@ -1086,7 +1094,9 @@ agx_ioto_m5_resource_program_compose_classes(
+    const bool pixel_release = stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
+                               stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
++                              stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT ||
+                               stage == AGX_IOTO_G17G_PROGRAM_BACKGROUND;
+    if (stage == AGX_IOTO_G17G_PROGRAM_FRAGMENT ||
+-       stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT) {
++       stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT ||
++       stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) {
+       /* HAL300 PIXREL for 0x2ff with the shader's colour classes
+        * removed. Sparse targets retain their own class pair. */
+@@ -1106,4 +1116,10 @@ agx_ioto_m5_resource_program_compose_classes(
+       if (stage == AGX_IOTO_G17G_PROGRAM_COVERAGE_FRAGMENT)
+          base[prefix_size] &= ~8u;
++      /* HAL300 puts bits 0 and 1 of the release mask at bits 3 and 4. */
++      if (stage == AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT) {
++         if (colour_classes != 1)
++            return false;
++         base[prefix_size] &= ~24u;
++      }
+    }
+    if (stage == AGX_IOTO_G17G_PROGRAM_BACKGROUND) {
+diff --git a/src/aurora/lib/agx_ioto_program_core.h b/src/aurora/lib/agx_ioto_program_core.h
+index 1db53967f7c..c6332703c23 100644
+--- a/src/aurora/lib/agx_ioto_program_core.h
++++ b/src/aurora/lib/agx_ioto_program_core.h
+@@ -146,4 +146,6 @@ enum agx_ioto_g17g_program_stage {
+    AGX_IOTO_G17G_PROGRAM_MESH,
+    AGX_IOTO_G17G_PROGRAM_OBJECT,
++   /* RT0 plus fragment-owned classes 0 and 1. */
++   AGX_IOTO_G17G_PROGRAM_DUAL_FRAGMENT,
+ };
+
+@@ -173,4 +175,5 @@ enum agx_ioto_g17p_program_stage {
+    AGX_IOTO_G17P_PROGRAM_FRAGMENT,
+    AGX_IOTO_G17P_PROGRAM_COVERAGE_FRAGMENT,
++   AGX_IOTO_G17P_PROGRAM_DUAL_FRAGMENT,
+ };
+
+diff --git a/src/aurora/vulkan/hk_agx3_ioto_program_core.c b/src/aurora/vulkan/hk_agx3_ioto_program_core.c
+index 1f31ef352d5..1994e742f5a 100644
+--- a/src/aurora/vulkan/hk_agx3_ioto_program_core.c
++++ b/src/aurora/vulkan/hk_agx3_ioto_program_core.c
+@@ -284,4 +284,5 @@ hk_agx3_g17p_shared_graphics_desc(
+       .fragment = desc->fragment,
+       .writes_sample_mask = desc->writes_sample_mask,
++      .owns_pixel_class_1 = desc->owns_pixel_class_1,
+       .colour_classes = desc->colour_classes,
+       .imageblock = desc->imageblock,
+diff --git a/src/aurora/vulkan/hk_agx3_ioto_program_core.h b/src/aurora/vulkan/hk_agx3_ioto_program_core.h
+index e3e58a0f900..7a7747b8599 100644
+--- a/src/aurora/vulkan/hk_agx3_ioto_program_core.h
++++ b/src/aurora/vulkan/hk_agx3_ioto_program_core.h
+@@ -50,4 +50,6 @@ struct hk_agx3_g17p_graphics_program_desc {
+    bool fragment;
+    bool writes_sample_mask;
++   /* The imported fragment owns both low pixel classes in addition to RT0. */
++   bool owns_pixel_class_1;
+    uint8_t colour_classes;
+    struct agx_ioto_g17p_imageblock imageblock;
 diff --git a/src/aurora/vulkan/hk_cmd_buffer.c b/src/aurora/vulkan/hk_cmd_buffer.c
-index c4f3c45483a..cddcefe1b1a 100644
+index c4f3c45483a..a5aa614815b 100644
 --- a/src/aurora/vulkan/hk_cmd_buffer.c
 +++ b/src/aurora/vulkan/hk_cmd_buffer.c
-@@ -5128,4 +5128,42 @@ hk_g17p_graphics_uniform_ranges(
+@@ -54,4 +54,5 @@
+ #include "c11/threads.h"
+ #include "util/cache_ops.h"
++#include "util/half_float.h"
+ #include "util/os_misc.h"
+ #include "util/u_atomic.h"
+@@ -5116,4 +5117,229 @@ hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
+ }
+
++/* GPU_LD_MD field 4 contains AIR sampler words, not packed hardware
++ * descriptors. Slot zero may be the linker's pixel-coordinate sampler.
++ * Keep it in place so subsequent SMP indices continue to match.
++ */
++static bool
++isim_const_sampler(enum agx_chip chip, uint64_t word,
++                   struct agx_native_sampler_descriptor *out)
++{
++   static const enum agx_wrap wrap[] = {
++      AGX_WRAP_CLAMP_TO_BORDER, AGX_WRAP_CLAMP_TO_EDGE,
++      AGX_WRAP_REPEAT, AGX_WRAP_MIRRORED_REPEAT,
++   };
++   const unsigned s = word & 7, t = (word >> 3) & 7, r = (word >> 6) & 7;
++   const unsigned mag = (word >> 9) & 3, min = (word >> 11) & 3;
++   const unsigned mip = (word >> 13) & 3, compare = (word >> 16) & 15;
++
++   /* Ordinary sample/read only. Reject unknown flags, reduction, depth
++    * comparison, custom borders and filter encodings rather than guessing.
++    */
++   if (word >> 56 != 0x80 || s >= ARRAY_SIZE(wrap) || t >= ARRAY_SIZE(wrap) ||
++       r >= ARRAY_SIZE(wrap) || mag > 1 || min > 1 || mip > 2 ||
++       (compare != 0 && compare != 8))
++      return false;
++
++   const struct agx_native_sampler_state state = {
++      .minimum_lod = _mesa_half_to_float((uint16_t)(word >> 24)),
++      .maximum_lod = _mesa_half_to_float((uint16_t)(word >> 40)),
++      .maximum_anisotropy = 1 + ((word >> 20) & 15),
++      .magnify = mag ? AGX_FILTER_LINEAR : AGX_FILTER_NEAREST,
++      .minify = min ? AGX_FILTER_LINEAR : AGX_FILTER_NEAREST,
++      .mip_filter = mip == 2 ? AGX_MIP_FILTER_LINEAR :
++                    mip == 1 ? AGX_MIP_FILTER_NEAREST : AGX_MIP_FILTER_NONE,
++      .wrap_s = wrap[s],
++      .wrap_t = wrap[t],
++      .wrap_r = wrap[r],
++      .pixel_coordinates = !!(word & BITFIELD_BIT(15)),
++      .compare_func = AGX_COMPARE_FUNC_LEQUAL,
++      .border_colour = AGX_BORDER_COLOUR_TRANSPARENT_BLACK,
++      .reduction_mode = AGX_NATIVE_SAMPLER_REDUCTION_WEIGHTED_AVERAGE,
++   };
++   return agx_pack_native_sampler(chip, out, &state);
++}
++
++/* The private iSim runtime keeps live indices in set 1 immutable until the
++ * draw retires. Other indices in the same arrays can change concurrently.
++ * Read only the indexed records, never snapshot the whole set.
++ */
++static bool
++isim_stage_tables(struct hk_cmd_buffer *cmd, const struct hk_descriptor_state *desc,
++                  unsigned first, uint32_t textures, uint32_t samplers,
++                  const uint64_t *constants, unsigned constant_count,
++                  uint64_t tables[2])
++{
++   struct hk_device *dev = hk_cmd_buffer_device(cmd);
++   const enum agx_chip chip = dev->dev.chip;
++   const enum agx_descriptor_generation gen = agx_chip_descriptor_generation(chip);
++   const unsigned nt = util_bitcount(textures), ns = util_bitcount(samplers);
++   const struct hk_descriptor_set *set = desc->sets[1];
++   struct agx_native_texture_descriptor tex[16] = {0};
++   struct agx_native_sampler_descriptor smp[16];
++
++   tables[0] = tables[1] = 0;
++   if (!agx_descriptor_generation_is_agx3(gen) || first > 16 ||
++       nt + ns > 16 - first || constant_count > ARRAY_SIZE(smp) - ns ||
++       (constant_count && !constants) ||
++       agx_chip_sampler_heap_element_size(chip) != sizeof(smp[0]))
++      return false;
++
++   if ((nt || ns) &&
++       (!set || !set->layout || !set->mapped_ptr ||
++        set->layout->descriptor_generation != gen ||
++        (desc->buffer_active | desc->push_active) & BITFIELD_BIT(1)))
++      return false;
++
++   /* Resource IDs occupy 64 bits each. Their low word is the array index.
++    * Both tables are dense, in increasing Metal slot order. */
++   for (unsigned i = 0; i < nt + ns; ++i) {
++      const unsigned slot = first + i;
++      const bool image = i < nt;
++      const unsigned binding = image ? 0 : 2;
++      if (!(desc->push_written_dwords & BITFIELD64_BIT(2 * slot)) ||
++          set->layout->binding_count <= binding)
++         return false;
++
++      uint32_t index;
++      memcpy(&index, desc->root.push + 8 * slot, sizeof(index));
++      const struct hk_descriptor_set_binding_layout *b =
++         &set->layout->binding[binding];
++      const uint64_t offset = b->offset + (uint64_t)index * b->stride;
++      struct hk_sampled_image_descriptor entry;
++      if (b->type != (image ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE :
++                              VK_DESCRIPTOR_TYPE_SAMPLER) ||
++          index >= b->array_size || b->stride < sizeof(entry) ||
++          offset > set->size || set->size - offset < sizeof(entry))
++         return false;
++
++      memcpy(&entry, (const uint8_t *)set->mapped_ptr + offset, sizeof(entry));
++      if (image) {
++         tex[i] = entry.tex;
++         if (!index) {
++            if (!hk_set_null_native_texture(gen, &tex[i]))
++               return false;
++         } else if (gen == AGX_DESCRIPTOR_GENERATION_9) {
++            /* Undo hk_image_view's 2D-to-array lowering for Metal SMP.
++             * Keep 3D LUTs and multi-layer views in their native form. */
++            agx_unpack(NULL, tex[i].opaque, TEXTURE_GEN9, view);
++            if (view.dimension == AGX_TEXTURE_DIMENSION_2D_ARRAY &&
++                view.depth == 1) {
++               view.dimension = AGX_TEXTURE_DIMENSION_2D;
++               if (!view.extended && !view.compressed)
++                  view.page_aligned_layers = false;
++               AGX_TEXTURE_GEN9_pack(tex[i].opaque, &view);
++            }
++         }
++      } else {
++         const uint16_t heap = hk_sampler_heap_index(
++            set->layout->native_sampler_indices, entry.sw.sampler_index);
++         if (heap == UINT16_MAX || dev->samplers.table.desc_size != sizeof(smp[0]))
++            return false;
++
++         const void *src = hk_descriptor_table_entry(&dev->samplers.table, heap);
++         if (!src)
++            return false;
++         memcpy(&smp[i - nt], src, sizeof(smp[0]));
++      }
++   }
++
++   for (unsigned i = 0; i < constant_count; ++i) {
++      if (!isim_const_sampler(chip, constants[i], &smp[ns + i]))
++         return false;
++   }
++
++   if (nt)
++      tables[0] = hk_pool_upload(cmd, tex, nt * sizeof(tex[0]), 32);
++   if (ns + constant_count)
++      tables[1] = hk_pool_upload(cmd, smp, (ns + constant_count) * sizeof(smp[0]), 32);
++
++   return (!nt || tables[0]) && (!(ns + constant_count) || tables[1]);
++}
++
++/* SiriBlur: sampled texture table at u0, writable image table at u4,
++ * constexpr sampler table at u8, LOD and direction buffer addresses at
++ * u12/u16. The constant program exports u20..35. Load the promoted LOD
++ * directly from GPU memory and the compiler literals into u36..47. */
++bool
++hk_isim_siri_ranges(struct hk_cmd_buffer *cmd,
++                    struct agx3_ioto_uniform_range *ranges, size_t *count)
++{
++   if (!cmd)
++      return false; /* No bound resources at prewarm time. */
++
++   const struct hk_descriptor_state *desc = &cmd->state.cs.descriptors;
++   if ((desc->push_written_dwords & 0xfff) != 0xfff)
++      return false;
++
++   uint64_t args[6];
++   memcpy(args, desc->root.push, sizeof(args));
++   const uint32_t input = args[0], output = args[1];
++   if (!input || !output || input == output)
++      return false;
++
++   const uint64_t sampler = UINT64_C(0x807bff0000084a49);
++   uint64_t tables[2];
++   if (!isim_stage_tables(cmd, desc, 0, 1, 0, &sampler, 1, tables))
++      return false;
++
++   const struct hk_descriptor_set *set = desc->sets[1];
++   if (set->layout->binding_count <= 1)
++      return false;
++   const struct hk_descriptor_set_binding_layout *b = &set->layout->binding[1];
++   const uint64_t offset = b->offset + (uint64_t)output * b->stride +
++                           offsetof(struct hk_storage_image_descriptor, pbe);
++   struct agx_native_pbe_descriptor pbe[2] = {0};
++   if (b->type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE || output >= b->array_size ||
++       b->stride < sizeof(struct hk_storage_image_descriptor) ||
++       offset > set->size || set->size - offset < sizeof(pbe[1]))
++      return false;
++
++   /* IMGWCI uses immediate image index 1 (field 91), counting the
++    * preceding sampled texture. Its heap base is uniform half 4. */
++   memcpy(&pbe[1], (const uint8_t *)set->mapped_ptr + offset, sizeof(pbe[1]));
++   uint64_t ptrs[5] = {
++      tables[0], hk_pool_upload(cmd, pbe, sizeof(pbe), 32), tables[1],
++   };
++   if (!ptrs[1])
++      return false;
++   for (unsigned i = 0; i < 2; ++i) {
++      /* Invert pipeline::address_word; validate offset and allocation length
++       * from the corresponding BufferBounds field before the CProg loads. */
++      const uint64_t bounds = args[3 + 2 * i];
++      const uint32_t lo = bounds, len = bounds >> 32;
++      const uint64_t address = args[2 + 2 * i] + (UINT64_C(1) << 31);
++      if (!address || address >= (UINT64_C(1) << 48) || lo > len ||
++          len - lo < (i ? 1 : 4) || (!i && (address & 3)))
++         return false;
++      ptrs[3 + i] = address;
++   }
++   const uint16_t literals[10] = {0x2c7f, 0x3344, 0x350f, 0, 0xffff};
++   ranges[0] = (struct agx3_ioto_uniform_range){
++      .start_halfs = 0, .size_halfs = 20,
++      .address = hk_pool_upload(cmd, ptrs, sizeof(ptrs), 8),
++   };
++   ranges[1] = (struct agx3_ioto_uniform_range){
++      .start_halfs = 36, .size_halfs = 2, .address = ptrs[3],
++   };
++   ranges[2] = (struct agx3_ioto_uniform_range){
++      .start_halfs = 38, .size_halfs = 10,
++      .address = hk_pool_upload(cmd, literals, sizeof(literals), 4),
++   };
++   *count = 3;
++   return ranges[0].address && ranges[2].address;
++}
++
++static bool
++isim_resource_tables(struct hk_cmd_buffer *cmd, unsigned first,
++                     uint32_t textures, uint32_t samplers,
++                     const uint64_t *constants, unsigned constant_count,
++                     uint64_t tables[2])
++{
++   return isim_stage_tables(cmd, &cmd->state.gfx.descriptors, first, textures,
++                            samplers, constants, constant_count, tables);
++}
++
++#include "hk_isim_ranges.h"
++
+ /* sources, when not NULL, receives each range's enum hk_g17p_range_source.
+  * Root ranges address root_ptr, the root this stage's program follows. */
+@@ -5128,4 +5354,45 @@ hk_g17p_graphics_uniform_ranges(
     if (!sources)
        sources = ignored_sources;
++   if (unlikely(s->info.isim_recipe))
++      return isim_graphics_ranges(cmd, s, ranges, range_count, sources);
++
 +   /* Plane shaders always use GPU memory at execution time. No CPU
 +    * access to mapped Metal buffers, including for the promoted matrix.
 +    * Rebuild these ranges on rebind rather than replaying a stale VA. */
@@ -45,7 +470,7 @@ index c4f3c45483a..cddcefe1b1a 100644
 +
     /* A range whose source is not recorded below is not re-derivable: the
      * compact launcher cache must then republish rather than patch it. */
-@@ -5198,4 +5236,15 @@ hk_g17p_graphics_uniform_ranges(
+@@ -5198,4 +5465,15 @@ hk_g17p_graphics_uniform_ranges(
        }
 
 +      /* Vfx promotes its entire matrix from the second bound buffer. Use
@@ -61,7 +486,7 @@ index c4f3c45483a..cddcefe1b1a 100644
 +
        /* The compiler's vertex ABI reserves these independent ranges after
         * attribute bases/clamps. Direct draws already upload baseVertex and
-@@ -5338,4 +5387,12 @@ hk_g17p_graphics_uniform_ranges(
+@@ -5338,4 +5616,12 @@ hk_g17p_graphics_uniform_ranges(
           return hk_g17p_graphics_ranges_refused(range_count, count);
 
 +      /* hk_image_view promotes sampled 2D views to arrays for Mesa's
@@ -74,7 +499,7 @@ index c4f3c45483a..cddcefe1b1a 100644
 +
        /* On HAL200 compiler bindpoints 0x31/0x35 are the texture and sampler
         * table addresses, at driver qwords +0xc0/+0xe0. Render state carries
-@@ -5353,21 +5410,32 @@ hk_g17p_graphics_uniform_ranges(
+@@ -5353,21 +5639,32 @@ hk_g17p_graphics_uniform_ranges(
        uint64_t pointers_va;
        if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
 -          !memcmp(cached->pointers, pointers, sizeof(pointers))) {
@@ -116,15 +541,58 @@ index c4f3c45483a..cddcefe1b1a 100644
 +            memcpy(cached->pointers, key, sizeof(key));
              memcpy(cached->published, published, sizeof(published));
              cached->address = pointers_va;
+@@ -6627,4 +6924,5 @@ hk_g17p_graphics_program_desc_init(
+          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
++      .owns_pixel_class_1 = s->info.isim_xgc,
+       .colour_classes = linked->b.g17p_colour_classes,
+       .imageblock = {
+@@ -9110,4 +9408,5 @@ hk_lazy_twin_upload_agx3_graphics_program(
+          fragment && (pass_type == AGX_PASS_TYPE_PUNCH_THROUGH ||
+                       pass_type == AGX_PASS_TYPE_TRANSLUCENT_PUNCH_THROUGH),
++      .owns_pixel_class_1 = s->info.isim_xgc,
+       .colour_classes = linked->b.g17p_colour_classes,
+    };
+diff --git a/src/aurora/vulkan/hk_cmd_buffer.h b/src/aurora/vulkan/hk_cmd_buffer.h
+index a55a26ea3f4..7c9aa5d9e91 100644
+--- a/src/aurora/vulkan/hk_cmd_buffer.h
++++ b/src/aurora/vulkan/hk_cmd_buffer.h
+@@ -7730,4 +7730,6 @@ bool hk_g17p_dma_ranges(const struct hk_descriptor_state *desc,
+                         size_t max_ranges, size_t *count_io,
+                         uint8_t *sources);
++bool hk_isim_siri_ranges(struct hk_cmd_buffer *cmd,
++                         struct agx3_ioto_uniform_range *ranges, size_t *count);
+ bool hk_g17p_graphics_uniform_ranges(
+    struct hk_cmd_buffer *cmd, struct hk_shader *s,
+diff --git a/src/aurora/vulkan/hk_cmd_dispatch.c b/src/aurora/vulkan/hk_cmd_dispatch.c
+index 0aee5c5c07f..3047b14dca0 100644
+--- a/src/aurora/vulkan/hk_cmd_dispatch.c
++++ b/src/aurora/vulkan/hk_cmd_dispatch.c
+@@ -1483,4 +1483,7 @@ hk_g17p_compute_uniform_ranges(
+       return false;
+
++   if (unlikely(s->info.isim_siri_blur))
++      return hk_isim_siri_ranges(cmd, ranges, range_count);
++
+    /* Ordinary compute pipelines, including meta, publish their uniform DMA
+     * spans here on chips with direct compute uniform DMA (native AGX3 and
+@@ -1764,4 +1767,5 @@ hk_g17p_build_compute_program(struct hk_cmd_buffer *cmd, struct hk_cs *cs,
+    const bool cache_eligible =
+       !internal_graphics && !s->b.info.uses_ray_traversal &&
++      !s->info.isim_siri_blur &&
+       kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
+       cmd->state.cs.descriptors.push_dirty == 0;
 diff --git a/src/aurora/vulkan/hk_cmd_draw.c b/src/aurora/vulkan/hk_cmd_draw.c
-index c006c2a2635..61e8166f392 100644
+index c006c2a2635..e5b555bbfac 100644
 --- a/src/aurora/vulkan/hk_cmd_draw.c
 +++ b/src/aurora/vulkan/hk_cmd_draw.c
-@@ -13492,4 +13492,36 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
+@@ -13492,4 +13492,55 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
  }
 
 +/* The Metal export sequence is specialized for opaque, single-sample
 + * RGBA8, using pixel class pair 0. A different layout needs another shader. */
++#include "hk_isim.h"
++
 +static bool
 +isim_link_compatible(bool fragment, const struct hk_shader_info *info, const void *key)
 +{
@@ -135,6 +603,23 @@ index c006c2a2635..61e8166f392 100644
 +
 +   const struct hk_fast_link_key_fs *fs = key;
 +   const struct agx_fs_epilog_key *e = &fs->epilog;
++   if (info->isim_recipe) {
++      const struct isim_recipe *r = isim_recipe_for(info->isim_recipe);
++      if (!r || fs->prolog.statistics || fs->prolog.line_stipple ||
++          e->nr_samples != r->samples || e->api_sample_mask != BITFIELD_MASK(r->samples) ||
++          e->native_spills || e->blend.logicop_enable || e->blend.alpha_to_coverage ||
++          e->blend.alpha_to_one)
++         return false;
++      for (unsigned rt = 0; rt < 2; ++rt) {
++         if (!r->masks[rt] && e->rt_formats[rt] == PIPE_FORMAT_NONE)
++            continue;
++         if (e->rt_formats[rt] != r->formats[rt] ||
++             (r->masks[rt] && (e->remap[rt] != rt || (e->preserve_rt & BITFIELD_BIT(rt)))) ||
++             (e->blend.rt[rt].colormask & r->masks[rt]) != r->masks[rt])
++            return false;
++      }
++      return true;
++   }
 +   const unsigned format = info->isim_plane_format ? info->isim_plane_format :
 +      info->isim_vfx ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM;
 +   if (info->isim_plane_format && e->rt_formats[1] != PIPE_FORMAT_NONE &&
@@ -157,7 +642,7 @@ index c006c2a2635..61e8166f392 100644
 +
  static __attribute__((noinline)) struct hk_linked_shader *
  hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
-@@ -13516,4 +13548,13 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
+@@ -13516,4 +13567,13 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
        if (promote_fast)
           hk_shader_fast_link_promote_locked(shader, linked);
 +   } else if (shader->info.isim_monolithic) {
@@ -165,13 +650,13 @@ index c006c2a2635..61e8166f392 100644
 +      linked = isim_link_compatible(fs, &shader->info, key)
 +                  ? hk_fast_link(dev, fs, shader, NULL, NULL, 0) : NULL;
 +      if (linked) {
-+         linked->fs_color_written = fs ? 1 : 0;
++         linked->fs_color_written = fs ? shader->b.info.color_rts_written : 0;
 +         hk_shader_fast_link_publish_locked_hashed(
 +            shader, linked, key, key_size, key_hash, promote_fast);
 +      }
     } else {
        if (shader->info.stage == MESA_SHADER_VERTEX)
-@@ -18773,4 +18814,7 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
+@@ -18773,4 +18833,7 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
        }
 
 +      if (unlikely(sw_vs->info.isim_vfx))
@@ -179,10 +664,22 @@ index c006c2a2635..61e8166f392 100644
 +
        base_changed |= desc->root.draw.attrib_base[slot] != base;
        clamp_changed |= desc->root.draw.attrib_clamps[slot] != clamp;
-@@ -18782,5 +18826,23 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
+@@ -18782,5 +18845,35 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
     }
 
 -   if (stride_changed)
++   if (unlikely(sw_vs->info.isim_recipe)) {
++      const struct isim_recipe *r = isim_recipe_for(sw_vs->info.isim_recipe);
++      for (unsigned i = 0; i < r->buffers; ++i) {
++         if (desc->root.draw.attrib_base[i] != gfx->vb[i].addr ||
++             desc->root.draw.attrib_clamps[i] != MIN2(UINT32_MAX, gfx->vb[i].range)) {
++            desc->root.draw.attrib_base[i] = gfx->vb[i].addr;
++            desc->root.draw.attrib_clamps[i] = MIN2(UINT32_MAX, gfx->vb[i].range);
++            stride_changed = true;
++         }
++      }
++   }
++
 +   /* The plane CProg imports VB0 from the root. Include VB1 as well
 +    * so a colour-only rebind invalidates the fragment launch. */
 +   if (unlikely(sw_vs->info.isim_plane_format)) {
@@ -204,16 +701,16 @@ index c006c2a2635..61e8166f392 100644
 +   } else if (stride_changed)
        hk_root_mark_dirty(desc);
     else if (base_changed || clamp_changed)
-@@ -22489,5 +22551,7 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
+@@ -22489,5 +22582,7 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
  {
     return hw_vs && hw_vs == sw_vs && linked_vs && !linked_vs->sw_indexing &&
 -          !hw_vs->b.info.uses_draw_id;
 +          !hw_vs->b.info.uses_draw_id &&
 +          !(hw_vs->info.isim_monolithic &&
-+            (hw_vs->info.vs.attribs_read || hw_vs->info.isim_plane_format));
++            (hw_vs->info.vs.attribs_read || hw_vs->info.isim_plane_format || hw_vs->info.isim_recipe));
  }
 
-@@ -24254,4 +24318,33 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+@@ -24254,4 +24349,33 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
  }
 
 +/* The Metal quad reads one 16-byte XYUV record per vertex, with no
@@ -247,14 +744,19 @@ index c006c2a2635..61e8166f392 100644
 +
  static __attribute__((hot)) void
  hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
-@@ -24266,4 +24359,17 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+@@ -24266,4 +24390,22 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
        return;
 
 +   const struct hk_api_shader *vs_obj = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
 +   if (unlikely(vs_obj && vs_obj->variants[HK_VS_VARIANT_HW].info.isim_monolithic)) {
 +      const struct hk_shader_info *vs = &vs_obj->variants[HK_VS_VARIANT_HW].info;
 +      const struct hk_addr_range *vb = cmd->state.gfx.vb;
-+      if ((vs->isim_plane_format &&
++      const struct agx_shader_info *info = &vs_obj->variants[HK_VS_VARIANT_HW].b.info;
++      /* siriChipVert selects one of six transforms via instance_id. */
++      if ((vs->isim_recipe && info->uses_base_param &&
++           (agx_is_indirect(draw_.b) || draw_.start_instance > 6 ||
++            draw_.b.count[1] > 6 - draw_.start_instance || vb[1].range < 466)) ||
++          (vs->isim_plane_format &&
 +           (!vb[0].addr || !vb[1].addr || ((vb[0].addr | vb[1].addr) & 3) ||
 +            vb[0].range < 28 || vb[1].range < 36)) ||
 +          (vs->vs.attribs_read && !isim_draw_valid(cmd, &draw_, vs->isim_vfx))) {
@@ -265,11 +767,798 @@ index c006c2a2635..61e8166f392 100644
 +
     /* This draw consumes the dirty state the cached direct draw relies on
      * seeing; it re-arms at the end if it is a plain direct draw. */
+diff --git a/src/aurora/vulkan/hk_isim.h b/src/aurora/vulkan/hk_isim.h
+new file mode 100644
+index 00000000000..b58de4c63b1
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim.h
+@@ -0,0 +1,32 @@
++/* Private ABI of the tables generated from the applegpu-nt pipeline. */
++#pragma once
++#include <stdint.h>
++
++struct isim_load {
++   uint16_t start, count;
++   uint8_t binding;
++   uint32_t offset;
++   uint8_t literal[128];
++};
++
++struct isim_stage {
++   char digest[65];
++   uint32_t size, entry, pre_size, scratch, pre_scratch;
++   uint16_t gprs, staging, pre_gprs, pre_staging, uniforms;
++   uint64_t live;
++   uint8_t ptr_base, ptr_count, pointers[16], load_count;
++   struct isim_load loads[12];
++   uint32_t textures, samplers;
++   uint8_t first, constant_count;
++   uint64_t constants[16];
++};
++
++struct isim_recipe {
++   struct isim_stage stages[2];
++   unsigned formats[2];
++   uint8_t masks[2], samples, buffers, classes;
++   uint16_t release;
++   bool packed;
++};
++
++const struct isim_recipe *isim_recipe_for(unsigned id);
+diff --git a/src/aurora/vulkan/hk_isim_compute.h b/src/aurora/vulkan/hk_isim_compute.h
+new file mode 100644
+index 00000000000..8447fd51420
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim_compute.h
+@@ -0,0 +1,109 @@
++/*
++ * Copyright 2026 Aurora Silicon
++ * SPDX-License-Identifier: MIT
++ *
++ * Private native compute import, included after the shader lifecycle helpers.
++ * The accepted .text is the complete Apple-compiled SiriBlur shader. Both its
++ * constant program and main are authenticated before executable allocation.
++ */
++PUBLIC VkResult
++isim_create_siri_blur(VkDevice device, const void *text, size_t size,
++                      const uint32_t local[3], VkPipeline *out);
++
++PUBLIC VkResult
++isim_create_siri_blur(VkDevice device, const void *text, size_t size,
++                      const uint32_t local[3], VkPipeline *out)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   const enum agx_chip chip = dev->dev.chip;
++   const bool m5 = chip == AGX_CHIP_G17S;
++   const char *expected = m5
++      ? "c307da208ec1335de33a82f2976afa577db2e329f380b361abc494f524134360"
++      : "84eccd41b1d66e5e238d20765c5e40bf00cda5a6503af27700b294f42a7df39e";
++   if (dev->vk.shader_ops != &hk_device_shader_ops || !text || !local ||
++       !out || size != (m5 ? 888 : 848) ||
++       (!m5 && chip != AGX_CHIP_G15S && chip != AGX_CHIP_G16G &&
++        chip != AGX_CHIP_G17P))
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   const struct vk_properties *limits = &dev->vk.physical->properties;
++   uint64_t threads = 1;
++   for (unsigned i = 0; i < 3; ++i) {
++      if (!local[i] || local[i] > limits->maxComputeWorkGroupSize[i])
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      threads *= local[i];
++   }
++   if (threads > limits->maxComputeWorkGroupInvocations)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   uint8_t owned[888];
++   memcpy(owned, text, size);
++   blake3_hash digest;
++   char hex[BLAKE3_HEX_LEN];
++   _mesa_blake3_compute(owned, size, digest);
++   _mesa_blake3_format(hex, digest);
++   if (strcmp(hex, expected))
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
++   struct hk_api_shader *obj = vk_shader_zalloc(
++      &dev->vk, &hk_shader_ops, stage, NULL, hk_api_shader_size(stage, 0));
++   if (!obj)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   struct hk_shader *s = &obj->variants[0];
++   s->info = (struct hk_shader_info){
++      .stage = stage, .set_count = 2, .isim_siri_blur = true,
++      .reads_external_memory = true, .writes_external_memory = true,
++      .reads_images = true, .reads_storage_images = true, .writes_images = true,
++      .agx3_root_reads = HK_ROOT_READS_PUSH, .agx3_push_read_dwords = 0xfff,
++   };
++   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
++   s->b.info = (struct agx_shader_info){
++      .stage = stage, .workgroup_size = {local[0], local[1], local[2]},
++      .binary_size = size, .main_offset = 448, .main_size = size - 448,
++      .nr_gprs = 24, .agx3_staging_known = true, .agx3_staging_halfs = 40,
++      .push_count = 48,
++      .has_preamble = true, .preamble_size = m5 ? 432 : 430,
++      .nr_preamble_gprs = m5 ? 18 : 16, .agx3_preamble_staging_known = true,
++      .agx3_preamble_staging_halfs = 0,
++      .agx3_preamble_uniform_inputs = true, .agx3_preamble_tps_inputs = true,
++   };
++
++   /* GPU_METADATA live-in halves u0..3 and u12..19. The loader copies
++    * these into consecutive TPS slots, starting at half 8. */
++   const uint64_t live[AGX3_CPROG_INPUT_WORDS] = {UINT64_C(0xff00f)};
++   VkResult result = hk_init_link_ht(s, stage);
++   if (result != VK_SUCCESS)
++      goto fail;
++   if (!agx3_cprog_inputs_init(live, &s->b.info.agx3_preamble_inputs)) {
++      result = VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      goto fail;
++   }
++   s->b.info.preamble_scratch_size = s->b.info.agx3_preamble_inputs.storage_bytes;
++   if (!hk_agx3_compute_cprog_supported(chip, agx_dev_native_compute_preamble(&dev->dev),
++                                        stage, &s->info, &s->b.info, 1u << 16)) {
++      result = VK_ERROR_FEATURE_NOT_PRESENT;
++      goto fail;
++   }
++   s->b.binary = malloc(size);
++   if (!s->b.binary) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      goto fail;
++   }
++   memcpy(s->b.binary, owned, size);
++   s->code_ptr = s->b.binary;
++   s->code_size = size;
++   result = hk_upload_shader(dev, s);
++   if (result != VK_SUCCESS)
++      goto fail;
++   s->compiled = true;
++   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(digest));
++   result = vk_create_imported_compute_pipeline(&dev->vk, &obj->vk, out);
++   vk_shader_unref(&dev->vk, &obj->vk);
++   return result;
++
++fail:
++   hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
++   return result;
++}
+diff --git a/src/aurora/vulkan/hk_isim_dynamic.h b/src/aurora/vulkan/hk_isim_dynamic.h
+new file mode 100644
+index 00000000000..88c3249f67d
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim_dynamic.h
+@@ -0,0 +1,207 @@
++/* SPDX-License-Identifier: MIT
++ *
++ * Private native recipe wire format. See tests/metal/native/dynamic.py.
++ * Decode fields explicitly to keep the ABI independent of structure padding,
++ * alignment and the driver's pipe_format numbering.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <string.h>
++
++#include "hk_isim.h"
++#include "util/format/u_formats.h"
++
++struct isim_reader {
++   const uint8_t *data;
++   size_t left;
++};
++
++static const uint8_t *
++isim_take(struct isim_reader *reader, size_t n)
++{
++   if (n > reader->left)
++      return NULL;
++   const uint8_t *p = reader->data;
++   reader->data += n;
++   reader->left -= n;
++   return p;
++}
++
++static uint16_t
++isim_u16(const uint8_t *p)
++{
++   return p[0] | ((uint16_t)p[1] << 8);
++}
++
++static uint32_t
++isim_u32(const uint8_t *p)
++{
++   return isim_u16(p) | ((uint32_t)isim_u16(p + 2) << 16);
++}
++
++static uint64_t
++isim_u64(const uint8_t *p)
++{
++   return isim_u32(p) | ((uint64_t)isim_u32(p + 4) << 32);
++}
++
++/* A DMA range is dword aligned and may not overwrite another input. */
++static bool
++isim_reserve_uniforms(bool used[512], unsigned limit, unsigned start, unsigned count)
++{
++   if (!count || ((start | count) & 1) || start + count > limit)
++      return false;
++   for (unsigned i = start; i < start + count; i++) {
++      if (used[i])
++         return false;
++      used[i] = true;
++   }
++   return true;
++}
++
++static bool
++isim_decode_stage(struct isim_reader *reader, struct isim_stage *s,
++                  unsigned buffers, unsigned first, bool vertex, bool packed)
++{
++   /* <32s5I5HQII5B followed by pointer slots, sampler constants and loads. */
++   const uint8_t *p = isim_take(reader, 83);
++   if (!p)
++      return false;
++
++   static const char hex[] = "0123456789abcdef";
++   for (unsigned i = 0; i < 32; i++) {
++      s->digest[2 * i] = hex[p[i] >> 4];
++      s->digest[2 * i + 1] = hex[p[i] & 15];
++   }
++   s->size = isim_u32(p + 32);
++   s->entry = isim_u32(p + 36);
++   s->pre_size = isim_u32(p + 40);
++   s->scratch = isim_u32(p + 44);
++   s->pre_scratch = isim_u32(p + 48);
++   s->gprs = isim_u16(p + 52);
++   s->staging = isim_u16(p + 54);
++   s->pre_gprs = isim_u16(p + 56);
++   s->pre_staging = isim_u16(p + 58);
++   s->uniforms = isim_u16(p + 60);
++   s->live = isim_u64(p + 62);
++   s->textures = isim_u32(p + 70);
++   s->samplers = isim_u32(p + 74);
++   s->first = p[78];
++   s->constant_count = p[79];
++   s->ptr_base = p[80];
++   s->ptr_count = p[81];
++   s->load_count = p[82];
++
++   const unsigned nt = __builtin_popcount(s->textures);
++   const unsigned ns = __builtin_popcount(s->samplers);
++   if (s->entry >= s->size || s->pre_size > s->entry ||
++       ((s->size | s->entry | s->pre_size | s->uniforms) & 1) ||
++       (!!s->entry != !!s->pre_size) || (s->live && !s->pre_size) ||
++       !s->gprs || s->gprs > 256 || s->pre_gprs > 256 ||
++       (s->pre_size && !s->pre_gprs) || s->scratch > 4096 ||
++       s->pre_scratch > 4096 || s->uniforms > 512 ||
++       (s->samplers >> 16) || first != s->first || first + nt + ns > 16 ||
++       ns + s->constant_count > 16 || s->ptr_count > 16 ||
++       s->load_count > 12 || (!s->ptr_count && s->ptr_base))
++      return false;
++
++   bool used[512] = {0};
++   if (s->ptr_count) {
++      p = isim_take(reader, s->ptr_count);
++      if (!p || !isim_reserve_uniforms(used, s->uniforms, s->ptr_base, 4 * s->ptr_count))
++         return false;
++      for (unsigned i = 0; i < s->ptr_count; i++) {
++         unsigned b = p[i];
++         if (b >= buffers && b != 255 && !(b == 49 && nt) &&
++             !(b == 53 && (ns || s->constant_count)))
++            return false;
++         s->pointers[i] = b;
++      }
++   }
++   if (vertex && packed &&
++       (s->ptr_count != 1 || s->pointers[0] || s->ptr_base || s->entry ||
++        !isim_reserve_uniforms(used, s->uniforms, 4, 2)))
++      return false;
++
++   for (unsigned i = 0; i < s->constant_count; i++) {
++      p = isim_take(reader, 8);
++      if (!p)
++         return false;
++      s->constants[i] = isim_u64(p);
++   }
++
++   for (unsigned i = 0; i < s->load_count; i++) {
++      p = isim_take(reader, 9);
++      if (!p)
++         return false;
++      struct isim_load *op = &s->loads[i];
++      op->start = isim_u16(p);
++      op->count = isim_u16(p + 2);
++      op->binding = p[4];
++      op->offset = isim_u32(p + 5);
++      if (!isim_reserve_uniforms(used, s->uniforms, op->start, op->count))
++         return false;
++      if (op->binding == 255) {
++         size_t n = 2 * op->count;
++         if (op->offset || n > sizeof(op->literal) || !(p = isim_take(reader, n)))
++            return false;
++         memcpy(op->literal, p, n);
++      } else if (op->binding == 45) {
++         if (!vertex || op->offset || op->count != 2)
++            return false;
++      } else if (op->binding >= buffers || (op->offset & 3)) {
++         return false;
++      }
++   }
++   for (unsigned i = 0; i < 64; i++) {
++      if (((s->live >> i) & 1) && !used[i])
++         return false;
++   }
++   return true;
++}
++
++static bool
++isim_decode_recipe(struct isim_recipe *r, const uint8_t *blob, size_t size)
++{
++   static const unsigned formats[] = {
++      PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
++      PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R10G10B10A2_UNORM,
++   };
++   if (!r || !blob || size < 14 || memcmp(blob, "ISR1", 4))
++      return false;
++
++   struct isim_recipe out = {0};
++   for (unsigned i = 0; i < 2; i++) {
++      unsigned f = blob[4 + i], mask = blob[6 + i];
++      if (f >= sizeof(formats) / sizeof(formats[0]) || (!f && (!i || mask)) ||
++          (mask != 0 && mask != 1 && mask != 15))
++         return false;
++      out.formats[i] = formats[f];
++      out.masks[i] = mask;
++   }
++   out.samples = blob[8];
++   out.buffers = blob[9];
++   out.classes = blob[10];
++   out.release = isim_u16(blob + 12);
++   if ((out.samples != 1 && out.samples != 4) || out.buffers > 16 ||
++       blob[11] > 1 || out.classes != ((out.masks[0] ? 1 : 0) | (out.masks[1] ? 2 : 0)) ||
++       !((out.classes == 1 && (out.release == 0x2f3 || out.release == 0x2f0)) ||
++         (out.classes == 2 && out.release == 0x2cf)))
++      return false;
++   out.packed = blob[11];
++
++   struct isim_reader reader = {blob + 14, size - 14};
++   const struct isim_stage *vs = &out.stages[0];
++   if (!isim_decode_stage(&reader, &out.stages[0], out.buffers, 0, true, out.packed))
++      return false;
++   unsigned first = __builtin_popcount(vs->textures) + __builtin_popcount(vs->samplers);
++   if (!isim_decode_stage(&reader, &out.stages[1], out.buffers, first, false, out.packed) ||
++       reader.left)
++      return false;
++
++   *r = out;
++   return true;
++}
+diff --git a/src/aurora/vulkan/hk_isim_dynamic_link.h b/src/aurora/vulkan/hk_isim_dynamic_link.h
+new file mode 100644
+index 00000000000..234a1faa68a
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim_dynamic_link.h
+@@ -0,0 +1,103 @@
++/* Native Metal stage interface. Keep in sync with linkage.py. */
++#pragma once
++
++#include "hk_shader.h"
++
++/* Version 1: version, flags, UVS words, CF registers, user binding count.
++ * Bindings follow in CF order as (physical slot, mode * 4 + width - 1).
++ * W and point coordinates are implicit prefixes. UVSW indices must already
++ * have been relocated for agx_assign_uvs() by the same link operation.
++ */
++static bool
++isim_dynamic_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
++{
++   if (!s || !blob || size < 5 || blob[0] != 1 || (blob[1] & ~7u))
++      return false;
++
++   const bool point = blob[1] & 1;
++   const bool w = blob[1] & 2;
++   const bool coord = blob[1] & 4;
++   const unsigned words = blob[2], nr_cf = blob[3], count = blob[4];
++   if (count > 32 || size != 5 + 2 * count || (coord && (!w || !point)) ||
++       words > 128 || count + w + coord > AGX_MAX_CF_BINDINGS)
++      return false;
++
++   /* Validate both sides first, even if loading only one stage. The physical
++    * slots must form a permutation of [0, count). */
++   const uint8_t *bindings = blob + 5;
++   uint32_t seen = 0;
++   unsigned user = 0;
++   for (unsigned i = 0; i < count; ++i) {
++      const unsigned slot = bindings[2 * i], spec = bindings[2 * i + 1];
++      if (slot >= count || (seen & BITFIELD_BIT(slot)) ||
++          spec >= 12 || (spec < 4 && !w))
++         return false;
++
++      seen |= BITFIELD_BIT(slot);
++      user += (spec & 3) + 1;
++   }
++   if (words != 4 + point + user || nr_cf != w + 2 * coord + user)
++      return false;
++
++   if (fs) {
++      struct agx_varyings_fs *cf = &s->b.info.varyings.fs;
++      *cf = (struct agx_varyings_fs){0};
++      unsigned n = 0, base = 0;
++      if (w) {
++         cf->bindings[n++] = (struct agx_cf_binding){
++            .slot = VARYING_SLOT_POS, .offset = 3, .count = 1, .smooth = true,
++         };
++         base++;
++      }
++      if (coord) {
++         cf->bindings[n++] = (struct agx_cf_binding){
++            .slot = VARYING_SLOT_PNTC, .cf_base = base, .count = 2, .smooth = true,
++         };
++         base += 2;
++      }
++      uint64_t flat = 0, linear = 0;
++      for (unsigned i = 0; i < count; ++i) {
++         const unsigned slot = VARYING_SLOT_VAR0 + bindings[2 * i];
++         const unsigned spec = bindings[2 * i + 1];
++         const unsigned mode = spec >> 2, width = (spec & 3) + 1;
++         cf->bindings[n++] = (struct agx_cf_binding){
++            .slot = slot, .cf_base = base, .count = width,
++            .smooth = mode != 1, .perspective = mode == 0,
++         };
++         if (mode == 1)
++            flat |= BITFIELD64_BIT(slot);
++         else if (mode == 2)
++            linear |= BITFIELD64_BIT(slot);
++         base += width;
++      }
++      cf->nr_cf = nr_cf;
++      cf->nr_bindings = n;
++      s->info.fs.interp.flat = flat;
++      s->info.fs.interp.linear = linear;
++   } else {
++      struct agx_unlinked_uvs_layout *uvs = &s->info.uvs;
++      *uvs = (struct agx_unlinked_uvs_layout){0};
++      uvs->components[VARYING_SLOT_POS] = 4;
++      uvs->components[VARYING_SLOT_PSIZ] = point;
++      for (unsigned i = 0; i < count; ++i) {
++         const unsigned slot = VARYING_SLOT_VAR0 + bindings[2 * i];
++         uvs->components[slot] = (bindings[2 * i + 1] & 3) + 1;
++         uvs->written |= BITFIELD64_BIT(slot);
++      }
++      s->b.info.outputs = VARYING_BIT_POS | uvs->written |
++                          (point ? VARYING_BIT_PSIZ : 0);
++      uvs->size = words;
++      uvs->user_size = user;
++      uvs->group_offs[UVS_VARYINGS] = 4;
++      uvs->group_offs[UVS_PSIZ] = 4 + user;
++      uvs->group_offs[UVS_LAYER_VIEWPORT] = words;
++      uvs->group_offs[UVS_CLIP_DIST] = words;
++      agx_pack(&uvs->osel, OUTPUT_SELECT, cfg) {
++         cfg.point_size = point;
++      }
++      agx_pack(&uvs->vdm, VDM_STATE_VERTEX_OUTPUTS, cfg) {
++         cfg.output_count_1 = cfg.output_count_2 = words;
++      }
++   }
++   return true;
++}
+diff --git a/src/aurora/vulkan/hk_isim_ranges.h b/src/aurora/vulkan/hk_isim_ranges.h
+new file mode 100644
+index 00000000000..903ce8cbda3
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim_ranges.h
+@@ -0,0 +1,76 @@
++#include "hk_isim.h"
++
++/* Copy only addresses and compiler literals on the CPU. Promoted buffer
++ * contents and vertex fetches observe preceding GPU writes at execution. */
++static bool
++isim_graphics_ranges(struct hk_cmd_buffer *cmd, struct hk_shader *shader,
++                     struct agx3_ioto_uniform_range *ranges, size_t *range_count,
++                     uint8_t *sources)
++{
++   const struct isim_recipe *r = isim_recipe_for(shader->info.isim_recipe);
++   const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
++   const struct isim_stage *p = &r->stages[fs];
++   const struct hk_addr_range *vb = cmd->state.gfx.vb;
++   uint64_t table[2] = {0}, pointers[16] = {0};
++   size_t count = 0;
++   *range_count = 0;
++
++   if ((p->textures || p->samplers || p->constant_count) &&
++       !isim_resource_tables(cmd, p->first, p->textures, p->samplers,
++                             p->constants, p->constant_count, table))
++      return false;
++   if (p->ptr_count) {
++      for (unsigned j = 0; j < p->ptr_count; ++j) {
++         unsigned b = p->pointers[j];
++         if (b == 255)
++            continue; /* unused aligned word in the compiler's pointer table */
++         if (b == 49 || b == 53)
++            pointers[j] = table[b == 53];
++         else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
++            pointers[j] = vb[b].addr;
++         if (!pointers[j])
++            return false;
++      }
++      ranges[count++] = (struct agx3_ioto_uniform_range){
++         .start_halfs = p->ptr_base, .size_halfs = p->ptr_count * 4,
++         .address = hk_pool_upload(cmd, pointers, p->ptr_count * 8, 8),
++      };
++   }
++   if (!fs && r->packed) {
++      const uint32_t clamp = MIN2(vb[0].range / 48, UINT32_MAX);
++      if (!clamp || (vb[0].addr & 15))
++         return false;
++      ranges[count++] = (struct agx3_ioto_uniform_range){
++         .start_halfs = 4, .size_halfs = 2,
++         .address = hk_pool_upload(cmd, &clamp, sizeof(clamp), 4),
++      };
++   }
++   for (unsigned j = 0; j < p->load_count; ++j) {
++      const struct isim_load *op = &p->loads[j];
++      unsigned b = op->binding;
++      uint64_t addr = 0;
++      if (b == 255) {
++         addr = hk_pool_upload(cmd, op->literal, op->count * 2, 4);
++      } else if (b == 45 && !fs && op->count == 2 && !op->offset &&
++                 cmd->state.gfx.draw_params) {
++         /* baseInstance follows firstVertex or vertexOffset. Keep the
++          * subrange address intact when the indirect params are GPU-written. */
++         addr = cmd->state.gfx.draw_params + sizeof(uint32_t);
++      } else if (b < r->buffers && vb[b].addr && !(vb[b].addr & 3) &&
++                 op->offset <= vb[b].range && op->count * 2 <= vb[b].range - op->offset) {
++         addr = vb[b].addr + op->offset;
++      } else {
++         return false;
++      }
++      ranges[count++] = (struct agx3_ioto_uniform_range){
++         .start_halfs = op->start, .size_halfs = op->count, .address = addr,
++      };
++   }
++   for (unsigned j = 0; j < count; ++j) {
++      if (!ranges[j].address)
++         return false;
++      sources[j] = HK_G17P_RANGE_SOURCE_UPLOADED;
++   }
++   *range_count = count;
++   return true;
++}
+diff --git a/src/aurora/vulkan/hk_isim_render.h b/src/aurora/vulkan/hk_isim_render.h
+new file mode 100644
+index 00000000000..9694e2c2bf1
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim_render.h
+@@ -0,0 +1,224 @@
++/* Apple-compiled, monolithic shaders. The private tables are generated from
++ * this chip's inspected compiler output. Never infer the ABI from code size. */
++#include "hk_isim.h"
++#include "hk_isim_generated.h"
++#include "hk_isim_dynamic.h"
++#include "hk_isim_dynamic_link.h"
++
++/* Published rows are immutable for the lifetime of this ICD. Reserve
++ * independent IDs for compiler responses, deduplicated across devices. */
++#define ISIM_DYNAMIC_FIRST 32768
++static_assert(ARRAY_SIZE(recipes) < ISIM_DYNAMIC_FIRST, "native recipe ids");
++struct isim_extra {
++   struct isim_recipe recipe;
++   uint8_t link[69], len;
++};
++static struct isim_extra isim_extra_rows[1024];
++static unsigned isim_extra_count;
++static simple_mtx_t isim_extra_lock = SIMPLE_MTX_INITIALIZER;
++
++static unsigned
++isim_register_extra(const uint8_t *data, size_t len)
++{
++   if (!data || len < 13)
++      return 0;
++   const char *chip = ISIM_CHIP == AGX_CHIP_G15S ? "g15s" :
++                      ISIM_CHIP == AGX_CHIP_G16G ? "g16g" :
++                      ISIM_CHIP == AGX_CHIP_G17S ? "g17s" : "g17p";
++   uint32_t n;
++   memcpy(&n, data + 4, sizeof(n));
++   struct isim_extra row = {0};
++   if (memcmp(data, chip, 4) || n > len - 13 || len - 8 - n > sizeof(row.link) ||
++       !isim_decode_recipe(&row.recipe, data + 8, n))
++      return 0;
++   row.len = len - 8 - n;
++   memcpy(row.link, data + 8 + n, row.len);
++   simple_mtx_lock(&isim_extra_lock);
++   unsigned i;
++   for (i = 0; i < isim_extra_count; i++) {
++      if (!memcmp(&row, &isim_extra_rows[i], sizeof(row)))
++         break;
++   }
++   if (i == isim_extra_count && i < ARRAY_SIZE(isim_extra_rows))
++      isim_extra_rows[isim_extra_count++] = row;
++   simple_mtx_unlock(&isim_extra_lock);
++   return i < ARRAY_SIZE(isim_extra_rows) ? ISIM_DYNAMIC_FIRST + i : 0;
++}
++
++const struct isim_recipe *
++isim_recipe_for(unsigned id)
++{
++   if (id >= ISIM_DYNAMIC_FIRST && id - ISIM_DYNAMIC_FIRST < ARRAY_SIZE(isim_extra_rows))
++      return &isim_extra_rows[id - ISIM_DYNAMIC_FIRST].recipe;
++   return id && id <= ARRAY_SIZE(recipes) ? &recipes[id - 1] : NULL;
++}
++
++static VkResult
++isim_compiled_stage(struct hk_device *dev, struct hk_shader *s, unsigned id,
++                    bool fs, const void *text, const uint8_t *digest)
++{
++   const struct isim_recipe *r = isim_recipe_for(id);
++   const struct isim_stage *p = &r->stages[fs];
++   const mesa_shader_stage stage = fs ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
++   const bool packed = r->packed && !fs;
++   VkResult result = hk_init_link_ht(s, stage);
++   if (result != VK_SUCCESS)
++      return result;
++
++   size_t size = p->size;
++   if (!size || p->entry >= size || p->pre_size > p->entry ||
++       !p->gprs || p->gprs > 256 || p->uniforms > 512)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   s->b.binary = malloc(size + (packed ? AGX3_ISEL_MAX_LENGTH : 0));
++   if (!s->b.binary)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   memcpy(s->b.binary, text, size);
++   if (packed) {
++      /* VfxU10 has the same r0 vertex ID and 48-byte fetch as Vfx. */
++      uint8_t *code = s->b.binary;
++      const uint8_t rld[] = {0x0c, 0xdd, 0x10, 0x06};
++      if (p->entry || size < 16 || memcmp(code, rld, 4))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      const struct agx3_isel_desc guard = {
++         .cmp1_uniform = true, .cmp1 = 4, .cond = AGX3_ISEL_ICOND_ULT,
++         .false_kind = AGX3_ISEL_IMMEDIATE, .wait_mask = 1,
++         .explicit_hints = true, .dest_cache = true,
++      };
++      uint8_t op[AGX3_ISEL_MAX_LENGTH], len;
++      if (!agx3_isel_encode(agx_chip_isa_encoding(dev->dev.chip), &guard, op, &len))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      memmove(code + 4 + len, code + 4, size - 4);
++      memcpy(code + 4, op, len);
++      size += len;
++   }
++   s->code_ptr = s->b.binary;
++   s->code_size = size;
++   struct hk_api_shader *obj = container_of(s, struct hk_api_shader, variants[0]);
++   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(blake3_hash));
++   s->info.isim_monolithic = true;
++   s->info.isim_recipe = id;
++   s->info.isim_xgc = fs && r->release == 0x2f0;
++   s->info.stage = stage;
++   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
++   s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT | HK_ROOT_READS_PUSH |
++                             HK_ROOT_READS_ADDRESS;
++   s->info.agx3_push_read_dwords = UINT64_MAX;
++   s->info.reads_external_memory = true;
++   s->info.reads_images = p->textures != 0;
++   struct agx_shader_info *i = &s->b.info;
++   *i = (struct agx_shader_info){
++      .stage = stage, .nr_gprs = p->gprs, .scratch_size = p->scratch,
++      .binary_size = size, .main_size = size - p->entry, .main_offset = p->entry,
++      .agx3_staging_known = true, .agx3_staging_halfs = p->staging,
++      .agx3_root_uniform_usage_valid = true, .push_count = p->uniforms,
++   };
++   if (p->pre_size) {
++      const uint64_t inputs[AGX3_CPROG_INPUT_WORDS] = {p->live};
++      if (!agx3_cprog_inputs_init(inputs, &i->agx3_preamble_inputs))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      i->has_preamble = true;
++      i->preamble_size = p->pre_size;
++      i->nr_preamble_gprs = p->pre_gprs;
++      i->agx3_preamble_staging_known = true;
++      i->agx3_preamble_staging_halfs = p->pre_staging;
++      i->agx3_preamble_uniform_inputs = i->agx3_preamble_tps_inputs = p->live != 0;
++      i->preamble_scratch_size = MAX2(p->pre_scratch, i->agx3_preamble_inputs.storage_bytes);
++      if (!hk_g17p_native_cprog_qualified(i))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   }
++   if (id >= ISIM_DYNAMIC_FIRST) {
++      const struct isim_extra *row = &isim_extra_rows[id - ISIM_DYNAMIC_FIRST];
++      if (!isim_dynamic_link(s, fs, row->link, row->len))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   } else {
++      isim_linkage(s, id, fs);
++   }
++   if (fs) {
++      s->info.fs.g17p_samples = r->samples;
++      i->depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
++      i->agx3_colour_link.colour_classes = r->classes;
++      i->color_rts_written = r->classes;
++      s->info.fs.epilog_key.loc_written = r->classes;
++      i->outputs = (uint64_t)r->classes << FRAG_RESULT_DATA0;
++      i->reads_tib = true;
++      i->writes_sample_mask = s->info.isim_xgc;
++      i->early_fragment_tests = !s->info.isim_xgc;
++      i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
++      i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
++   } else {
++      s->info.default_layer_zero = true;
++      for (unsigned j = 0; j < p->load_count; j++)
++         i->uses_base_param |= p->loads[j].binding == 45;
++      struct hk_agx3_g17p_vertex_compile_info info;
++      hk_g17p_vertex_compile_info_init(s, i->has_preamble, &info);
++      if (!hk_agx3_g17p_vertex_program_info(dev->dev.chip, &info, &s->agx3_vdm_state_update))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   }
++   result = hk_upload_shader(dev, s);
++   s->compiled = result == VK_SUCCESS;
++   return result;
++}
++
++static VkResult
++isim_import_pair(VkDevice device, const void *vs, size_t vs_size,
++                 const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   const struct isim_recipe *r = isim_recipe_for(id);
++   if (!r || dev->dev.chip != ISIM_CHIP || dev->vk.shader_ops != &hk_device_shader_ops ||
++       !out || !vs || !fs || vs_size != r->stages[0].size || fs_size != r->stages[1].size)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   blake3_hash digests[2];
++   for (unsigned i = 0; i < 2; ++i) {
++      char hex[BLAKE3_HEX_LEN];
++      _mesa_blake3_compute(i ? fs : vs, i ? fs_size : vs_size, digests[i]);
++      _mesa_blake3_format(hex, digests[i]);
++      if (strcmp(hex, r->stages[i].digest))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   }
++   struct hk_api_shader *obj[2] = {NULL, NULL};
++   for (unsigned i = 0; i < 2; ++i) {
++      const mesa_shader_stage stage = i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX;
++      obj[i] = vk_shader_zalloc(&dev->vk, &hk_shader_ops, stage, NULL,
++                                hk_api_shader_size(stage, 0));
++      VkResult result = obj[i] ? isim_compiled_stage(dev, &obj[i]->variants[0], id,
++                                                      i, i ? fs : vs, digests[i])
++                               : VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (result != VK_SUCCESS) {
++         for (unsigned j = 0; j <= i; ++j)
++            if (obj[j])
++               hk_api_shader_destroy(&dev->vk, &obj[j]->vk, NULL);
++         return result;
++      }
++   }
++   out[0] = vk_shader_to_handle(&obj[0]->vk);
++   out[1] = vk_shader_to_handle(&obj[1]->vk);
++   return VK_SUCCESS;
++}
++
++PUBLIC VkResult
++isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
++                     const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id);
++
++PUBLIC VkResult
++isim_import_compiled(VkDevice device, const void *vs, size_t vs_size,
++                     const void *fs, size_t fs_size, VkShaderEXT *out, unsigned id)
++{
++   if (id >= ISIM_DYNAMIC_FIRST)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   return isim_import_pair(device, vs, vs_size, fs, fs_size, out, id);
++}
++
++PUBLIC VkResult
++isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
++                    const void *fs, size_t fs_size, VkShaderEXT *out,
++                    const uint8_t *data, size_t len);
++
++PUBLIC VkResult
++isim_import_dynamic(VkDevice device, const void *vs, size_t vs_size,
++                    const void *fs, size_t fs_size, VkShaderEXT *out,
++                    const uint8_t *data, size_t len)
++{
++   return isim_import_pair(device, vs, vs_size, fs, fs_size, out,
++                           isim_register_extra(data, len));
++}
 diff --git a/src/aurora/vulkan/hk_shader.c b/src/aurora/vulkan/hk_shader.c
-index 4bb5349c40c..48f1e46f6c0 100644
+index 4bb5349c40c..095f1d9cead 100644
 --- a/src/aurora/vulkan/hk_shader.c
 +++ b/src/aurora/vulkan/hk_shader.c
-@@ -27462,2 +27462,457 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
+@@ -27462,2 +27462,461 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
     return s;
  }
 +
@@ -625,6 +1914,8 @@ index 4bb5349c40c..48f1e46f6c0 100644
 +   return result;
 +}
 +
++#include "hk_isim_render.h"
++
 +PUBLIC VkResult
 +isim_import_render(VkDevice device, const void *vs, size_t vs_size,
 +                   const void *fs, size_t fs_size, VkShaderEXT *out);
@@ -727,21 +2018,115 @@ index 4bb5349c40c..48f1e46f6c0 100644
 +         vk_shader_unref(&dev->vk, s);
 +   }
 +}
++
++#include "hk_isim_compute.h"
 diff --git a/src/aurora/vulkan/hk_shader.h b/src/aurora/vulkan/hk_shader.h
-index f58b86a67bb..79189471b53 100644
+index f58b86a67bb..8715be82872 100644
 --- a/src/aurora/vulkan/hk_shader.h
 +++ b/src/aurora/vulkan/hk_shader.h
-@@ -277,4 +277,8 @@ struct hk_shader_info {
+@@ -277,4 +277,11 @@ struct hk_shader_info {
     /* HK_ROOT_READS_* classes of root bytes the shader may read. */
     uint8_t agx3_root_reads;
 +   /* Private test ICD: complete Metal program, with its own ID fetch or
 +    * pixel export. Do not splice Mesa prologs or epilogs into its text. */
 +   bool isim_monolithic, isim_vfx;
++   bool isim_xgc;
++   bool isim_siri_blur;
++   uint16_t isim_recipe;
 +   uint8_t isim_plane_format; /* PIPE_FORMAT_NONE or audited RT0 format */
     /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
      * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
+diff --git a/src/aurora/vulkan/tests/test-hk-agx3-ioto-program-core.c b/src/aurora/vulkan/tests/test-hk-agx3-ioto-program-core.c
+index 180035e6b36..9d4898d9261 100644
+--- a/src/aurora/vulkan/tests/test-hk-agx3-ioto-program-core.c
++++ b/src/aurora/vulkan/tests/test-hk-agx3-ioto-program-core.c
+@@ -1667,4 +1667,78 @@ test_g17p_single_layer_rt0_layout(void)
+ }
+
++static int
++test_fragment_dual_class_external_program(void)
++{
++   /* Match the captured Xgc layout without embedding a private shader. Its
++    * ten pointers consume u0..39, with u8..15 imported through TPS. */
++   const enum agx_chip chips[] = {
++      AGX_CHIP_G15S, AGX_CHIP_G16G, AGX_CHIP_G17P, AGX_CHIP_G17S,
++   };
++   const uint64_t live[AGX3_CPROG_INPUT_WORDS] = {UINT64_C(0xff00)};
++   struct agx3_cprog_inputs inputs;
++   CHECK(agx3_cprog_inputs_init(live, &inputs));
++   CHECK(inputs.count == 8 && inputs.storage_bytes == 32);
++   const struct agx3_ioto_uniform_range ranges[] = {
++      {.start_halfs = 0, .size_halfs = 40, .address = 0x20000},
++   };
++   const uint8_t code[4608] = {0};
++   for (unsigned i = 0; i < ARRAY_SIZE(chips); i++) {
++      const enum agx_chip chip = chips[i];
++      const bool m5 = agx_chip_g17_m5(chip);
++      const uint8_t classic_release[] = {7, 2, 0x54, 0xf0, 2, 0};
++      const uint8_t m5_release[] = {0x87, 0x17, 0, 4, 0, 0};
++      const uint8_t *release = m5 ? m5_release : classic_release;
++      struct hk_agx3_g17p_graphics_program_desc desc = {
++         .program_va = UINT64_C(0x10000040000),
++         .shader_va = UINT64_C(0x100000003c0),
++         .shader_binary_size = m5 ? 170624 : 179456,
++         .nr_gprs = m5 ? 222 : 192,
++         .scratch_size = m5 ? 16 : 48,
++         .compiler_d_valid = true,
++         .compiler_d = m5 ? 304 : 368,
++         .fragment = true,
++         .colour_classes = 1,
++         .owns_pixel_class_1 = true,
++         .uniform_ranges = ranges,
++         .uniform_range_count = ARRAY_SIZE(ranges),
++         .imageblock = AGX_IOTO_G17P_IMAGEBLOCK_8B_1X_32X32,
++         .usc_clusters = 4,
++         .cprog_inputs = &inputs,
++         .patchable = true,
++      };
++      const size_t padded_size = m5 ? 4416 : sizeof(code);
++      CHECK(hk_agx3_g17p_constant_program_from_binary(
++         code, padded_size, 0, m5 ? 4358 : 4586, UINT64_C(0x10000090000),
++         padded_size, &desc.constant_program));
++      desc.constant_program.request_prelude = true;
++      struct hk_agx3_g17p_graphics_program program;
++      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
++      struct agx3_g17p_graphics_program_template cached;
++      CHECK(hk_agx3_g17p_graphics_program_template_generate(chip, &desc, &cached));
++      CHECK(cached.program.length == program.length);
++      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
++      size_t off = cached.constant_suffix_offset;
++      CHECK(off >= 6 && off + 12 == program.length);
++      CHECK(!memcmp(program.bytes + off - 6, release, 6));
++      struct agx_ioto_preshader_output suffix;
++      CHECK(agx_ioto_constant_program_emit(
++         chip, &desc.constant_program, desc.program_va + off, &suffix));
++      CHECK(suffix.mode == AGX_IOTO_PRESHADER_MODE_EXTERNAL &&
++            suffix.length == 12 && suffix.branch_offset == 2);
++      CHECK(!memcmp(program.bytes + off, suffix.bytes, suffix.length));
++      /* A pass-type change cannot give either class back to the loader. */
++      desc.writes_sample_mask = true;
++      CHECK(hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
++      CHECK(!memcmp(cached.program.bytes, program.bytes, program.length));
++      desc.colour_classes = 2;
++      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
++      desc.writes_sample_mask = false;
++      desc.colour_classes = 0;
++      desc.fragment = false;
++      CHECK(!hk_agx3_g17p_basic_graphics_program_generate(chip, &desc, &program));
++   }
++   return 0;
++}
++
+ static int
+ test_coverage_initial_pixel_dependencies(void)
+@@ -2746,4 +2820,5 @@ main(int argc, char **argv)
+        test_g17p_compute_program_va_independent() ||
+        test_g17p_compute_large_cprog_inputs() ||
++       test_fragment_dual_class_external_program() ||
+        test_coverage_initial_pixel_dependencies() ||
+        test_g17p_precompiled_fill_program() ||
 diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
-index a72a79ef476..f145f875913 100644
+index a72a79ef476..d094ad58fef 100644
 --- a/src/vulkan/runtime/vk_pipeline.c
 +++ b/src/vulkan/runtime/vk_pipeline.c
 @@ -526,5 +526,5 @@ vk_pipeline_shader_serialize(struct vk_pipeline_cache_object *object,
@@ -804,8 +2189,37 @@ index a72a79ef476..f145f875913 100644
 +                                                    NULL, &pPipelines[i]);
        if (result == VK_SUCCESS)
           continue;
+@@ -2982,4 +2998,28 @@ static const struct vk_pipeline_ops vk_compute_pipeline_ops = {
+ };
+
++VkResult
++vk_create_imported_compute_pipeline(struct vk_device *device,
++                                    struct vk_shader *shader, VkPipeline *out)
++{
++   if (!shader || shader->base.device != device ||
++       shader->stage != MESA_SHADER_COMPUTE || !shader->pipeline.cache_obj.ops ||
++       !out)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   struct vk_compute_pipeline *pipeline =
++      vk_pipeline_zalloc(device, &vk_compute_pipeline_ops,
++                         VK_PIPELINE_BIND_POINT_COMPUTE, 0, NULL,
++                         sizeof(*pipeline));
++   if (!pipeline)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   pipeline->base.stages = VK_SHADER_STAGE_COMPUTE_BIT;
++   pipeline->stage = (struct vk_pipeline_stage){
++      .stage = MESA_SHADER_COMPUTE, .shader = vk_shader_ref(shader),
++   };
++   *out = vk_pipeline_to_handle(&pipeline->base);
++   return VK_SUCCESS;
++}
++
+ static VkResult
+ vk_create_compute_pipeline(struct vk_device *device,
 diff --git a/src/vulkan/runtime/vk_pipeline.h b/src/vulkan/runtime/vk_pipeline.h
-index 3c7cafd74de..b8f6c4581eb 100644
+index 3c7cafd74de..798a4bc9fad 100644
 --- a/src/vulkan/runtime/vk_pipeline.h
 +++ b/src/vulkan/runtime/vk_pipeline.h
 @@ -36,4 +36,6 @@ struct spirv_to_nir_options;
@@ -815,7 +2229,7 @@ index 3c7cafd74de..b8f6c4581eb 100644
 +struct vk_shader;
 
  #ifdef __cplusplus
-@@ -41,4 +43,19 @@ extern "C" {
+@@ -41,4 +43,23 @@ extern "C" {
  #endif
 
 +void
@@ -824,6 +2238,10 @@ index 3c7cafd74de..b8f6c4581eb 100644
 +
 +void
 +vk_shader_unref(struct vk_device *device, struct vk_shader *shader);
++
++VkResult
++vk_create_imported_compute_pipeline(struct vk_device *device,
++                                    struct vk_shader *shader, VkPipeline *out);
 +
 +VkResult
 +vk_create_graphics_pipeline(struct vk_device *device,
@@ -835,3 +2253,15 @@ index 3c7cafd74de..b8f6c4581eb 100644
 +
  bool
  vk_pipeline_shader_stage_is_null(const VkPipelineShaderStageCreateInfo *info);
+diff --git a/src/aurora/vulkan/hk_isim_generated.h b/src/aurora/vulkan/hk_isim_generated.h
+new file mode 100644
+--- /dev/null
++++ b/src/aurora/vulkan/hk_isim_generated.h
+@@ -0,0 +1,7 @@
++/* No generated imports until the private table is installed. */
++#define ISIM_CHIP AGX_CHIP_G15S
++static const struct isim_recipe recipes[] = {};
++static void isim_linkage(struct hk_shader *s, unsigned id, bool fs)
++{
++   UNREACHABLE("no generated graphics programs");
++}

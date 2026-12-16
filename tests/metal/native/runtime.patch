@@ -1,3 +1,333 @@
+diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
+index 05d48c18e..e919bccac 100644
+--- a/crates/metal2vulkan-runtime/src/encoder.rs
++++ b/crates/metal2vulkan-runtime/src/encoder.rs
+@@ -1872,5 +1872,13 @@ pub(crate) fn decide<'a>(
+     need: Need<'_>,
+ ) -> Result<(Choice, Module, &'a Kernel), Error> {
+-    let choice = choose(&compiled.form, direct, size);
++    let mut choice = choose(&compiled.form, direct, size);
++    if let Some((threads, ..)) = choice.direct {
++        if let Some(local) = compiled.whole.native_local(threads) {
++            let groups = std::array::from_fn(|i| threads[i] / local[i]);
++            choice.local = local;
++            choice.nominal = local;
++            choice.direct = Some((threads, groups, false));
++        }
++    }
+     let partial_threadgroups = |site: PartialThreadgroupsSite| {
+         Error::Unsupported(Gap::PartialThreadgroups {
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index 1baa3a840..236e9022c 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -58,4 +58,6 @@
+ //! a first use) and the first-use waits that waited for it.
+
++mod agx;
++
+ use crate::arrays::BINDINGS;
+ use crate::cache;
+@@ -530,4 +532,5 @@ pub(crate) struct Kernel {
+ /// What a kernel's `VkPipeline`s are created from.
+ enum Code {
++    Native(agx::Native),
+     /// A module at or under the stage bound: its words, of which each `VkPipeline`'s create
+     /// makes a shader module of its own, specialized for it (`Create::specialize`) and destroyed
+@@ -544,4 +547,5 @@ impl Code {
+     fn words(&self) -> &[u32] {
+         match self {
++            Code::Native(_) => &[],
+             Code::Module(words) => words,
+             Code::Heavy(heavy) => &heavy.words,
+@@ -1242,4 +1246,7 @@ impl crate::Device {
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+     ) -> Result<ComputePipelineState, Error> {
++        if crate::render::native_agx() {
++            return agx::state(self.core(), descriptor, sampler_ids);
++        }
+         if descriptor.support_indirect_command_buffers {
+             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+@@ -2381,5 +2388,5 @@ impl ComputePipelineState {
+         match &self.inner.compiled.whole.code {
+             Code::Module(words) => Some(words.to_vec()),
+-            Code::Heavy(_) => None,
++            Code::Native(_) | Code::Heavy(_) => None,
+         }
+     }
+@@ -3009,4 +3016,8 @@ impl Lowered {
+
+ impl Kernel {
++    pub(crate) fn native_local(&self, threads: [u32; 3]) -> Option<[u32; 3]> {
++        matches!(self.code, Code::Native(_)).then(|| agx::local(threads))
++    }
++
+     /// The translator's `pipeline` as a module of the device, with its interface: its words,
+     /// kept for each make's own shader module. Err: what the kernel reads that the compute
+@@ -3243,4 +3254,7 @@ impl Kernel {
+     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+     pub(crate) fn module_bytes(&self) -> u64 {
++        if let Code::Native(native) = &self.code {
++            return native.bytes();
++        }
+         size_of_val(self.code.words()) as u64
+     }
+@@ -3255,4 +3269,7 @@ impl Kernel {
+     /// The `VkPipeline` of `variant`, its words twin's where `words`.
+     fn make(&self, core: &Core, variant: &Variant, words: bool) -> Result<vk::Pipeline, Error> {
++        if let Code::Native(native) = &self.code {
++            return native.make(core, variant.size);
++        }
+         let (ids, data) = self.specialization(variant, words);
+         let stage = self.create(&ids, &data);
+@@ -3292,4 +3309,5 @@ impl Kernel {
+             };
+         match &self.code {
++            Code::Native(_) => unreachable!(),
+             Code::Module(_) => {
+                 let info = vk::ShaderModuleCreateInfo::default().code(&words);
+diff --git a/crates/metal2vulkan-runtime/src/pipeline/agx.rs b/crates/metal2vulkan-runtime/src/pipeline/agx.rs
+new file mode 100644
+index 000000000..7f911a6d6
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/pipeline/agx.rs
+@@ -0,0 +1,234 @@
++//! Native compute pipeline for the iOS 27.3 SiriBlur library. No SPIR-V
++//! module or translator cache is involved in any threadgroup specialization.
++use super::*;
++use std::os::unix::ffi::OsStrExt;
++
++type Create =
++    unsafe extern "C" fn(vk::Device, *const u8, usize, *const u32, *mut vk::Pipeline) -> vk::Result;
++
++pub(super) struct Native {
++    text: Box<[u8]>,
++    create: Create,
++}
++
++fn refused() -> Error {
++    Error::Vulkan {
++        call: "native AGX compute pipeline",
++        result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
++    }
++}
++
++impl Native {
++    fn load(d: &ComputePipelineDescriptor) -> Option<Self> {
++        const HASH: [u8; 32] = [
++            0xba, 0xa8, 0x1d, 0xfd, 0x65, 0x10, 0x3f, 0x8b, 0x03, 0xd5, 0xb2, 0x2f, 0xaf, 0xf1,
++            0x38, 0x8d, 0xc2, 0x7b, 0x43, 0xe7, 0x6e, 0x56, 0x1e, 0x49, 0x2e, 0x36, 0x0a, 0x44,
++            0x19, 0x18, 0xa2, 0xc6,
++        ];
++        let StageSource::Function(f) = &d.kernel else {
++            return None;
++        };
++        if f.function.library_content_hash() != &HASH
++            || f.function.info().name != "SiriBlur"
++            || d != &ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
++                f.function.clone(),
++            )))
++        {
++            return None;
++        }
++        let mut file = std::env::var_os("ISIM_AGX_PREFIX")?;
++        file.push("-7b.compute.text");
++        if std::env::var_os("VK_LOADER_LAYERS_DISABLE")? != "~all~"
++            || std::env::var_os("VK_DRIVER_FILES")?
++                .as_bytes()
++                .contains(&b':')
++        {
++            return None;
++        }
++        let metadata = std::fs::metadata(&file).ok()?;
++        if !metadata.is_file() || !matches!(metadata.len(), 848 | 888) {
++            return None;
++        }
++        let text = std::fs::read(file).ok()?.into_boxed_slice();
++        let path = CString::new(std::env::var_os("ISIM_AGX_ICD")?.as_bytes()).ok()?;
++        // SAFETY: match the private ICD's entry point. NOLOAD ensures this
++        // library is already resident, kept live by the Vulkan device.
++        let create = unsafe {
++            let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
++            if handle.is_null() {
++                return None;
++            }
++            let symbol = libc::dlsym(handle, c"isim_create_siri_blur".as_ptr());
++            libc::dlclose(handle);
++            if symbol.is_null() {
++                return None;
++            }
++            std::mem::transmute::<*mut libc::c_void, Create>(symbol)
++        };
++        Some(Self { text, create })
++    }
++
++    pub(super) fn make(&self, core: &Core, size: [u32; 3]) -> Result<vk::Pipeline, Error> {
++        let mut out = vk::Pipeline::null();
++        // SAFETY: ICD checks chip, exact owned text digest, size and group
++        // dimensions before upload. All input storage lives through the call.
++        unsafe {
++            (self.create)(
++                core.device.handle(),
++                self.text.as_ptr(),
++                self.text.len(),
++                size.as_ptr(),
++                &mut out,
++            )
++        }
++        .result()
++        .map_err(Error::vulkan("isim_create_siri_blur"))?;
++        eprintln!("mtlvk: direct AGX SiriBlur local {size:?}");
++        Ok(out)
++    }
++
++    pub(super) fn bytes(&self) -> u64 {
++        self.text.len() as u64
++    }
++}
++
++fn interface() -> Interface {
++    // Two GPU resource IDs followed by each argument's biased GPU address
++    // and its (offset, allocation length) pair. No CPU read of Metal buffers.
++    let fields = [
++        FieldValue::TextureId(0),
++        FieldValue::TextureId(1),
++        FieldValue::BufferAddress { slot: 0, mask: 3 },
++        FieldValue::BufferBounds(0),
++        FieldValue::BufferAddress { slot: 1, mask: 0 },
++        FieldValue::BufferBounds(1),
++    ]
++    .into_iter()
++    .enumerate()
++    .map(|(i, value)| Field {
++        place: Place::Push((i * 8) as u32),
++        value,
++    })
++    .collect();
++    Interface {
++        buffers: vec![(0, Access::Read), (1, Access::Read)],
++        views: vec![],
++        uniform_masks: vec![],
++        textures: vec![(0, Access::Read), (1, Access::Write)],
++        usages: vec![
++            (0, TextureUsage::SHADER_READ),
++            (1, TextureUsage::SHADER_WRITE),
++        ],
++        storage_reads: vec![],
++        open_cl_mode: false,
++        formatless: vec![1],
++        numbered: vec![],
++        constexprs: vec![],
++        reads_unbound: false,
++        handle_float_images: false,
++        planes: false,
++        writes_unbound: false,
++        unbound_storage: false,
++        reaches_unbound: false,
++        has_effects: true,
++        push_len: 48,
++        block_len: 0,
++        block_address: 0,
++        fields,
++        stage_in_region: false,
++        private_arena: None,
++        imageblock: None,
++        constants: vec![],
++        words: None,
++        threadgroups: vec![],
++        max_total_threads: 1024,
++        metal_max_total_threads: 1024,
++        memory: Memory {
++            own: OwnMemory::Static(0),
++            vote: 0,
++        },
++        multiples: vec![],
++        required_subgroup_size: None,
++        stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
++    }
++}
++
++pub(super) fn state(
++    core: &Arc<Core>,
++    d: &ComputePipelineDescriptor,
++    ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
++) -> Result<ComputePipelineState, Error> {
++    let native = Native::load(d).ok_or_else(refused)?;
++    let answers = Answers {
++        thread_execution_width: 32,
++        allocated_size: native.bytes(),
++        ..Answers::default()
++    };
++    let kernel = Kernel {
++        code: Code::Native(native),
++        entry: c"SiriBlur".into(),
++        interface: interface(),
++        variants: Variants::default(),
++    };
++    let numbered = number(core, &kernel.interface, ids)?;
++    let mut compiled = Compiled::new(
++        Arc::clone(core),
++        kernel,
++        Form::Square,
++        None,
++        (vec![], answers),
++    );
++    // Validate the submitted binary at pipeline creation, even before its
++    // first dispatch. Retain the ordinary square variant for reuse.
++    let key = compiled.main_key(d).ok_or_else(refused)?;
++    compiled.whole.make_ahead(core, key, VariantStart::Finish)?;
++    compiled.main = Some(key);
++    Ok(ComputePipelineState {
++        inner: Arc::new(PipelineInner {
++            compiled: Arc::new(compiled),
++            tag: AtomicU64::new(0),
++            numbered,
++            // A native kernel must never request a translated variant.
++            source: None,
++        }),
++    })
++}
++
++// The native program only reads gid.xy, and never observes its partition.
++// Choose divisors so dispatchThreads runs exactly the requested grid even at
++// an odd mip extent. The shader has no SPIR-V partial-group predicate.
++pub(crate) fn local(threads: [u32; 3]) -> [u32; 3] {
++    let side = |extent: u32| {
++        (1..=16)
++            .rev()
++            .find(|n| extent.is_multiple_of(*n))
++            .unwrap_or(1)
++    };
++    [side(threads[0]), side(threads[1]), 1]
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    #[test]
++    fn exact_groups() {
++        assert_eq!(local([64, 64, 1]), [16, 16, 1]);
++        for x in 1..=4096 {
++            let [w, h, z] = local([x, 4097 - x, 1]);
++            assert_eq!((x % w, (4097 - x) % h, z), (0, 0, 1));
++            assert!(w * h <= 256);
++        }
++    }
++    #[test]
++    fn packed_resources() {
++        let layout = interface();
++        assert_eq!(layout.push_len, 48);
++        assert!(layout.has_effects);
++        assert!(matches!(layout.fields[1].value, FieldValue::TextureId(1)));
++        assert!(matches!(layout.fields[4].place, Place::Push(32)));
++        assert!(matches!(
++            layout.fields[5].value,
++            FieldValue::BufferBounds(1)
++        ));
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 5fcf3d188..7d29a2b13 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
 @@ -89,4 +89,25 @@
@@ -26,7 +356,7 @@
 +}
  use crate::cache::{self, Lowerings};
  use crate::counters::{Counters, FirstUse, Gauge, Metric};
-@@ -250,7 +271,8 @@
+@@ -250,7 +271,8 @@ impl OffsetLayout {
              })
              .chain(bindings.iter().enumerate().filter_map(
 -                |(binding, &DrawBinding { index: slot, .. })| {
@@ -37,7 +367,7 @@
 +                        .then_some((Self::index(input.table(), slot), OffsetUse::Vertex(binding)))
                  },
              ))
-@@ -302,4 +324,13 @@
+@@ -302,4 +324,13 @@ pub(crate) struct DrawBinding {
  }
 
 +impl DrawBinding {
@@ -51,50 +381,76 @@
 +
  /// Where a fixed-function vertex binding's stride comes from.
  #[derive(Clone, Copy)]
-@@ -308,4 +339,6 @@
+@@ -308,4 +339,6 @@ pub(crate) enum BindingStride {
      /// dynamic state ([`Draws::strides`]), which each draw binds.
      Static(u32),
 +    /// Native AGX fragment constants carried by a zero-stride Vulkan binding.
 +    FragmentConstants,
      /// The bind's (`MTLBufferLayoutStrideDynamic`), which each draw binds as dynamic state, held
      /// to what Vulkan's vertex input fetches at: a multiple of `alignment`, the largest component
-@@ -501,4 +534,5 @@
+@@ -501,4 +534,5 @@ const DYNAMIC: [vk::DynamicState; 17] = [
  /// device's map of contents until the map forgets it.
  pub(crate) struct RenderCompiled {
 +    native: Option<agx::Native>,
      core: Arc<Core>,
      /// On a device without the attachment feedback loop, the render pass object of the own inputs
-@@ -1034,4 +1068,5 @@
+@@ -1034,4 +1068,5 @@ pub(crate) fn stage_infos<'a>(
  /// vertex layout, attachments, blending, sample count and private sample mask, as the translator
  /// states them.
 +#[derive(Default)]
  struct Fixed {
      bindings: Vec<vk::VertexInputBindingDescription>,
-@@ -1201,4 +1236,5 @@
+@@ -1135,5 +1170,5 @@ impl crate::Device {
+         let stages = std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
+         (self.render_pipeline_state(
+-            descriptor,
++            descriptor, None,
+             (0, 0, [0; 2], Chroma::default(), false),
+             sampler_ids,
+@@ -1201,4 +1236,5 @@ impl crate::Device {
          sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
      ) -> Result<RenderPipelineState, Error> {
 +        if native_agx() { return Err(missing_native()); }
          let samples = descriptor.raster_sample_count;
          if !(samples.is_power_of_two() && samples <= 64) {
-@@ -1283,4 +1319,11 @@
+@@ -1250,7 +1286,18 @@ impl crate::Device {
+     /// in [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes
+     /// in [`Metrics::two_plane_contents`](crate::Metrics).
++    /// Supply the original Metal libraries only for a private native build.
++    pub fn native_render_pipeline_state(
++        &self, descriptor: &RenderPipelineDescriptor, request: &[u8],
++        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
++    ) -> Result<RenderPipelineState, Error> {
++        if !native_agx() { return Err(missing_native()); }
++        self.render_pipeline_state(descriptor, Some(request),
++            (0, 0, [0; 2], Chroma::default(), false), sampler_ids)
++    }
++
+     fn render_pipeline_state(
+         &self,
+         descriptor: &RenderPipelineDescriptor,
++        request: Option<&[u8]>,
+         (arrays, words, srgb, chroma, encode): (u8, u64, [u128; 2], Chroma, bool),
+         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+@@ -1283,4 +1330,11 @@ impl crate::Device {
                      // its own.
                      let own = (arrays, words, srgb, chroma.any()) == (0, 0, [0; 2], false);
 +                    if native_agx() {
 +                        if !own {
 +                            return Err(missing_native());
 +                        }
-+                        let native = agx::load(core, descriptor, *content).ok_or_else(missing_native)?;
++                        let native = agx::load(core, descriptor, *content, request).ok_or_else(missing_native)?;
 +                        return Ok(core.kernels.keep_render(key, Arc::new(native), &core.counters));
 +                    }
                      let record = match own {
                          true => recorded(core, descriptor, content),
-@@ -2426,4 +2469,5 @@
+@@ -2426,4 +2480,5 @@ impl RenderCompiled {
          };
          Ok(RenderCompiled {
 +            native: None,
              core: Arc::clone(core),
              pass,
-@@ -3039,4 +3083,7 @@
+@@ -3039,4 +3094,7 @@ impl RenderCompiled {
              // its constants fixed; the formats are the attachments' the translator maps for the
              // device, for the features device creation enabled.
 +            if let Some(native) = &self.native {
@@ -102,7 +458,21 @@
 +            }
              unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
          })
-@@ -3570,4 +3617,7 @@
+@@ -3165,5 +3223,5 @@ impl RenderPipelineState {
+         let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+         let state = device.render_pipeline_state(
+-            &descriptor,
++            &descriptor, None,
+             (arrays, 0, [0; 2], Chroma::default(), true),
+             |samplers| match samplers == numbered.0.as_slice() {
+@@ -3308,5 +3366,5 @@ impl RenderPipelineState {
+         };
+         device.render_pipeline_state(
+-            descriptor,
++            descriptor, None,
+             (arrays, words, srgb, chroma, true),
+             |samplers| match samplers == numbered.0.as_slice() {
+@@ -3570,4 +3628,7 @@ impl Drop for RenderCompiled {
              (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
          }
 +        if let Some(native) = &self.native {
@@ -110,68 +480,17 @@
 +        }
          release(&self.core, &self.stages);
          if let Some(twin) = &mut self.words {
---- a/crates/metal2vulkan-runtime/src/render_encoder.rs
-+++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -502,11 +502,7 @@
-     ) -> Result<(), Error> {
-         self.vertex.clear();
--        for &DrawBinding {
--            binding,
--            index,
--            stride,
--        } in &draws.bindings
--        {
--            let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
-+        for &input in &draws.bindings {
-+            let DrawBinding { binding, index, stride } = input;
-+            let (buffer, offset) = match tables[input.table()].buffers.get(index as usize) {
-                 Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset)?,
-                 Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
-@@ -516,4 +512,5 @@
-             };
-             let stride = match stride {
-+                BindingStride::FragmentConstants => 0,
-                 BindingStride::Static(stride) => u64::from(stride),
-                 BindingStride::PerBind { alignment, end } => {
-@@ -619,5 +616,5 @@
-             .any(|&(table, slot, _)| tables[table].buffer(slot).is_some_and(copied))
-             || (draws.bindings.iter())
--                .any(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index).is_some_and(copied))
-+                .any(|&input| tables[input.table()].buffer(input.index).is_some_and(copied))
-             || (draws.textures.iter()).any(|&(table, slot, access)| {
-                 access.writes()
-@@ -5657,5 +5654,5 @@
-             .expect("an encoder holds its command buffer's recording until it ends");
-         let vertex_reads = (draws.bindings.iter())
--            .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
-+            .filter_map(|&input| tables[input.table()].buffer(input.index))
-             .chain(index.into_iter().flatten().map(BufferObject::object))
-             .chain(factors);
-@@ -5816,5 +5813,5 @@
-             .chain(
-                 (draws.bindings.iter())
--                    .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index)),
-+                    .filter_map(|&input| tables[input.table()].buffer(input.index)),
-             )
-             .chain(index.into_iter().flatten().map(BufferObject::object))
---- a/crates/metal2vulkan-runtime/src/pipeline.rs
-+++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1242,4 +1242,10 @@
-         sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
-     ) -> Result<ComputePipelineState, Error> {
-+        if crate::render::native_agx() {
-+            return Err(Error::Vulkan {
-+                call: "native AGX compute pipeline",
-+                result: vk::Result::ERROR_FEATURE_NOT_PRESENT,
-+            });
-+        }
-         if descriptor.support_indirect_command_buffers {
-             return Err(Error::Unsupported(Gap::IndirectCommandBuffers {
+diff --git a/crates/metal2vulkan-runtime/src/render/agx.rs b/crates/metal2vulkan-runtime/src/render/agx.rs
+new file mode 100644
+index 000000000..0101ce0b1
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/render/agx.rs
-@@ -0,0 +1,364 @@
+@@ -0,0 +1,459 @@
 +// Private direct-AGX adapter. The driver independently checks both programs.
 +// Only the audited iOS 27.3 libraries and their exact pipeline layouts.
++mod compiled;
++mod dynamic;
++mod resources;
 +use super::*;
 +use metal2vulkan::metal::PixelFormat;
 +use metal2vulkan::pipeline::{ColorAttachmentDescriptor, FunctionDescriptor};
@@ -184,6 +503,15 @@
 +    *const u8,
 +    usize,
 +    *mut vk::ShaderEXT,
++) -> vk::Result;
++type CompiledImport = unsafe extern "C" fn(
++    vk::Device,
++    *const u8,
++    usize,
++    *const u8,
++    usize,
++    *mut vk::ShaderEXT,
++    u32,
 +) -> vk::Result;
 +type Create = unsafe extern "C" fn(
 +    vk::Device,
@@ -220,6 +548,8 @@
 +
 +#[derive(PartialEq, Eq, Clone, Copy)]
 +enum Pair {
++    Compiled(usize),
++    Dynamic,
 +    Clear,
 +    Vfx,
 +    Plane8,
@@ -261,6 +591,7 @@
 +        226, 134, 239, 214, 200, 30, 47, 9, 24, 45, 108, 86,
 +    ];
 +    let (vh, fh, vn, fname) = match pair {
++        Pair::Compiled(_) | Pair::Dynamic => return false,
 +        Pair::Vfx => (VS, FS, "Vfx", "Xc"),
 +        Pair::Clear => (LIB, LIB, "read_surf_vert", "attachment_clear_frag_lpf"),
 +        Pair::Plane8 => (PLANE, F8, "plane__vertex", "fca16feba4"),
@@ -302,7 +633,7 @@
 +        expected.color_attachments[1] = Some(aux);
 +    }
 +    expected.color_attachments[0] = Some(ColorAttachmentDescriptor::new(match pair {
-+        Pair::Clear => PixelFormat::RGBA8Unorm,
++        Pair::Clear | Pair::Compiled(_) | Pair::Dynamic => PixelFormat::RGBA8Unorm,
 +        Pair::Plane16 => PixelFormat::RGBA16Float,
 +        Pair::Vfx | Pair::Plane8 => PixelFormat::BGRA8Unorm,
 +    }));
@@ -313,21 +644,35 @@
 +    core: &Arc<Core>,
 +    d: &RenderPipelineDescriptor,
 +    digest: Hash256,
++    request: Option<&[u8]>,
 +) -> Option<RenderCompiled> {
 +    let (StageSource::Function(v), Some(StageSource::Function(f))) = (&d.vertex, &d.fragment)
 +    else {
 +        return None;
 +    };
-+    let (pair, suffix) = match (v.function.info().name, f.function.info().name) {
-+        ("Vfx", "Xc") => (Pair::Vfx, "vfx"),
-+        ("read_surf_vert", "attachment_clear_frag_lpf") => (Pair::Clear, "clear"),
-+        ("plane__vertex", "fca16feba4") => (Pair::Plane8, "fca16feba4"),
-+        ("plane__vertex", "fca15dheba4") => (Pair::Plane16, "fca15dheba4"),
-+        _ => return None,
++    let mut extra = None;
++    let (pair, suffix) = if let Some(id) = compiled::find(d) {
++        (Pair::Compiled(id), compiled::ROWS[id].suffix)
++    } else {
++        let known = match (v.function.info().name, f.function.info().name) {
++            ("Vfx", "Xc") => Some((Pair::Vfx, "vfx")),
++            ("read_surf_vert", "attachment_clear_frag_lpf") => Some((Pair::Clear, "clear")),
++            ("plane__vertex", "fca16feba4") => Some((Pair::Plane8, "fca16feba4")),
++            ("plane__vertex", "fca15dheba4") => Some((Pair::Plane16, "fca15dheba4")),
++            _ => None,
++        };
++        if let Some(pair) = known.filter(|(pair, _)| matches(d, *pair)) {
++            pair
++        } else {
++            extra = Some(dynamic::compile(request?)?);
++            (Pair::Dynamic, "dynamic")
++        }
 +    };
-+    if !matches(d, pair) {
-+        return None;
-+    }
++    let recipe = if let Pair::Compiled(id) = pair {
++        Some(&compiled::ROWS[id])
++    } else {
++        None
++    };
 +    let mut prefix = std::env::var_os("ISIM_AGX_PREFIX")?;
 +    prefix.push("-");
 +    prefix.push(suffix);
@@ -341,40 +686,55 @@
 +    {
 +        return None;
 +    }
-+    // Avoid reading arbitrary-sized files from the sidecar directory.
-+    for suffix in ["vertex.agx", "fragment.agx"] {
-+        let file = std::fs::metadata(base.with_extension(suffix)).ok()?;
-+        if !file.is_file() || file.len() > 256 {
-+            return None;
++    let (vs, fs) = if let Some(ref data) = extra {
++        (data.vs.clone(), data.fs.clone())
++    } else {
++        for suffix in ["vertex.agx", "fragment.agx"] {
++            let file = std::fs::metadata(base.with_extension(suffix)).ok()?;
++            if !file.is_file() || file.len() > if recipe.is_some() { 1024 * 1024 } else { 256 } {
++                return None;
++            }
 +        }
-+    }
-+    let vs = std::fs::read(base.with_extension("vertex.agx")).ok()?;
-+    let fs = std::fs::read(base.with_extension("fragment.agx")).ok()?;
-+    if !matches!(
-+        (pair, vs.len(), fs.len()),
-+        (Pair::Clear, 94, 48)
-+            | (Pair::Clear, 92, 52)
-+            | (Pair::Vfx, 254, 94)
-+            | (Pair::Vfx, 256, 100)
-+            | (Pair::Plane8, 188, 54)
-+            | (Pair::Plane8, 186, 60)
-+            | (Pair::Plane16, 188 | 186, 48)
-+    ) {
++        (
++            std::fs::read(base.with_extension("vertex.agx")).ok()?,
++            std::fs::read(base.with_extension("fragment.agx")).ok()?,
++        )
++    };
++    if recipe.is_none()
++        && extra.is_none()
++        && !matches!(
++            (pair, vs.len(), fs.len()),
++            (Pair::Clear, 94, 48)
++                | (Pair::Clear, 92, 52)
++                | (Pair::Vfx, 254, 94)
++                | (Pair::Vfx, 256, 100)
++                | (Pair::Plane8, 188, 54)
++                | (Pair::Plane8, 186, 60)
++                | (Pair::Plane16, 188 | 186, 48)
++        )
++    {
 +        return None;
 +    }
-+    let samples = vk::SampleCountFlags::TYPE_1;
++    let samples = vk::SampleCountFlags::from_raw(d.raster_sample_count);
 +    let mut fixed = Fixed {
 +        samples,
 +        colors: vec![match pair {
-+            Pair::Clear => vk::Format::R8G8B8A8_UNORM,
++            Pair::Clear | Pair::Compiled(_) | Pair::Dynamic => vk::Format::R8G8B8A8_UNORM,
 +            Pair::Plane16 => vk::Format::R16G16B16A16_SFLOAT,
 +            Pair::Vfx | Pair::Plane8 => vk::Format::B8G8R8A8_UNORM,
 +        }],
-+        blends: vec![vk::PipelineColorBlendAttachmentState::default()
-+            .color_write_mask(vk::ColorComponentFlags::RGBA)],
++        blends: vec![
++            vk::PipelineColorBlendAttachmentState::default()
++                .color_write_mask(vk::ColorComponentFlags::RGBA),
++        ],
 +        ..Default::default()
 +    };
 +    let mut bindings = vec![];
++    if let Some(r) = recipe {
++        compiled::setup(r.buffers, d, &mut fixed, &mut bindings)?;
++    } else if let Some(ref data) = extra {
++        compiled::setup(&data.buffers, d, &mut fixed, &mut bindings)?;
++    }
 +    if pair == Pair::Vfx {
 +        // Slot 1 supplies packed vertices. Slot 2 is a per-draw float4x4.
 +        for (binding, index, stride) in [(0, 1, 48), (1, 2, 0)] {
@@ -421,38 +781,7 @@
 +    } else {
 +        Some(core.render_passes.compat(core, &fixed.form(), true).ok()?)
 +    };
-+    let mut stages = [vk::ShaderEXT::null(); 2];
-+    // SAFETY: a private overlay built against the matching driver patch. NOLOAD
-+    // prevents loading a second ICD. The Vulkan instance keeps this library live.
-+    let (create, release) = unsafe {
-+        let handle = libc::dlopen(icd.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
-+        if handle.is_null() {
-+            return None;
-+        }
-+        let import = libc::dlsym(handle, c"isim_import_render".as_ptr());
-+        let create = libc::dlsym(handle, c"isim_create_graphics_pipeline".as_ptr());
-+        let release = libc::dlsym(handle, c"isim_destroy_render".as_ptr());
-+        libc::dlclose(handle);
-+        if import.is_null() || create.is_null() || release.is_null() {
-+            return None;
-+        }
-+        let import = std::mem::transmute::<*mut libc::c_void, Import>(import);
-+        import(
-+            core.device.handle(),
-+            vs.as_ptr(),
-+            vs.len(),
-+            fs.as_ptr(),
-+            fs.len(),
-+            stages.as_mut_ptr(),
-+        )
-+        .result()
-+        .ok()?;
-+        (
-+            std::mem::transmute::<*mut libc::c_void, Create>(create),
-+            std::mem::transmute::<*mut libc::c_void, Release>(release),
-+        )
-+    };
-+    let draws = Draws {
++    let mut draws = Draws {
 +        buffers: vec![],
 +        textures: vec![],
 +        texel_buffers: vec![],
@@ -488,6 +817,86 @@
 +        stencil_bit: None,
 +        split_reads: SplitReads::default(),
 +    };
++    if let Some(r) = recipe {
++        resources::bind(&mut draws, r.masks)?;
++    } else if let Some(ref data) = extra {
++        resources::bind(&mut draws, data.masks)?;
++    }
++    let mut stages = [vk::ShaderEXT::null(); 2];
++    // SAFETY: a private overlay built against the matching driver patch. NOLOAD
++    // prevents loading a second ICD. The Vulkan instance keeps this library live.
++    let (create, release) = unsafe {
++        let handle = libc::dlopen(icd.as_ptr(), libc::RTLD_NOW | libc::RTLD_NOLOAD);
++        if handle.is_null() {
++            return None;
++        }
++        let symbol = if extra.is_some() {
++            c"isim_import_dynamic"
++        } else if recipe.is_some() {
++            c"isim_import_compiled"
++        } else {
++            c"isim_import_render"
++        };
++        let import = libc::dlsym(handle, symbol.as_ptr());
++        let create = libc::dlsym(handle, c"isim_create_graphics_pipeline".as_ptr());
++        let release = libc::dlsym(handle, c"isim_destroy_render".as_ptr());
++        libc::dlclose(handle);
++        if import.is_null() || create.is_null() || release.is_null() {
++            return None;
++        }
++        let handle = core.device.handle();
++        if let Some(ref data) = extra {
++            type Dynamic = unsafe extern "C" fn(
++                vk::Device,
++                *const u8,
++                usize,
++                *const u8,
++                usize,
++                *mut vk::ShaderEXT,
++                *const u8,
++                usize,
++            ) -> vk::Result;
++            let import = std::mem::transmute::<*mut libc::c_void, Dynamic>(import);
++            import(
++                handle,
++                vs.as_ptr(),
++                vs.len(),
++                fs.as_ptr(),
++                fs.len(),
++                stages.as_mut_ptr(),
++                data.driver.as_ptr(),
++                data.driver.len(),
++            )
++        } else if let Pair::Compiled(id) = pair {
++            let import = std::mem::transmute::<*mut libc::c_void, CompiledImport>(import);
++            import(
++                handle,
++                vs.as_ptr(),
++                vs.len(),
++                fs.as_ptr(),
++                fs.len(),
++                stages.as_mut_ptr(),
++                (id + 1) as u32,
++            )
++        } else {
++            let import = std::mem::transmute::<*mut libc::c_void, Import>(import);
++            import(
++                handle,
++                vs.as_ptr(),
++                vs.len(),
++                fs.as_ptr(),
++                fs.len(),
++                stages.as_mut_ptr(),
++            )
++        }
++        .result()
++        .map_err(|e| eprintln!("mtlvk: import {suffix} failed {e:?}"))
++        .ok()?;
++        (
++            std::mem::transmute::<*mut libc::c_void, Create>(create),
++            std::mem::transmute::<*mut libc::c_void, Release>(release),
++        )
++    };
 +    core.counters.rise(Gauge::RenderContents);
 +    let compiled = RenderCompiled {
 +        core: Arc::clone(core),
@@ -514,11 +923,13 @@
 +        numbered: vec![],
 +        constexprs: vec![],
 +        imageblock_sample: Some(match pair {
++            Pair::Compiled(id) => compiled::ROWS[id].bytes,
++            Pair::Dynamic => extra.as_ref()?.bytes,
 +            Pair::Plane8 => 8,
 +            Pair::Plane16 => 12,
 +            _ => 4,
 +        }),
-+        samples: 1,
++        samples: d.raster_sample_count,
 +        indirect: false,
 +        mesh: None,
 +        id: CONTENT_IDS.fetch_add(1, Relaxed),
@@ -534,3 +945,393 @@
 +    );
 +    Some(compiled)
 +}
+diff --git a/crates/metal2vulkan-runtime/src/render/agx/compiled.rs b/crates/metal2vulkan-runtime/src/render/agx/compiled.rs
+new file mode 100644
+index 000000000..1cbe4883c
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/render/agx/compiled.rs
+@@ -0,0 +1,135 @@
++//! The matching table is generated from an inspected local compiler capture.
++//! Metal and the ICD both verify their own inputs before a pipeline can run.
++use super::*;
++use metal2vulkan::metal::{BlendFactor as B, BlendOperation, ColorWriteMask};
++
++pub(super) struct Recipe {
++    pub suffix: &'static str,
++    vs: Hash256,
++    fs: Hash256,
++    vs_name: &'static str,
++    fs_name: &'static str,
++    colors: &'static str,
++    layout: &'static str,
++    samples: u32,
++    triangle: bool,
++    stencil: bool,
++    pub buffers: &'static [(usize, u32)],
++    pub masks: [(u32, u32); 2],
++    pub bytes: u32,
++}
++
++pub(super) static ROWS: &[Recipe] = include!("recipes.rs");
++
++pub(super) fn find(d: &RenderPipelineDescriptor) -> Option<usize> {
++    let (StageSource::Function(v), Some(StageSource::Function(f))) = (&d.vertex, &d.fragment)
++    else {
++        return None;
++    };
++    let plain =
++        |f: &FunctionDescriptor| StageSource::Function(FunctionDescriptor::new(f.function.clone()));
++    let mut expected = RenderPipelineDescriptor::new(plain(v));
++    expected.fragment = Some(plain(f));
++    expected.input_primitive_topology = d.input_primitive_topology;
++    expected.vertex_descriptor.clone_from(&d.vertex_descriptor);
++    expected.color_attachments.clone_from(&d.color_attachments);
++    expected.stencil_format = d.stencil_format;
++    expected.raster_sample_count = d.raster_sample_count;
++    if d != &expected || !matches!(d.stencil_format, None | Some(PixelFormat::Stencil8)) {
++        return None;
++    }
++    let triangle = match d.input_primitive_topology {
++        PrimitiveTopologyClass::Triangle => true,
++        PrimitiveTopologyClass::Unspecified => false,
++        _ => return None,
++    };
++    let colors = format!("{:?}", d.color_attachments);
++    let layout = format!("{:?}", d.vertex_descriptor);
++    ROWS.iter().position(|r| {
++        &r.vs == v.function.library_content_hash()
++            && &r.fs == f.function.library_content_hash()
++            && r.vs_name == v.function.info().name
++            && r.fs_name == f.function.info().name
++            && r.samples == d.raster_sample_count
++            && r.triangle == triangle
++            && r.stencil == d.stencil_format.is_some()
++            && r.colors == colors
++            && r.layout == layout
++    })
++}
++
++fn factor(f: B) -> Option<vk::BlendFactor> {
++    Some(match f {
++        B::One => vk::BlendFactor::ONE,
++        B::Zero => vk::BlendFactor::ZERO,
++        B::OneMinusSourceAlpha => vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
++        B::SourceAlpha => vk::BlendFactor::SRC_ALPHA,
++        B::DestinationAlpha => vk::BlendFactor::DST_ALPHA,
++        B::DestinationColor => vk::BlendFactor::DST_COLOR,
++        B::OneMinusSourceColor => vk::BlendFactor::ONE_MINUS_SRC_COLOR,
++        _ => return None,
++    })
++}
++
++pub(super) fn setup(
++    buffers: &[(usize, u32)],
++    d: &RenderPipelineDescriptor,
++    fixed: &mut Fixed,
++    bindings: &mut Vec<DrawBinding>,
++) -> Option<()> {
++    fixed.colors.clear();
++    fixed.blends.clear();
++    if d.stencil_format.is_some() {
++        fixed.stencil = vk::Format::S8_UINT;
++    }
++    for a in d.color_attachments.iter().flatten() {
++        fixed.colors.push(match a.pixel_format {
++            PixelFormat::BGRA8Unorm => vk::Format::B8G8R8A8_UNORM,
++            PixelFormat::RGBA16Float => vk::Format::R16G16B16A16_SFLOAT,
++            PixelFormat::RG16Float => vk::Format::R16G16_SFLOAT,
++            PixelFormat::RGB10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
++            PixelFormat::R8Unorm => vk::Format::R8_UNORM,
++            _ => return None,
++        });
++        let mask = if a.write_mask == ColorWriteMask::ALL {
++            vk::ColorComponentFlags::RGBA
++        } else if a.write_mask == ColorWriteMask::RED {
++            vk::ColorComponentFlags::R
++        } else if a.write_mask == ColorWriteMask::try_from(0u32).ok()? {
++            vk::ColorComponentFlags::empty()
++        } else {
++            return None;
++        };
++        if a.rgb_blend_operation != BlendOperation::Add
++            || a.alpha_blend_operation != BlendOperation::Add
++        {
++            return None;
++        }
++        fixed.blends.push(
++            vk::PipelineColorBlendAttachmentState::default()
++                .color_write_mask(mask)
++                .blend_enable(a.blending_enabled)
++                .src_color_blend_factor(factor(a.source_rgb_blend_factor)?)
++                .dst_color_blend_factor(factor(a.destination_rgb_blend_factor)?)
++                .src_alpha_blend_factor(factor(a.source_alpha_blend_factor)?)
++                .dst_alpha_blend_factor(factor(a.destination_alpha_blend_factor)?),
++        );
++    }
++    for (i, &(stage, index)) in buffers.iter().enumerate() {
++        let binding = i as u32;
++        let stride = match stage {
++            0 => BindingStride::Static(0),
++            1 => BindingStride::FragmentConstants,
++            _ => return None,
++        };
++        bindings.push(DrawBinding {
++            binding,
++            index,
++            stride,
++        });
++        fixed
++            .bindings
++            .push(vk::VertexInputBindingDescription::default().binding(binding));
++    }
++    Some(())
++}
+diff --git a/crates/metal2vulkan-runtime/src/render/agx/dynamic.rs b/crates/metal2vulkan-runtime/src/render/agx/dynamic.rs
+new file mode 100644
+index 000000000..be25610ef
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/render/agx/dynamic.rs
+@@ -0,0 +1,93 @@
++//! Compile a previously unseen descriptor synchronously. The executable is
++//! selected by the operator. Only framed data crosses the compiler boundary.
++use sha2::{Digest, Sha256};
++use std::io::{Read, Write};
++use std::process::{Command, Stdio};
++
++pub(super) struct Pair {
++    pub buffers: Vec<(usize, u32)>,
++    pub masks: [(u32, u32); 2],
++    pub bytes: u32,
++    pub driver: Vec<u8>,
++    pub vs: Vec<u8>,
++    pub fs: Vec<u8>,
++}
++
++fn word(input: &mut &[u8]) -> Option<u32> {
++    let (head, rest) = input.split_at_checked(4)?;
++    *input = rest;
++    Some(u32::from_le_bytes(head.try_into().ok()?))
++}
++
++fn part(input: &mut &[u8]) -> Option<Vec<u8>> {
++    let n = word(input)? as usize;
++    if n == 0 || n > 1 << 20 {
++        return None;
++    }
++    let (part, rest) = input.split_at_checked(n)?;
++    *input = rest;
++    Some(part.to_vec())
++}
++
++pub(super) fn compile(request: &[u8]) -> Option<Pair> {
++    let tool = std::path::PathBuf::from(std::env::var_os("ISIM_AGX_COMPILER")?);
++    if !tool.is_absolute() || request.is_empty() {
++        return None;
++    }
++    let mut child = Command::new(tool)
++        .stdin(Stdio::piped())
++        .stdout(Stdio::piped())
++        .spawn()
++        .ok()?;
++    let sent = child.stdin.take()?.write_all(request);
++    let mut result = Vec::new();
++    let read = child
++        .stdout
++        .take()?
++        .take((4 << 20) + 1)
++        .read_to_end(&mut result);
++    if sent.is_err() || read.is_err() || result.len() > 4 << 20 {
++        let _ = child.kill();
++        let _ = child.wait();
++        return None;
++    }
++    if !child.wait().ok()?.success() {
++        return None;
++    }
++    let mut input = result
++        .strip_prefix(b"AGX1")?
++        .strip_prefix(&Sha256::digest(request)[..])?;
++    let masks = [
++        (word(&mut input)?, word(&mut input)?),
++        (word(&mut input)?, word(&mut input)?),
++    ];
++    let (&bytes, rest) = input.split_first()?;
++    let (&count, rest) = rest.split_first()?;
++    if count > 16 || !(1..=16).contains(&bytes) {
++        return None;
++    }
++    let (slots, rest) = rest.split_at_checked(2 * count as usize)?;
++    let mut buffers = Vec::new();
++    for p in slots.chunks_exact(2) {
++        let key = (p[0] as usize, p[1] as u32);
++        if key.0 > 1 || key.1 >= 31 || buffers.last().is_some_and(|prev| *prev >= key) {
++            return None;
++        }
++        buffers.push(key);
++    }
++    input = rest;
++    let driver = part(&mut input)?;
++    let vs = part(&mut input)?;
++    let fs = part(&mut input)?;
++    if !input.is_empty() {
++        return None;
++    }
++    Some(Pair {
++        buffers,
++        masks,
++        bytes: bytes.into(),
++        driver,
++        vs,
++        fs,
++    })
++}
+diff --git a/crates/metal2vulkan-runtime/src/render/agx/resources.rs b/crates/metal2vulkan-runtime/src/render/agx/resources.rs
+new file mode 100644
+index 000000000..f028365fe
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/render/agx/resources.rs
+@@ -0,0 +1,91 @@
++//! applegpu-nt numbers a stage's bound resources densely, in ascending
++//! Metal slot order. Each draw publishes their existing set-1 resource IDs.
++//! The driver appends the compiler's constexpr samplers after the bound ones.
++use super::{Access, DrawPlace, Draws, FRAGMENT, FieldValue, TextureUsage, VERTEX};
++use crate::encoder::SAMPLER_SLOTS;
++
++type Masks = [(u32, u32); 2];
++
++fn slots(mut mask: u32) -> impl Iterator<Item = u32> {
++    std::iter::from_fn(move || {
++        if mask == 0 {
++            return None;
++        }
++        let slot = mask.trailing_zeros();
++        mask &= mask - 1;
++        Some(slot)
++    })
++}
++
++fn fields(masks: Masks) -> Option<Vec<(DrawPlace, usize, FieldValue)>> {
++    // Vulkan guarantees 128 bytes. Keep the native path within this floor.
++    let mut values = Vec::new();
++    for (table, (textures, samplers)) in [VERTEX, FRAGMENT].into_iter().zip(masks) {
++        if samplers >> SAMPLER_SLOTS != 0 {
++            return None;
++        }
++        let images = slots(textures).map(FieldValue::TextureId);
++        let states = slots(samplers).map(FieldValue::SamplerId);
++        for value in images.chain(states) {
++            if values.len() == 16 {
++                return None;
++            }
++            values.push((DrawPlace::Push(8 * values.len() as u32), table, value));
++        }
++    }
++    Some(values)
++}
++
++/// Use the ordinary draw's resource lifetimes, attachment feedback views,
++/// hazard tracking and per-bind invalidation. Vertex buffers are separate.
++pub(super) fn bind(draws: &mut Draws, masks: Masks) -> Option<()> {
++    if !draws.fields.is_empty() || draws.push_len != 0 || draws.blocks.iter().any(Option::is_some) {
++        return None;
++    }
++    draws.fields = fields(masks)?;
++    draws.push_len = 8 * draws.fields.len() as u32;
++    for &(_, table, field) in &draws.fields {
++        if let FieldValue::TextureId(slot) = field {
++            draws.textures.push((table, slot, Access::Read));
++            draws.usages.push((table, slot, TextureUsage::SHADER_READ));
++        }
++    }
++    Some(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn sparse_xgc_texture_and_sampler_offsets() {
++        let list = fields([(0, 0), (0x7ff9, 3)]).unwrap();
++        assert_eq!(list.len(), 15);
++        for (i, &(place, table, field)) in list.iter().enumerate() {
++            assert_eq!(table, FRAGMENT);
++            assert!(matches!(place, DrawPlace::Push(offset) if offset == 8 * i as u32));
++            match (i, field) {
++                (0, FieldValue::TextureId(0)) => (),
++                (1..=12, FieldValue::TextureId(slot)) => assert_eq!(slot, i as u32 + 2),
++                (13..=14, FieldValue::SamplerId(slot)) => assert_eq!(slot, i as u32 - 13),
++                _ => panic!("unexpected Xgc resource"),
++            }
++        }
++    }
++
++    #[test]
++    fn stages_do_not_alias() {
++        let list = fields([(2, 1), (2, 1)]).unwrap();
++        assert!(matches!(
++            list[..],
++            [
++                (DrawPlace::Push(0), VERTEX, FieldValue::TextureId(1)),
++                (DrawPlace::Push(8), VERTEX, FieldValue::SamplerId(0)),
++                (DrawPlace::Push(16), FRAGMENT, FieldValue::TextureId(1)),
++                (DrawPlace::Push(24), FRAGMENT, FieldValue::SamplerId(0))
++            ]
++        ));
++        assert!(fields([(0, 0), (0, 1 << 16)]).is_none());
++        assert!(fields([(0xffff, 0), (1, 0)]).is_none());
++    }
++}
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 7f86d7f97..efb3ff458 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -502,11 +502,7 @@ impl Facts {
+     ) -> Result<(), Error> {
+         self.vertex.clear();
+-        for &DrawBinding {
+-            binding,
+-            index,
+-            stride,
+-        } in &draws.bindings
+-        {
+-            let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
++        for &input in &draws.bindings {
++            let DrawBinding { binding, index, stride } = input;
++            let (buffer, offset) = match tables[input.table()].buffers.get(index as usize) {
+                 Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset)?,
+                 Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
+@@ -516,4 +512,5 @@ impl Facts {
+             };
+             let stride = match stride {
++                BindingStride::FragmentConstants => 0,
+                 BindingStride::Static(stride) => u64::from(stride),
+                 BindingStride::PerBind { alignment, end } => {
+@@ -619,5 +616,5 @@ impl Facts {
+             .any(|&(table, slot, _)| tables[table].buffer(slot).is_some_and(copied))
+             || (draws.bindings.iter())
+-                .any(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index).is_some_and(copied))
++                .any(|&input| tables[input.table()].buffer(input.index).is_some_and(copied))
+             || (draws.textures.iter()).any(|&(table, slot, access)| {
+                 access.writes()
+@@ -5657,5 +5654,5 @@ impl RenderCommandEncoder {
+             .expect("an encoder holds its command buffer's recording until it ends");
+         let vertex_reads = (draws.bindings.iter())
+-            .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index))
++            .filter_map(|&input| tables[input.table()].buffer(input.index))
+             .chain(index.into_iter().flatten().map(BufferObject::object))
+             .chain(factors);
+@@ -5816,5 +5813,5 @@ impl RenderCommandEncoder {
+             .chain(
+                 (draws.bindings.iter())
+-                    .filter_map(|&DrawBinding { index, .. }| tables[VERTEX].buffer(index)),
++                    .filter_map(|&input| tables[input.table()].buffer(input.index)),
+             )
+             .chain(index.into_iter().flatten().map(BufferObject::object))
+diff --git a/crates/metal2vulkan-runtime/src/render/agx/recipes.rs b/crates/metal2vulkan-runtime/src/render/agx/recipes.rs
+new file mode 100644
+--- /dev/null
++++ b/crates/metal2vulkan-runtime/src/render/agx/recipes.rs
+@@ -0,0 +1,2 @@
++// Replaced with the private chip-specific table by recipes.py.
++&[]

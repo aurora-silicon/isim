@@ -8,12 +8,15 @@ in the patched checkout.
 
 The iOS 27.3 (24C64) Home boot-and-drag capture has 53 render pipelines and
 one compute pipeline. All 54 compiled offline for G15S, G16G, G17P and G17S.
-Three captured pairs currently have runtime imports. A native-only boot on
-G15S created `Vfx/Xc` and stopped at `VfxXg/Xgc` before Home. A longer session
-or other apps may create additional pipelines.
+The private G15S and G17S builds created all 53 graphics pipelines
+without translation and verified both directions of SiriBlur on the GPU.
+Creation tests do not establish correct pixels for every draw. Later boots
+requested more QuartzCore variants. Use the compiler worker below for
+descriptors absent from the initial capture.
 
 | Native wire test | What the pixel check exercises |
 | --- | --- |
+| SiriBlur | Two impulse images, 64×64 grid via dispatchThreadgroups and 63×63 dispatchThreads grid, one-pixel guard |
 | Home `Vfx/Xc` | Indexed vertices, half color and a separately rebound transform |
 | RenderBox `plane__vertex/fca16feba4` | BGRA8, masked RG16Float and Stencil8 |
 | RenderBox `plane__vertex/fca15dheba4` | RGBA16Float, masked RG16Float and Stencil8 |
@@ -62,7 +65,7 @@ python3 "$src/sidecar.py" "$chip" "$ca" "$src/readclear.mtlp-json" readclear
 python3 "$src/batch.py" "$chip" capture compiled --runtime
 ```
 
-The last command exits nonzero if even one captured pipeline cannot
+The legacy standalone export exits nonzero if even one captured pipeline cannot
 be exported. For this capture it retains the three test pairs and lists
 51 unavailable IDs in `compiled/report.json`. Without `--runtime` the
 command only compiles and inspects. Use a new output path for each run.
@@ -99,12 +102,70 @@ the body from existing output for pipeline 0x12, use a new output file.
 python3 -B "$src/relocate.py" "$chip" "compiled/12/$chip.fragment.text" xgc.body --mesa "$mesa"
 ```
 
-The fragment waits on classes 7 and 8 and releases 2, 1 and 12. Its
-loader must release `0x2f0`. The current opaque loader would release
-`0x2f3`, overlapping two of those classes. The relocated body still
-needs a separate constant program, verified stack and register allocation,
-the matching loader, and Metal texture, sampler and buffer tables. Keep
-it out of the runtime export set until those are supported.
+Xgc waits on classes 7 and 8 and releases 2, 1 and 12. Its loader releases
+`0x2f0`. The shader and driver share a fixed entry offset for the constant
+program, a verified stack layout, and separate Metal texture, sampler and
+buffer tables. The generator reorders vertex outputs for mixed interpolation
+and relocates fragment tile loads and stores for the actual attachment order.
+
+## Generate the matching build inputs
+
+The two patches contain empty tables for a build with no private inputs.
+After applying them, generate both tables **before** building either binary.
+Use the same capture, chip and compiler report for both. The generator uses
+libblake3 and Python 3. Run the following from private scratch with
+`sim` and `mesa` set to the absolute source trees. The IDs here belong
+to the original 24C64 capture. Its three original imports use their
+separate bounded paths, and 7b is SiriBlur. The other 50 use generated rows.
+
+```sh
+mkdir -m 700 kit
+python3 -B "$src/recipes.py" "$chip" inspected capture kit --mesa "$mesa" \
+    $(cd capture && printf '%s\n' *.state | cut -d. -f1 | grep -vxE 'b|136|176')
+cp kit/hk_isim_generated.h "$mesa/src/aurora/vulkan/"
+cp kit/recipes.rs "$sim/external/metal2vulkan/crates/metal2vulkan-runtime/src/render/agx/"
+cp "inspected/7b/$chip.compute.text" "kit/$chip-7b.compute.text"
+cp capture/7b-compute.metallib kit/
+python3 -B "$src/render_set.py" capture kit/render.bin
+```
+
+Use `MTLVK_TEST_RENDER_SET=$PWD/render.bin ./mtlvk selftest` to create the
+full graphics set through the wire handlers. Use
+`MTLVK_TEST_SIRI=$PWD/7b-compute.metallib ./mtlvk selftest` for compute
+dispatch and readback. The helper `check_home.sh` runs both in a kit with
+a local SHA256SUMS manifest. Check the actual pixel reports as well as exit status.
+
+## Compile previously unseen render pairs
+
+The private build can synchronously invoke a trusted Apple compiler worker.
+Set `ISIM_AGX_COMPILER` to an absolute executable path. It receives four
+little-endian length-prefixed records on stdin and returns an AGX1 response
+on stdout. Keep this channel private. It contains application libraries.
+No executable host code is loaded from the response. The runtime binds the
+response to the exact request by SHA-256 and the driver checks the chip,
+recipe, both AGX program digests and the linked stage interface.
+
+On an x86_64 build host with the Metal toolchain installed, the worker
+command is as follows. Use a separate private cache per toolchain and
+generator version. Only native compiler output is cached.
+
+```sh
+python3 -B "$src/worker.py" "$chip" --mesa "$mesa" --cache "$private/cache"
+```
+
+For a separate build host, run `bridge.py serve "$private/compiler.sock"`
+followed by the worker command and its arguments. Forward that private
+Unix socket to the arm64 test directory using SSH. Set `ISIM_AGX_SOCKET`
+to the target socket and `ISIM_AGX_COMPILER` to the absolute path of the
+executable `bridge.py` on the target. Stop the forwarding connection and
+the bridge after the test. A missing worker or unsupported request ends
+the run. The only admitted compute kernel is the captured SiriBlur.
+
+To add a later capture to the offline set, use
+`extend.py previous-capture new-capture delta`. Merge the files from
+`delta` into a private copy of the previous capture, compile again with
+`batch.py --mesa` and regenerate both tables. Numeric capture IDs can
+change across boots. The merge compares full descriptors and library hashes.
 
 ## Run on arm64 Linux
 
