@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import batch
+from relocate import pixel_protocol
 
 
 class NativeBatch(unittest.TestCase):
@@ -38,6 +39,17 @@ class NativeBatch(unittest.TestCase):
         with patch.object(batch, "section", side_effect=[(b"obj",), (image,)]):
             with self.assertRaises(ValueError):
                 batch.stage_image(b"", "g15s", "fragment", {"main_offset_bytes": 8}, b"constant", b"main")
+
+    def test_loader_and_fragment_release_disjoint_classes(self):
+        ops = [("pixwait", 512), ("pixwait", 7), ("pixrel", 2),
+               ("pixrel", 1), ("pixwait", 8), ("pixrel", 524)]
+        pixel_protocol(ops, 0x2f0)
+        pixel_protocol([("pixwait", 512), ("pixwait", 48), ("pixrel", 560)], 0x2cf)
+        for broken in [ops[1:], ops[:-1], ops[:2] + ops[3:], ops + ops[-1:]]:
+            with self.subTest(ops=broken), self.assertRaises(ValueError):
+                pixel_protocol(broken, 0x2f0)
+        with self.assertRaises(ValueError):
+            pixel_protocol(ops, 0x2f3)
 
     def test_refuse_compute_specialization(self):
         with tempfile.TemporaryDirectory() as d:

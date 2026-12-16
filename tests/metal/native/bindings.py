@@ -129,3 +129,29 @@ def decode(metadata, linker, stage, function):
         "texture_write_mask": hex(ld.scalar(11, 8) | ld.scalar(12, 8) << 64),
         "sampler_mask": hex(ld.scalar(13)),
     }
+
+
+def launch_layout(metadata, stage, pipeline):
+    """Check the compiled stage against Borealis' graphics launch conventions."""
+    m = Table(metadata["GPU_METADATA"]).table(0)
+    layout = {"staging_bytes": m.scalar(38)}
+    if layout["staging_bytes"] % 2:
+        raise ValueError("unaligned staging requirement")
+    if stage == "vertex":
+        words = Table(metadata["GPU_LD_MD"]).table(1).scalar(3)
+        if not 4 <= words <= 128:
+            raise ValueError("unexpected vertex output size")
+        layout["vertex_output_words"] = words
+    elif stage == "fragment":
+        # See agx_ioto_program_core.c. Each of three colour partitions
+        # occupies two bits, starting at bit 2. Bits 0 and 1 are separate.
+        release = Table(metadata["GPU_METADATA_2"]).scalar(1, 2)
+        active = 0
+        for i, attachment in enumerate(pipeline["color_attachments"]):
+            if attachment["write_mask"] != "None":
+                active |= 1 << (i % 3)
+        colours = sum(12 << (2 * i) for i in range(3) if active & (1 << i))
+        if (release | 3) != (0x2ff ^ colours):
+            raise ValueError("pixel release mask disagrees with color writes")
+        layout.update(pixel_release_mask=hex(release), color_classes=active)
+    return layout

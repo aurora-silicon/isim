@@ -74,7 +74,37 @@ preserves callable code at its original offsets. In particular, `Xgc` has
 a helper between the constant program and main. Concatenating just
 `.pre` and `.agx` would lose it. The metadata decoder does not authorize
 execution. Run `python3 -B -m unittest discover` in this directory
-for the synthetic metadata tests.
+for synthetic metadata and pixel protocol tests.
+
+## Check fragment programs offline
+
+Set `mesa` to the pinned Borealis source tree above. Adding `--mesa` to
+`batch.py` uses its ISA tables to check the fragment instructions and
+record the loader's complementary PIXREL in the report. This is a static
+check of the instruction stream. The runtime still requires an audited
+import for the exact pipeline.
+
+```sh
+python3 -B "$src/batch.py" "$chip" capture inspected --mesa "$mesa"
+```
+
+For the captured `Xgc`, this also writes `<chip>.fragment.body` alongside
+the raw code. Borealis copies the main program to the start of its code
+block. The tool moves the helper to a 64-byte boundary after main and
+retargets all 12 calls. It decodes the result again and checks every
+branch destination and each call's scheduling fields. To regenerate just
+the body from existing output for pipeline 0x12, use a new output file.
+
+```sh
+python3 -B "$src/relocate.py" "$chip" "compiled/12/$chip.fragment.text" xgc.body --mesa "$mesa"
+```
+
+The fragment waits on classes 7 and 8 and releases 2, 1 and 12. Its
+loader must release `0x2f0`. The current opaque loader would release
+`0x2f3`, overlapping two of those classes. The relocated body still
+needs a separate constant program, verified stack and register allocation,
+the matching loader, and Metal texture, sampler and buffer tables. Keep
+it out of the runtime export set until those are supported.
 
 ## Run on arm64 Linux
 

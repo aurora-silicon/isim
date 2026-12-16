@@ -17,8 +17,9 @@ import subprocess
 import tempfile
 import time
 
-from bindings import decode
+from bindings import decode, launch_layout
 from extract import CHIPS, METADATA, extract, section
+from relocate import pixel_loader, relocate
 
 EMPTY_CONSTANTS = "FunctionConstantValues { by_index: {}, by_name: {} }"
 COLOR_FIELDS = (
@@ -154,6 +155,8 @@ def runtime_pair(pipeline, stages):
     vfx = vertex == "Vfx"
     if (pipeline["vertex_function"] != vertex or stages["vertex"]["library_sha256"] != VERTEX[vertex]
             or stages["fragment"]["library_sha256"] != digest
+            or stages["fragment"]["layout"]["pixel_release_mask"] != "0x2f3"
+            or stages["vertex"]["layout"]["vertex_output_words"] != (8 if vfx else 4)
             or "blocked" in stages["fragment"] or (vfx and "blocked" in stages["vertex"])
             or ("vertex_descriptor" in pipeline) != vfx
             or ("stencil_attachment_pixel_format" in pipeline) == vfx):
@@ -210,6 +213,7 @@ def compile_one(path, chip, out, row):
                 metadata[key] = extract(data, chip, stage, key)
                 (out / f"{prefix}.{key}").write_bytes(metadata[key])
         info["bindings"] = decode(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], stage, info["function"])
+        info["layout"] = launch_layout(metadata, stage, pipeline)
         image = stage_image(data, chip, stage, info["bindings"], program, code)
         (out / f"{prefix}.text").write_bytes(image)
         info.update(text_bytes=len(image), text_sha256=hashlib.sha256(image).hexdigest(),
@@ -255,6 +259,8 @@ def main():
     parser.add_argument("output", type=Path, help="new directory for this chip")
     parser.add_argument("--runtime", action="store_true",
                         help="export pairs and fail if any captured pipeline lacks a native import")
+    parser.add_argument("--mesa", type=Path,
+                        help="check pixel releases and relocate Xgc calls with the Borealis instruction tables")
     args = parser.parse_args()
     paths = sorted(p for p in args.capture.glob("*.txt") if re.fullmatch("[0-9a-fA-F]+", p.stem))
     if not paths or args.output.exists():
@@ -267,11 +273,20 @@ def main():
         try:
             with tempfile.TemporaryDirectory(dir=args.output) as tmp:
                 pair = compile_one(path, args.chip, Path(tmp), row)
+                fs = row["stages"].get("fragment")
+                if args.mesa and fs:
+                    main = (Path(tmp) / f"{args.chip}.fragment.agx").read_bytes()
+                    layout = fs["layout"]
+                    layout["loader_pixrel_hex"] = pixel_loader(args.chip, main, layout, args.mesa).hex()
+                if args.mesa and fs and fs["function"] == "Xgc" and fs["auxiliary_bytes"]:
+                    body = relocate(args.chip, Path(tmp) / f"{args.chip}.fragment.text", args.mesa)
+                    (Path(tmp) / f"{args.chip}.fragment.body").write_bytes(body)
+                    fs.update(body_bytes=len(body), body_sha256=hashlib.sha256(body).hexdigest())
                 directory = Path(tmp).rename(args.output / path.stem)
             if args.runtime and pair:
                 export_pair(directory, args.chip, pair, path, row["stages"])
                 row["runtime"] = pair
-        except (ValueError, OSError, StructError) as exc:
+        except (ValueError, OSError, StructError, ImportError) as exc:
             row["error"] = str(exc)
         rows.append(row)
     counts = {key: sum(r[key] for r in rows) for key in ("linked", "compiled", "standalone")}

@@ -2,13 +2,14 @@
 
 isim runs Apple's arm64 iOS simulator runtime (iOS 27.3, 24C64) on Apple-silicon Macs running Linux. The
 simulator's code runs **natively** on the CPU. Darling supplies the Darwin side and the Linux GPU supplies Metal.
-There is no dynarmic, no arm64jit, no AOT cache and no translator.
+CPU execution needs no dynarmic, arm64jit, AOT cache or CPU translation.
 The x86_64 setup this repo grew out of (x86Sim: the same runtime on x86_64 Linux through a JIT) still builds and
 runs unchanged on x86_64 hosts. Everything here is about aarch64 hosts with 16 KiB pages.
 
 SpringBoard boots to Home on M3 Pro with Metal through metalhostd and mtlvk. The default path translates
 AIR to SPIR-V. The [private Borealis experiment](../tests/metal/native/README.md) runs selected Apple-compiled
-AGX shaders directly, including Home's unblended Vfx/Xc pipeline.
+AGX shaders directly and refuses unsupported pipelines. With translation disabled, the M3 Pro boot
+creates `Vfx/Xc` and stops at `VfxXg/Xgc` before Home.
 
 ## Quick start
 
@@ -155,7 +156,9 @@ native patches only switch on when libsimshim detects it is running natively:
 GPU results: on m3 (M3 Pro, Vulkan 1.4, Mesa 26.3 Honeykrisp), `mtlvk selftest` and `mtlvk selftest-compute`
 (AIR→SPIR-V compute) both pass, and buffers are imported as host pointers with no mirroring. `/dev/udmabuf` isn't
 needed. M3 Pro, M4, Neo and M5 Pro also pass the private Borealis overlay tests for native compute,
-graphics, shader-object replay and the two mtlvk pipelines. Other pipelines still use the translator.
+graphics, shader-object replay and four native mtlvk pipeline tests. Three of those pipelines occur in the
+54-pipeline Home capture. The fourth tests a separate QuartzCore clear. All 54 compiled offline for each
+chip. The native-only build still lacks runtime support for 51 of them.
 
 ### mtlvk startup and caches
 

@@ -2,7 +2,7 @@
 import struct
 import unittest
 
-from bindings import decode
+from bindings import decode, launch_layout
 
 
 def flatbuffer(fields):
@@ -76,6 +76,23 @@ class BindingTests(unittest.TestCase):
                 self.fields[field] = value
                 self.plan()
             self.setUp()
+
+    def test_launch_layout(self):
+        md = {"GPU_METADATA": flatbuffer({0: {38: 368}}),
+              "GPU_LD_MD": flatbuffer({1: {3: 17}}),
+              "GPU_METADATA_2": flatbuffer({1: 0x2f0})}
+        self.assertEqual(launch_layout(md, "vertex", {}),
+                         {"staging_bytes": 368, "vertex_output_words": 17})
+        attachments = [{"write_mask": "All"}, {"write_mask": "None"}]
+        pipeline = {"color_attachments": attachments}
+        layout = launch_layout(md, "fragment", pipeline)
+        self.assertEqual(layout["pixel_release_mask"], "0x2f0")
+        self.assertEqual(layout["color_classes"], 1)
+        attachments.reverse()
+        with self.assertRaises(ValueError):
+            launch_layout(md, "fragment", pipeline)
+        md["GPU_METADATA_2"] = flatbuffer({1: 0x2cf})
+        self.assertEqual(launch_layout(md, "fragment", pipeline)["color_classes"], 2)
 
     def test_bad_promotion(self):
         for field, value in [(0, 7), (2, 0), (3, 2), (3, 12)]:
