@@ -9,17 +9,21 @@ use std::time::Duration;
 pub struct Hid {
     path: PathBuf,
     sock: Option<UnixStream>,
+    line: String,
     warned: bool,
     pub debug: bool,
 }
 
 impl Hid {
     pub fn new(path: &Path) -> Hid {
-        Hid { path: path.to_path_buf(), sock: None, warned: false, debug: std::env::var_os("ISIM_VIEW_HID_DEBUG").is_some() }
+        Hid { path: path.to_path_buf(), sock: None, line: String::with_capacity(96), warned: false, debug: std::env::var_os("ISIM_VIEW_HID_DEBUG").is_some() }
     }
 
     /// One command line; a lost connection (the phone rebooted) is made again once, else the line is dropped
-    pub fn send(&mut self, line: &str) {
+    pub fn send(&mut self, line: impl std::fmt::Display) {
+        use std::fmt::Write as _;
+        self.line.clear();
+        writeln!(self.line, "{line}").unwrap();
         if self.debug {
             eprintln!("isim-view: hid {line}");
         }
@@ -42,7 +46,7 @@ impl Hid {
                     }
                 }
             }
-            if self.sock.as_mut().unwrap().write_all(format!("{line}\n").as_bytes()).is_ok() {
+            if self.sock.as_mut().unwrap().write_all(self.line.as_bytes()).is_ok() {
                 return;
             }
             self.sock = None;
@@ -53,22 +57,22 @@ impl Hid {
     pub fn touch(&mut self, phase: &str, x: f32, y: f32, edge: Option<&str>) {
         let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
         match edge {
-            Some(e) => self.send(&format!("touch {phase} {x:.5} {y:.5} {e}")),
-            None => self.send(&format!("touch {phase} {x:.5} {y:.5}")),
+            Some(e) => self.send(format_args!("touch {phase} {x:.5} {y:.5} {e}")),
+            None => self.send(format_args!("touch {phase} {x:.5} {y:.5}")),
         }
     }
 
     pub fn touch2(&mut self, phase: &str, a: (f32, f32), b: (f32, f32)) {
         let c = |v: f32| v.clamp(0.0, 1.0);
-        self.send(&format!("touch2 {phase} {:.5} {:.5} {:.5} {:.5}", c(a.0), c(a.1), c(b.0), c(b.1)));
+        self.send(format_args!("touch2 {phase} {:.5} {:.5} {:.5} {:.5}", c(a.0), c(a.1), c(b.0), c(b.1)));
     }
 
     pub fn key(&mut self, down: bool, usage: u32) {
-        self.send(&format!("key {} {usage}", if down { "down" } else { "up" }));
+        self.send(format_args!("key {} {usage}", if down { "down" } else { "up" }));
     }
 
     pub fn button(&mut self, name: &str, down: bool) {
-        self.send(&format!("button {name} {}", if down { "down" } else { "up" }));
+        self.send(format_args!("button {name} {}", if down { "down" } else { "up" }));
     }
 
     /// Types US-ASCII text as key presses (Shift held for shifted characters), as the launcher's type_keys
@@ -193,6 +197,20 @@ pub fn evdev_to_hid(code: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_reuses_one_line_per_event() {
+        use std::io::Read;
+        let (sock, mut rx) = UnixStream::pair().unwrap();
+        let mut hid = Hid::new(Path::new(""));
+        hid.sock = Some(sock);
+        hid.touch("down", 0.25, 1.1, Some("bottom"));
+        hid.key(true, 4);
+        drop(hid);
+        let mut lines = String::new();
+        rx.read_to_string(&mut lines).unwrap();
+        assert_eq!(lines, "touch down 0.25000 1.00000 bottom\nkey down 4\n");
+    }
 
     #[test]
     fn keys() {

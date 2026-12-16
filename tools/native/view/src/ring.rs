@@ -23,9 +23,18 @@ pub struct Slot {
     pub idx: usize,
     pub seq: u64,
     pub t_ns: u64,
+    pub age_us: u32,
     pub w: u32,
     pub h: u32,
     pub stride: u32,
+}
+
+impl Slot {
+    // simfb advances its slot for every changed frame. A full rotation can put
+    // a new frame at the displayed index, even if its dimensions are unchanged.
+    pub fn is_republish(&self, idx: usize, seq: u64, nslots: u32) -> bool {
+        self.idx == idx && self.seq.wrapping_sub(seq) < u64::from(nslots)
+    }
 }
 
 pub struct Ring {
@@ -101,7 +110,7 @@ impl Ring {
 
     pub fn slot(&self, i: usize) -> Slot {
         let o = 64 + 32 * i;
-        Slot { idx: i, seq: self.u64(o), t_ns: self.u64(o + 8), w: self.u32(o + 16), h: self.u32(o + 20), stride: self.u32(o + 24) }
+        Slot { idx: i, seq: self.u64(o), t_ns: self.u64(o + 8), w: self.u32(o + 16), h: self.u32(o + 20), stride: self.u32(o + 24), age_us: self.u32(o + 28) }
     }
 
     /// The newest published frame, if any
@@ -313,7 +322,16 @@ pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::diff_pixels;
+    use super::{diff_pixels, Slot};
+
+    #[test]
+    fn distinguish_republish_from_slot_reuse() {
+        let s = Slot { idx: 2, seq: 12, t_ns: 0, age_us: 0, w: 8, h: 4, stride: 32 };
+        assert!(s.is_republish(2, 11, 3));
+        assert!(!s.is_republish(2, 9, 3));
+        assert!(!s.is_republish(1, 11, 3));
+        assert!(!s.is_republish(2, 13, 3));
+    }
 
     #[test]
     fn diff_identical_and_single_pixel() {

@@ -214,13 +214,20 @@ tools/native/isim view --no-bezel --fullscreen
 - **Display.** On compatible Wayland hosts, isim-view passes simfb's IOSurface memory to the compositor
   via `/dev/udmabuf` and the Linux dma-buf protocol. When import fails or `--shm` is requested, the viewer
   maps the frame ring as a `wl_shm` pool, waits on its futex and compares slots to limit damage. Both paths
-  use compositor frame callbacks. A new boot's ring and socket are detected automatically.
+  use compositor frame callbacks and present the newest available frame. A new boot's ring and socket are detected automatically.
+- **Refresh rate.** Run `ISIM_HZ=120 tools/native/isim boot` with the device stopped to save a fixed 120 Hz
+  guest mode. Use `ISIM_HZ=60` on the next boot to revert. This preserves installed apps. iOS drag, pinch and
+  scroll updates follow rates up to 120 Hz. The compositor and monitor limit visible frames. Adaptive
+  ProMotion is unsupported.
 - **Scaling.** `--size` takes a factor of the phone's point size, `points` (1.0) or `pixels` (one screen
   pixel per output pixel). The screen keeps its aspect ratio and zoom across rotation and bezel toggles.
 - **Window.** Drag the titlebar or bezel to move, and the padding to resize. The close button exits the viewer
   and leaves the device running. Home, rotate and the side buttons send device input. Use `--ssd` to request
   desktop decorations, `--no-bezel` to hide the frame, or `--pad PX` to change the outer space.
 - **Timing.** `--stats` reports session counts and latency percentiles for the latest 8192 samples per metric.
+  With Wayland presentation feedback, input → presented measures the time from the last marked input to
+  presentation of a newer frame. The viewer excludes frames submitted before input when simfb reports
+  their age. An unrelated animation can still supply the next frame.
 - **Rotation.** On `rotate left|right`, simhid writes `<data>/orientation`. The screen subsurface then turns via
   `set_buffer_transform`, so the compositor rotates it without a copy. Input is unrotated the way the launcher does
   it.
@@ -263,8 +270,6 @@ Limits:
   --host` / `isim pbpaste --host` move text through the phone's pasteboard instead (openurl's `pasteboard`
   request, UIPasteboard), in either direction and in full Unicode.
 - There is no device artwork beyond the drawn bezel.
-- On a GPU compositor, each new frame is a 12.6 MB texture upload. A dmabuf path (udmabuf over the ring) would
-  remove even that.
 
 ## Measurements
 

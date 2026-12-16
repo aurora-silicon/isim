@@ -119,7 +119,6 @@ pub struct FrameMsg {
     pub w: u32,
     pub h: u32,
     pub stride: u32,
-    #[allow(dead_code)]
     pub age_us: u32,
     pub dmg: Option<(i32, i32, i32, i32)>,
 }
@@ -171,9 +170,8 @@ impl Client {
         self.fd.as_raw_fd()
     }
 
-    /// Reads all currently queued messages without blocking.
-    pub fn drain(&mut self) -> io::Result<Vec<Event>> {
-        let mut out = Vec::new();
+    /// Keep partial messages and their fds across wakeups. No per-frame event list.
+    pub fn next_event(&mut self) -> io::Result<Option<Event>> {
         loop {
             let mut iov = libc::iovec {
                 iov_base: self.buf[self.have..].as_mut_ptr() as *mut libc::c_void,
@@ -191,7 +189,7 @@ impl Client {
             if n < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::WouldBlock {
-                    break;
+                    return Ok(None);
                 }
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -246,7 +244,7 @@ impl Client {
             match op {
                 OP_SURFACE => {
                     if let Some(memfd) = fd {
-                        out.push(Event::Surface(SurfaceMsg {
+                        return Ok(Some(Event::Surface(SurfaceMsg {
                             sid,
                             memfd,
                             offset: f0,
@@ -255,7 +253,7 @@ impl Client {
                             h,
                             stride,
                             fourcc: f2,
-                        }));
+                        })));
                     }
                 }
                 OP_FRAME => {
@@ -264,7 +262,7 @@ impl Client {
                     } else {
                         None
                     };
-                    out.push(Event::Frame(FrameMsg {
+                    return Ok(Some(Event::Frame(FrameMsg {
                         sid,
                         seq: f0,
                         time_ns: f1,
@@ -273,11 +271,10 @@ impl Client {
                         stride,
                         age_us: f2,
                         dmg,
-                    }));
+                    })));
                 }
                 _ => {}
             }
         }
-        Ok(out)
     }
 }

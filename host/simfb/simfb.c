@@ -127,7 +127,7 @@ struct disp {
 	// Load 1: the newest present held while no reader wants frames (lazy_publish)
 	IOSurfaceRef lazy_s;
 	SFBSwapchainRef lazy_sc;
-	uint64_t lazy_t0ns, st_lazy;
+	uint64_t lazy_t0ns, lazy_idle_ns, st_lazy;
 	// presents waiting for the GPU, refresh pacing (see below)
 	struct waiting present[PRESENT_QUEUE];
 	size_t npresent;
@@ -681,7 +681,7 @@ static bool same_frame(const char* a, const char* b, size_t stride, uint32_t h) 
 // the launcher's ring.rs: viewers, settles, screenshots, recordings) move the header's want_ns 3 s ahead on every read.
 // Past it, a present is published only if the last publish is SIMFB_LAZY_MS old (default 1000; 0 = every present, as
 // before); otherwise it is held (retained; a newer one replaces it) and lazy_tick publishes it once that time is up or
-// as soon as a reader wants frames again (checked every 100 ms), so the ring always ends on the last frame. A held
+// as soon as a reader wants frames again (checked every 25 ms), so the ring always ends on the last frame. A held
 // surface is CA's newest presented one, which it does not draw into again before two newer presents.
 static uint64_t lazy_ns = 1;   // 1: not read yet
 static dispatch_source_t lazy_timer;
@@ -925,18 +925,27 @@ static void dmabuf_init(struct disp* D) {   // on dump_q
 }
 
 static void lazy_tick(void) {   // on dump_q
+	bool pending = false;
 	for (int i = 0; i < ndisps; i++) {
 		struct disp* D = &disps[i];
 		if (!D->lazy_s) continue;
-		bool wanted = lazy_wanted(D);
-		// While a zero-copy dma-buf viewer is attached and no shm reader asked for ring frames, skip periodic ring copies.
-		if (!wanted && (D->dmabuf_nclients > 0 || now_ns() - D->ring_pub_ns < lazy_ns)) continue;
+		// No periodic copies during dma-buf scanout. Flush the final frame after
+		// a second of inactivity so an idle phone can stop polling for readers.
+		if (!lazy_wanted(D) && (D->dmabuf_nclients ? now_ns() < D->lazy_idle_ns : now_ns() - D->ring_pub_ns < lazy_ns)) {
+			pending = true;
+			continue;
+		}
 		IOSurfaceRef s = D->lazy_s; SFBSwapchainRef sc = D->lazy_sc;
 		D->lazy_s = NULL; D->lazy_sc = NULL;
-		atomic_store(&D->ring->held, 0);
 		D->ring_pub_ns = 0;   // publish now (dump's own lazy check passes)
 		dump(sc, s, D->lazy_t0ns);
 		CFRelease(s); CFRelease(sc);
+		if (D->lazy_s) pending = true;
+	}
+	if (!pending) {
+		dispatch_source_cancel(lazy_timer);
+		dispatch_release(lazy_timer);
+		lazy_timer = NULL;
 	}
 }
 static void lazy_arm_timer(void) {
@@ -951,6 +960,7 @@ static void lazy_store(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint6
 	if (D->ring) atomic_store(&D->ring->held, 1);
 	lazy_release(D);
 	D->lazy_s = (IOSurfaceRef)CFRetain(s); D->lazy_sc = (SFBSwapchainRef)CFRetain(sc); D->lazy_t0ns = submit_ns;
+	D->lazy_idle_ns = now_ns() + NSEC_PER_SEC;
 	lazy_arm_timer();
 }
 static bool lazy_hold(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q

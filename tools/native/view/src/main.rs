@@ -297,6 +297,8 @@ struct Stats {
     present_intervals_ms: Samples,
     last_input: Option<(Instant, u64, &'static str)>,
     input_lat: Samples,
+    input_present: Samples,
+    submit_to_publish: Samples,
     pub_to_commit: Samples,
     commit_to_present: Samples,
     clock: u32,
@@ -684,7 +686,7 @@ impl App {
                 }
                 self.ring = Some(r);
                 self.layout();
-                self.present();
+                self.dirty = true;
                 true
             }
             Err(e) => {
@@ -772,22 +774,20 @@ impl App {
     }
 
     fn handle_dmabuf_readable(&mut self, efd: i32) {
-        let evs = match self.dmabuf_client.as_mut() {
-            Some(c) => match c.drain() {
-                Ok(v) => v,
+        let Some(client) = &mut self.dmabuf_client else { return };
+        loop {
+            let ev = match client.next_event() {
+                Ok(Some(ev)) => ev,
+                Ok(None) => return,
                 Err(e) => {
                     if self.args.stats {
                         eprintln!("isim-view: dma-buf closed ({e}), waiting for reconnect / falling back to shm");
                     }
                     self.drop_dmabuf(false, efd);
-                    self.present();
+                    self.dirty = true;
                     return;
                 }
-            },
-            None => return,
-        };
-        let mut latest_frame = None;
-        for ev in evs {
+            };
             match ev {
                 dmabuf::Event::Surface(sm) => {
                     match dmabuf::export_dmabuf(sm.memfd.as_raw_fd(), sm.offset, sm.alloc_size, sm.stride, sm.h) {
@@ -807,23 +807,20 @@ impl App {
                         Err(err) => {
                             eprintln!("isim-view: dma-buf import failed ({err}); falling back to wl_shm");
                             self.drop_dmabuf(true, efd);
-                            self.present();
+                            self.dirty = true;
                             return;
                         }
                     }
                 }
                 dmabuf::Event::Frame(fm) => {
-                    latest_frame = Some(fm);
+                    self.dmabuf_pending = Some(fm);
+                    self.dirty = true;
                 }
             }
         }
-        if let Some(fm) = latest_frame {
-            self.dmabuf_pending = Some(fm);
-            self.present();
-        }
     }
 
-    fn record_commit_stats(&mut self, seq: u64, t_ns: u64, dmg: (i32, i32, i32, i32), w: u32, h: u32, is_dmabuf: bool) {
+    fn record_commit_stats(&mut self, seq: u64, t_ns: u64, age_us: u32, dmg: (i32, i32, i32, i32), (w, h): (u32, u32), is_dmabuf: bool) {
         if !self.stats.on { return; }
         let commit_rt = now_ns(libc::CLOCK_REALTIME);
         self.stats.frames += 1;
@@ -834,30 +831,29 @@ impl App {
         }
         self.stats.damage_px += (dmg.2.max(0) as u64) * (dmg.3.max(0) as u64);
         self.stats.total_px += (w as u64) * (h as u64);
-        if let Some(p) = &self.presentation {
-            let _ = p.feedback(&self.screen, &self.qh, now_ns(self.stats.clock as libc::clockid_t));
-        }
         self.stats.pub_to_commit.push((commit_rt.saturating_sub(t_ns)) as f64 / 1e6);
-        if let Some((t, seq0, what)) = self.stats.last_input.take() {
-            if seq > seq0 {
+        if age_us > 0 {
+            self.stats.submit_to_publish.push(f64::from(age_us) / 1000.0);
+        }
+        // A frame already queued at input time is not a response to this input.
+        let mut input_ms = None;
+        if let Some((t, input_rt, what)) = self.stats.last_input {
+            if t_ns.saturating_sub(u64::from(age_us) * 1000) >= input_rt {
+                self.stats.last_input = None;
                 let ms = t.elapsed().as_secs_f64() * 1e3;
                 self.stats.input_lat.push(ms);
+                input_ms = Some(ms);
                 eprintln!("isim-view: {what} -> frame {seq} committed after {ms:.1} ms");
-            } else {
-                self.stats.last_input = Some((t, seq0, what));
             }
+        }
+        if let Some(p) = &self.presentation {
+            let committed = now_ns(self.stats.clock as libc::clockid_t);
+            let _ = p.feedback(&self.screen, &self.qh, (committed, input_ms));
         }
     }
 
     /// Shows the newest frame (zero-copy dma-buf if active, else wl_shm ring with partial damage)
     fn present(&mut self) {
-        if !self.configured {
-            return;
-        }
-        if self.frame_pending {
-            self.dirty = true;
-            return;
-        }
         if let Some(fm) = self.dmabuf_pending {
             if fm.seq == self.dmabuf_shown_seq {
                 self.dmabuf_pending = None;
@@ -871,11 +867,13 @@ impl App {
                 self.panel = (fm.w, fm.h);
                 self.layout();
             }
-            let dmg = fm.dmg.unwrap_or((0, 0, fm.w as i32, fm.h as i32));
+            // Partial damage describes just one transition. Coalesced frames need full damage.
+            let dmg = fm.dmg.filter(|_| self.dmabuf_shown_seq != 0 && fm.seq == self.dmabuf_shown_seq.wrapping_add(1))
+                .unwrap_or((0, 0, fm.w as i32, fm.h as i32));
             self.screen.attach(Some(&buf), 0, 0);
             self.screen.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
             self.screen.frame(&self.qh, Cb::Screen);
-            self.record_commit_stats(fm.seq, fm.time_ns, dmg, fm.w, fm.h, true);
+            self.record_commit_stats(fm.seq, fm.time_ns, fm.age_us, dmg, (fm.w, fm.h), true);
             self.screen.commit();
             self.frame_pending = true;
             self.dmabuf_shown_seq = fm.seq;
@@ -887,11 +885,13 @@ impl App {
         }
         let Some(ring) = self.ring.clone() else { return };
         let Some(s) = ring.current() else { return };
-        if let Some((idx, _)) = self.shown {
-            // a republish (the same slot's seq and time moved, its pixels did not: simfb writes new frames to
-            // another slot) needs no commit
-            if idx == s.idx && self.slots.get(s.idx).and_then(|b| b.as_ref()).is_some_and(|b| b.key == (s.w, s.h, s.stride)) {
+        // A fast producer can lap the viewer and reuse the same slot with new pixels.
+        if let Some((idx, seq)) = self.shown {
+            if s.is_republish(idx, seq, ring.nslots)
+                && self.slots.get(idx).and_then(|b| b.as_ref()).is_some_and(|b| b.key == (s.w, s.h, s.stride))
+            {
                 self.stats.republish_skipped += 1;
+                self.shown = Some((s.idx, s.seq));
                 return;
             }
         }
@@ -914,7 +914,7 @@ impl App {
         self.screen.attach(Some(&buf), 0, 0);
         self.screen.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
         self.screen.frame(&self.qh, Cb::Screen);
-        self.record_commit_stats(s.seq, s.t_ns, dmg, s.w, s.h, false);
+        self.record_commit_stats(s.seq, s.t_ns, s.age_us, dmg, (s.w, s.h), false);
         self.screen.commit();
         self.frame_pending = true;
         self.shown = Some((s.idx, s.seq));
@@ -931,14 +931,12 @@ impl App {
 
     fn input_mark(&mut self, what: &'static str) {
         self.last_input_at = Instant::now();
-        if self.dmabuf_active() {
-            if self.stats.on {
-                self.stats.last_input = Some((Instant::now(), self.dmabuf_shown_seq, what));
-            }
-        } else if let Some(r) = &self.ring {
-            r.stamp(Duration::from_secs(3));
-            if self.stats.on {
-                self.stats.last_input = Some((Instant::now(), r.seq(), what));
+        if self.stats.on {
+            self.stats.last_input = Some((self.last_input_at, now_ns(libc::CLOCK_REALTIME), what));
+        }
+        if !self.dmabuf_active() {
+            if let Some(r) = &self.ring {
+                r.stamp(Duration::from_secs(3));
             }
         }
     }
@@ -1277,6 +1275,8 @@ impl App {
             self.stats.republish_skipped,
             dmg_pct,
         );
+        eprintln!("isim-view: summary: swap submit->publish {}", med(&self.stats.submit_to_publish));
+        eprintln!("isim-view: summary: input->presented {}", med(&self.stats.input_present));
         eprintln!("isim-view: summary: publish->commit {}", med(&self.stats.pub_to_commit));
         eprintln!("isim-view: summary: commit->presented {}", med(&self.stats.commit_to_present));
         eprintln!("isim-view: summary: present interval {}", med(&self.stats.present_intervals_ms));
@@ -1325,7 +1325,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u32> for App {
                         old.destroy();
                     }
                     if app.dmabuf_pending.is_some_and(|f| f.sid == *sid) {
-                        app.present();
+                        app.dirty = true;
                     }
                 } else {
                     buffer.destroy();
@@ -1340,7 +1340,7 @@ impl Dispatch<ZwpLinuxBufferParamsV1, u32> for App {
                 if let Some(r) = &app.ring {
                     r.stamp(Duration::from_secs(3));
                 }
-                app.present();
+                app.dirty = true;
             }
             _ => {}
         }
@@ -1381,10 +1381,6 @@ impl Dispatch<WlCallback, Cb> for App {
         if let wl_callback::Event::Done { .. } = ev {
             app.frame_pending = false;
             app.last_done = Instant::now();
-            if app.dirty {
-                app.dirty = false;
-                app.present();
-            }
         }
     }
 }
@@ -1397,8 +1393,8 @@ impl Dispatch<WpPresentation, ()> for App {
     }
 }
 
-impl Dispatch<WpPresentationFeedback, u64> for App {
-    fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, committed: &u64, _: &Connection, _: &QueueHandle<Self>) {
+impl Dispatch<WpPresentationFeedback, (u64, Option<f64>)> for App {
+    fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, timing: &(u64, Option<f64>), _: &Connection, _: &QueueHandle<Self>) {
         if let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } = ev {
             let t = ((tv_sec_hi as u64) << 32 | tv_sec_lo as u64) * 1_000_000_000 + tv_nsec as u64;
             if refresh > 0 {
@@ -1411,7 +1407,11 @@ impl Dispatch<WpPresentationFeedback, u64> for App {
                 }
             }
             app.stats.last_presented_ns = Some(t);
-            app.stats.commit_to_present.push(t.saturating_sub(*committed) as f64 / 1e6);
+            let elapsed = t.saturating_sub(timing.0) as f64 / 1e6;
+            app.stats.commit_to_present.push(elapsed);
+            if let Some(ms) = timing.1 {
+                app.stats.input_present.push(ms + elapsed);
+            }
         }
     }
 }
@@ -1440,7 +1440,7 @@ impl Dispatch<XdgSurface, ()> for App {
             };
             app.layout();
             if first {
-                app.present();
+                app.dirty = true;
             }
         }
     }
@@ -1462,7 +1462,7 @@ impl Dispatch<XdgToplevel, ()> for App {
                 let was = app.suspended;
                 app.suspended = st.any(|s| s == 9); // suspended (xdg-shell v6): not shown at all
                 if was && !app.suspended {
-                    app.present();
+                    app.dirty = true;
                 }
             }
             xdg_toplevel::Event::Close => app.quit = true,
@@ -1599,7 +1599,7 @@ impl Dispatch<WlPointer, ()> for App {
                     let (dx, dy) = hid::unrotate_vec(app.wheel.0 as f32, app.wheel.1 as f32, app.rot);
                     if over && (dx != 0.0 || dy != 0.0) {
                         app.input_mark("wheel");
-                        app.hid.send(&format!("wheel notch {dx:.3} {dy:.3} {pnx:.5} {pny:.5}"));
+                        app.hid.send(format_args!("wheel notch {dx:.3} {dy:.3} {pnx:.5} {pny:.5}"));
                     }
                 } else if app.wheel_px != (0.0, 0.0) && over {
                     // touchpad pixels over the picture as shown (logical pixels; its size in the same units)
@@ -1607,7 +1607,7 @@ impl Dispatch<WlPointer, ()> for App {
                     let s = app.screen_rect;
                     let (pw, ph) = if app.rot % 180 == 90 { (s.h, s.w) } else { (s.w, s.h) };
                     app.input_mark("wheel");
-                    app.hid.send(&format!("wheel px {dx:.2} {dy:.2} {pnx:.5} {pny:.5} {pw:.1} {ph:.1}"));
+                    app.hid.send(format_args!("wheel px {dx:.2} {dy:.2} {pnx:.5} {pny:.5} {pw:.1} {ph:.1}"));
                 }
                 if app.wheel_stop && app.wheel_finger {
                     app.hid.send("wheel end");
@@ -1888,6 +1888,8 @@ fn main() {
             present_intervals_ms: Samples::default(),
             last_input: None,
             input_lat: Samples::default(),
+            input_present: Samples::default(),
+            submit_to_publish: Samples::default(),
             pub_to_commit: Samples::default(),
             commit_to_present: Samples::default(),
             clock: libc::CLOCK_MONOTONIC as u32,
@@ -1940,11 +1942,6 @@ fn main() {
         if app.quit {
             break;
         }
-        if let Err(e) = queue.flush() {
-            die(&format!("wayland: {e}"));
-        }
-        let Some(guard) = queue.prepare_read() else { continue };
-        let wfd = guard.connection_fd().as_raw_fd();
         // If a dma-buf Failed event just fired during dispatch, open ring / start shm waiter
         if app.dmabuf_disabled && app.waiter.is_none() {
             if app.ring.is_none() {
@@ -1953,6 +1950,17 @@ fn main() {
                 app.waiter = Some(Waiter::start(r.clone(), efd));
             }
         }
+        // A callback and a new frame can arrive in one poll. Drain both first,
+        // otherwise we commit the older frame and wait another refresh.
+        if app.dirty && app.configured && !app.frame_pending {
+            app.dirty = false;
+            app.present();
+        }
+        if let Err(e) = queue.flush() {
+            die(&format!("wayland: {e}"));
+        }
+        let Some(guard) = queue.prepare_read() else { continue };
+        let wfd = guard.connection_fd().as_raw_fd();
         let dfd = app.dmabuf_client.as_ref().map_or(-1, |c| c.raw_fd());
         let mut fds = [
             libc::pollfd { fd: wfd, events: libc::POLLIN, revents: 0 },
@@ -1986,7 +1994,7 @@ fn main() {
         if fds[1].revents & libc::POLLIN != 0 {
             // SAFETY: draining the eventfd
             unsafe { libc::read(efd, buf.as_mut_ptr() as *mut libc::c_void, 8) };
-            app.present();
+            app.dirty = true;
         }
         if fds[5].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             app.handle_dmabuf_readable(efd);

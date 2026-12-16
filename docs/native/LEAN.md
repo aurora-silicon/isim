@@ -28,7 +28,7 @@ Native private dirty by process (MB, `lean/census.py`, 60 s; **D** = Darling's o
 | backboardd | 40.6 | 107 | 0.13 | keep (the 36 MB simfb ring is 3x1206x2622x4) |
 | MercuryPosterExtension | 35.1 | 113 | 0 | keep: SpringBoard hosts it and draws the wallpaper through it |
 | darlingserver | 32.9 | 38 | 1.67 | keep (stack leak, see #11) |
-| Spotlight | 29.6 | 187 | 0 | parked (ISIM_PARK, default) |
+| Spotlight | 29.6 | 187 | 0 | parked for this measurement |
 | PosterBoard | 22.9 | 118 | 0 | **not started** once the wallpaper snapshot exists (`lean`) |
 | InputUI | 17.3 | 59 | 0 | on demand; jetsam-lite reaps it |
 | lsd, iconservicesagent, launchd_sim, sleepd, runningboardd, appprotectiond, UserEventAgent, containermanagerd x2 | ~120 | ~290 | 0 | keep (boot, install, launch) |
@@ -81,7 +81,7 @@ What `lean` also changes (each overridable):
 | `ISIM_MALLOC="MallocSpaceEfficient=1,MallocNanoZone=0"` | malloc env for every job except SpringBoard and backboardd | unset |
 | `ISIM_SCALE=2` | 804x1748 @2x screen instead of 1206x2622 @3x (caps, displays[0], `SIMULATOR_MAINSCREEN_*`); points stay 402x874 | 3 |
 | `ISIM_A11Y_LEAN=1` | Reduce Motion + Reduce Transparency (`com.apple.Accessibility`) | off (visible change) |
-| `ISIM_PARK` | UI apps that pause forever at start (simshim) | `Spotlight` (already default) |
+| `ISIM_PARK` | UI apps that pause forever at start (simshim) | none |
 | `ISIM_MTLC_IDLE=<s>` | an MTLCompilerService exits after it has been idle that long (simshim; `0`: never) | 30 |
 
 `ISIM_SCALE` != 3 is part of the golden key (the snapshot is per screen size). The other knobs are not, because they
@@ -93,10 +93,10 @@ do not change `data/`.
 |---|---|---|---|
 | 1 | `lean` set: no PosterBoard once the snapshot exists | 22.9 MB pd, 118 MB PSS, ~1 s boot | default |
 | 2 | golden devices (GOLDEN.md, `build.sh golden`, `run.sh --make-golden`) | first boot 43 s -> warm; carries the wallpaper snapshot and the shader caches | on `native` (e54c694f) |
-| 3 | park Spotlight | ~26 MB pd, ~180 MB PSS | default (ISIM_PARK) |
+| 3 | park Spotlight | ~26 MB pd, ~180 MB PSS | opt-in with `ISIM_PARK=Spotlight.app`, disables search |
 | 4 | Darling daemons on demand / off (`lean/darling-daemons-lean.sh`) | 62 MB pd, 9 processes, 0.15% CPU | opt-in, run once per prefix |
 | 5 | LaunchEvents trim, lazy syslogd | ~18 MB pd, 3 processes | default in `lean` |
-| 6 | `ISIM_QUIET=1` | CPU and boot time (no os_log formatting) | opt-in, A/B pending |
+| 6 | `ISIM_QUIET=1` | CPU and boot time (no os_log formatting) | opt-in, no clear drag latency gain on Neo |
 | 7 | `ISIM_SCALE=2` | est. 40-60 MB pd (simfb ring 36 -> 16 MB, CA backing stores) | opt-in, experimental |
 | 8 | `ISIM_MALLOC` | est. 0.5-1 MB per small daemon | opt-in, A/B pending |
 | 9 | `lean/jetsam-lite.py` | 10-30 MB at home; bounds growth in the xtool loop | opt-in |
