@@ -1,0 +1,9 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 32) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Output { uint values[]; };
+layout(push_constant) uniform Args { Output dst; uint seed; };
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    dst.values[i] = (i * 17u) ^ seed;
+}

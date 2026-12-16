@@ -1,0 +1,98 @@
+diff --git i/src/aurora/vulkan/hk_shader.c w/src/aurora/vulkan/hk_shader.c
+index 4bb5349c40c..ce6b1db97f6 100644
+--- i/src/aurora/vulkan/hk_shader.c
++++ w/src/aurora/vulkan/hk_shader.c
+@@ -27461,3 +27461,93 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
+    s->usc.size = b.head - s->usc.data;
+    return s;
+ }
++
++/* Private test ICD only. Match every byte of the single-buffer identity
++ * kernel against independent encoders before accepting the caller's text. */
++#include "aurora/compiler/agx3_mem_core.h"
++#include "aurora/compiler/agx3_sr_core.h"
++
++static bool
++isim_identity(enum agx_isa_encoding enc, const void *text, size_t size)
++{
++   const struct agx3_sr_desc tid = {
++      .width = AGX3_SR_W32, .sr = 23, .slot = 1, /* global invocation X */
++   };
++   const struct agx3_mem_desc store = {
++      .width = AGX3_MEM_W32, .mask = 1, .shift = 2, .base_is_uniform = true,
++      .idx_kind = AGX3_MEM_IDX_REG, .wait_mask = 1,
++   };
++   const uint8_t end[] = {0x0e, 0, 0, 0}; /* AGX3b/c end */
++   uint8_t ref[AGX3_SR_MAX_LENGTH + AGX3_MEM_MAX_LENGTH], a, b;
++   return agx3_sr_encode(enc, &tid, ref, &a) &&
++          agx3_mem_encode_store(enc, &store, ref + a, &b) &&
++          size == a + b + sizeof(end) && !memcmp(ref, text, a + b) &&
++          !memcmp((const uint8_t *)text + a + b, end, sizeof(end));
++}
++
++PUBLIC VkResult
++isim_import_identity(VkDevice device, const void *text, size_t size,
++                     VkShaderEXT *out);
++
++PUBLIC VkResult
++isim_import_identity(VkDevice device, const void *text, size_t size,
++                     VkShaderEXT *out)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   if (dev->vk.shader_ops != &hk_device_shader_ops || !text || !out ||
++       !size || size > 64)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   const enum agx_chip chip = dev->dev.chip;
++   uint8_t code[64];
++   memcpy(code, text, size);
++   if ((chip != AGX_CHIP_G15S && chip != AGX_CHIP_G16G &&
++        chip != AGX_CHIP_G17P && chip != AGX_CHIP_G17S) ||
++       !isim_identity(agx_chip_isa_encoding(chip), code, size))
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   const mesa_shader_stage stage = MESA_SHADER_COMPUTE;
++   struct hk_api_shader *obj = vk_shader_zalloc(
++      &dev->vk, &hk_shader_ops, stage, NULL, hk_api_shader_size(stage, 0));
++   if (!obj)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   /* The Metal kernel uses u0..3 as a device pointer. Supply it from the
++    * first two push dwords, keeping the Vulkan root pointer at u4..7. */
++   struct hk_shader *s = &obj->variants[0];
++   s->info = (struct hk_shader_info){
++      .stage = stage, .writes_external_memory = true,
++      .agx3_root_uniform = 4, .agx3_uses_root = true,
++      .agx3_root_reads = HK_ROOT_READS_PUSH, .agx3_push_read_dwords = 3,
++   };
++   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
++   s->b.info = (struct agx_shader_info){
++      .stage = stage, .workgroup_size = {32, 1, 1}, .nr_gprs = 2,
++      .agx3_staging_known = true, /* rld, stdev and end use no IPR */
++      .binary_size = size, .main_size = size, .push_count = 8,
++      .agx3_uniform_dma_count = 1,
++      .agx3_uniform_dma = {{
++         .source = AGX3_UNIFORM_DMA_POINTER, .pointer = 4, .halfs = 4,
++         .offset_B = hk_root_descriptor_offset(push),
++      }},
++   };
++   VkResult result = hk_init_link_ht(s, stage);
++   if (result == VK_SUCCESS) {
++      s->b.binary = malloc(size);
++      if (s->b.binary) {
++         memcpy(s->b.binary, code, size);
++         s->code_ptr = s->b.binary;
++         s->code_size = size;
++         result = hk_upload_shader(dev, s);
++      } else {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++   }
++   if (result != VK_SUCCESS) {
++      hk_api_shader_destroy(&dev->vk, &obj->vk, NULL);
++      return result;
++   }
++   s->compiled = true;
++   *out = vk_shader_to_handle(&obj->vk);
++   return VK_SUCCESS;
++}
