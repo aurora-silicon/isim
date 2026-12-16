@@ -1,0 +1,17 @@
+{
+  "pipelines": {
+    "render_pipelines": [{
+      "vertex_function": "quad_vs",
+      "fragment_function": "tex_fs",
+      "input_primitive_topology": "Triangle",
+      "color_attachments": [{"pixel_format": "RGBA8Unorm", "write_mask": "All"}],
+      "vertex_descriptor": {
+        "layouts": [{"stride": 16, "step_rate": 1, "step_function": "PerVertex"}],
+        "attributes": [
+          {"format": "Float2", "offset": 0, "buffer_index": 0},
+          {"format": "Float2", "offset": 8, "buffer_index": 0}
+        ]
+      }
+    }]
+  }
+}

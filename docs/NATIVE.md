@@ -6,9 +6,9 @@ There is no dynarmic, no arm64jit, no AOT cache and no translator.
 The x86_64 setup this repo grew out of (x86Sim: the same runtime on x86_64 Linux through a JIT) still builds and
 runs unchanged on x86_64 hosts. Everything here is about aarch64 hosts with 16 KiB pages.
 
-Status (2026-12-15, M3 Pro "m3", Asahi kernel, Honeykrisp Vulkan): SpringBoard reaches its home screen with
-software CoreAnimation. mtlvk's GPU self-tests pass on Honeykrisp with zero-copy buffer imports. Metal for the
-booted device (metalhostd → mtlvk) is wired up and is the next step.
+SpringBoard boots to Home on M3 Pro with Metal through metalhostd and mtlvk. The default path translates
+AIR to SPIR-V. The [private Borealis experiment](../tests/metal/native/README.md) runs selected Apple-compiled
+AGX shaders directly, including Home's unblended Vfx/Xc pipeline.
 
 ## Quick start
 
@@ -154,8 +154,8 @@ native patches only switch on when libsimshim detects it is running natively:
 
 GPU results: on m3 (M3 Pro, Vulkan 1.4, Mesa 26.3 Honeykrisp), `mtlvk selftest` and `mtlvk selftest-compute`
 (AIR→SPIR-V compute) both pass, and buffers are imported as host pointers with no mirroring. `/dev/udmabuf` isn't
-needed. On Neo (A18 Pro), mtlvk starts, but `vkEnumeratePhysicalDevices` fails, and `vulkaninfo` fails as well.
-That is the trial kernel/Mesa pairing on that machine, not isim.
+needed. M3 Pro, M4, Neo and M5 Pro also pass the private Borealis overlay tests for native compute,
+graphics, shader-object replay and the two mtlvk pipelines. Other pipelines still use the translator.
 
 ### mtlvk startup and caches
 

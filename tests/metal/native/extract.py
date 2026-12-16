@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Extract a single applegpu-nt compute entry point from a nested Mach-O."""
+"""Extract a single applegpu-nt shader entry point or metadata from a nested Mach-O."""
 import argparse
 from pathlib import Path
-from struct import unpack_from
+from struct import error as StructError, unpack_from
 
+METADATA = ("GPU_METADATA", "GPU_LD_MD", "GPU_ARCH_LD_MD", "GPU_METADATA_2")
 CHIPS = {"g15s": 419, "g16g": 403, "g17p": 323, "g17s": 355}
 
 
@@ -13,11 +14,12 @@ def checked(data, offset, size):
     return data[offset:offset + size]
 
 
-def section(data, subtype, kind, name):
+def section(data, subtype, kind, name, segment=b"__TEXT"):
     magic, cpu, chip, filetype, count, size, _, _ = unpack_from("<8I", data)
     if (magic, cpu, chip, filetype) != (0xFEEDFACF, 0x1000013, subtype, kind):
         raise ValueError("wrong GPU or Mach-O type")
     cmds = checked(data, 32, size)
+    end = 32 + size
     offset = index = 0
     found = symbols = None
     for _ in range(count):
@@ -30,27 +32,56 @@ def section(data, subtype, kind, name):
             for i in range(unpack_from("<I", cmd, 64)[0]):
                 index += 1
                 sect, seg, addr, n, pos = unpack_from("<16s16sQQI", cmd, 72 + 80 * i)
-                if (seg.rstrip(b"\0"), sect.rstrip(b"\0")) == (b"__TEXT", name):
+                end = max(end, pos + n)
+                if (seg.rstrip(b"\0"), sect.rstrip(b"\0")) == (segment, name):
                     if found:
-                        raise ValueError("multiple compute programs")
+                        raise ValueError("duplicate shader section")
                     found = checked(data, pos, n), addr, index
         elif op == 2:  # LC_SYMTAB
             if symbols:
                 raise ValueError("multiple symbol tables")
             pos, n, strings, length = unpack_from("<4I", cmd, 8)
             symbols = checked(data, pos, n * 16), checked(data, strings, length)
+            end = max(end, pos + n * 16, strings + length)
+    if end > len(data):
+        raise ValueError("truncated Mach-O section")
     if offset != size or not found:
         raise ValueError(f"missing or invalid {name!r}")
+    # A stage section can concatenate objects when a script has several pipelines.
+    if kind == 1 and any(data[end:]):
+        raise ValueError("expected one complete shader object")
     return (*found, symbols)
 
 
-def extract(data, chip):
-    inner, *_ = section(data, CHIPS[chip], 13, b"__compute")
+def check_preamble(chip, stage, prefix):
+    # END then 16-bit NOPs up to the main entry. The textured quad can
+    # additionally start with a scoreboard wait on COPY16 r0l, r0l.
+    wait = {
+        "vertex": ("03000700020000006000", "230007024220a002"),
+        "fragment": ("03000700020000002000", "430007022220a002"),
+    }
+    end = bytes.fromhex("0e000000")
+    nop = bytes.fromhex("0600")
+    if prefix == end + nop * 30:
+        return
+    if stage in wait:
+        copy = bytes.fromhex(wait[stage][chip == "g17s"])
+        if prefix == copy + end + nop * ((60 - len(copy)) // 2):
+            return
+    raise ValueError(f"{stage} requires an unsupported constant program")
+
+
+def extract(data, chip, stage="compute", metadata=None, *, standalone=False):
+    name = f"__{stage}".encode()
+    inner, *_ = section(data, CHIPS[chip], 13, name)
+    if metadata:
+        return section(inner, CHIPS[chip], 1, name, f"__{metadata}".encode())[0]
     text, base, index, symbols = section(inner, CHIPS[chip], 1, b"__text")
     if not symbols:
-        raise ValueError("missing compute symbol table")
+        raise ValueError("missing shader symbol table")
     table, names = symbols
     start = None
+    constant = None
     end = len(text)
     entries = []
     for off in range(0, len(table), 16):
@@ -60,12 +91,19 @@ def extract(data, chip):
         if not base <= addr < base + len(text):
             raise ValueError("invalid text symbol")
         entries.append(addr - base)
-        if names[pos:names.index(b"\0", pos)] == b"_agc.main":
+        symbol = names[pos:names.index(b"\0", pos)]
+        if symbol == b"_agc.main.constant_program":
+            constant = addr - base
+        elif symbol == b"_agc.main":
             if start is not None:
-                raise ValueError("ambiguous compute entry")
+                raise ValueError("ambiguous shader entry")
             start = addr - base
     if start is None:
         raise ValueError("missing _agc.main")
+    if standalone:
+        if constant != 0 or len(entries) != 2:
+            raise ValueError(f"unexpected {stage} entry points")
+        check_preamble(chip, stage, text[:start])
     return text[start:min((x for x in entries if x > start), default=end)]
 
 
@@ -74,5 +112,11 @@ if __name__ == "__main__":
     parser.add_argument("chip", choices=CHIPS)
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--stage", choices=("compute", "vertex", "fragment"), default="compute")
+    parser.add_argument("--metadata", choices=METADATA)
     args = parser.parse_args()
-    args.output.write_bytes(extract(args.input.read_bytes(), args.chip))
+    try:
+        result = extract(args.input.read_bytes(), args.chip, args.stage, args.metadata)
+    except (ValueError, StructError) as e:
+        parser.error(str(e))
+    args.output.write_bytes(result)

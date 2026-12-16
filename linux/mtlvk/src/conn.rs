@@ -1825,6 +1825,19 @@ impl State {
         let (vf, ff) = (r.u64(), r.u64());
         let fname = |f: u64| self.func_src.get(&f).map_or("?", |(_, n)| n.as_str()).to_owned();
         let names = if ff == 0 { fname(vf) } else { format!("{}/{}", fname(vf), fname(ff)) };
+        // Optional local inputs for the native replay test. Keep guest names out of paths.
+        if names == "Vfx/Xc" {
+            if let Some(dir) = std::env::var_os("MTLVK_SAVE_VFX") {
+                for (f, file) in [(vf, "Vfx.metallib"), (ff, "Xc.metallib")] {
+                    if let Some(b) = self.func_src.get(&f).and_then(|(lib, _)| self.lib_bytes.get(lib)) {
+                        use std::io::Write;
+                        if let Ok(mut out) = std::fs::File::create_new(std::path::Path::new(&dir).join(file)) {
+                            if let Err(e) = out.write_all(b) { eprintln!("mtlvk: {file}: {e}"); }
+                        }
+                    }
+                }
+            }
+        }
         self.pso_names.insert(id, names);
         let mut desc = RenderPipelineDescriptor::new(StageSource::Function(self.func(vf)?.clone()));
         if ff != 0 {
@@ -3265,9 +3278,11 @@ pub fn selftest(device: &Device) -> Res<()> {
     if st != 0 {
         return Err("BUF_NEW failed".into());
     }
-    // texture 64x64 RGBA8, private, render target
+    let vfx = std::env::var_os("MTLVK_TEST_VFX").map(std::path::PathBuf::from);
+    let format = if vfx.is_some() { 80 } else { 70 };
+    // texture 64x64 BGRA8 or RGBA8, private, render target
     let mut w = Wr::default();
-    w.u64(2).u32(2).u32(70).u64(64).u64(64).u64(1).u32(1).u32(1).u64(1).u64(0x20).u64(0x4 | 0x1).u32(0x05040302).u32(1);
+    w.u64(2).u32(2).u32(format).u64(64).u64(64).u64(1).u32(1).u32(1).u64(1).u64(0x20).u64(0x4 | 0x1).u32(0x05040302).u32(1);
     let rep = s.handle(TEX_NEW, &w.0, None).unwrap();
     if rep[0] != 0 {
         return Err("TEX_NEW failed".into());
@@ -3292,6 +3307,81 @@ pub fn selftest(device: &Device) -> Res<()> {
     pass.u64(64).u64(64).u64(0).u64(1);
     let mut cmds = Wr::default();
     cmds.u32(C_RENDER_PASS).u32(pass.0.len() as u32).bytes(&pass.0);
+    // Optional QuartzCore draw through the same wire path. Keep a border of the original clear.
+    let readclear = std::env::var_os("MTLVK_TEST_READCLEAR");
+    let mut count = 4;
+    if readclear.is_some() || vfx.is_some() {
+        let sources = if let Some(dir) = &vfx {
+            [("Vfx", dir.join("Vfx.metallib")), ("Xc", dir.join("Xc.metallib"))]
+        } else {
+            let path = std::path::PathBuf::from(readclear.unwrap());
+            [("read_surf_vert", path.clone()), ("attachment_clear_frag_lpf", path)]
+        };
+        for (i, (name, path)) in sources.iter().enumerate() {
+            let id = 100 + i as u64;
+            let lib = std::fs::read(path).map_err(err("read QuartzCore metallib"))?;
+            let mut w = Wr::default();
+            w.u64(id).u64(lib.len() as u64).bytes(&lib);
+            if s.handle(LIB_NEW, &w.0, None).unwrap()[..4] != [0; 4] {
+                return Err("QuartzCore LIB_NEW failed".into());
+            }
+            let mut w = Wr::default();
+            w.u64(id + 2).u64(id).u32(name.len() as u32).u32(0).bytes(name.as_bytes());
+            if s.handle(FUNC_NEW, &w.0, None).unwrap()[..4] != [0; 4] {
+                return Err(format!("QuartzCore FUNC_NEW {name}"));
+            }
+        }
+        let mut w = Wr::default();
+        w.u64(104).u64(102).u64(103);
+        w.u32(format).u32(0).u32(1).u32(0).u32(0).u32(1).u32(0).u32(0).u32(15).u32(0).bytes(&[0; 7 * 40]);
+        w.u32(0).u32(0).u32(1).u32(0).u32(0).u32(1).u32(0);
+        if vfx.is_some() {
+            w.u32(1).u32(1).u32(4).u32(1).u32(48).u32(1).u32(1);
+            for (i, (fmt, off)) in [(31, 0), (29, 16), (29, 24), (27, 32)].into_iter().enumerate() {
+                w.u32(i as u32).u32(fmt).u32(off).u32(1);
+            }
+        } else {
+            w.u32(0).u32(0).u32(0);
+        }
+        s.handle(RPS_NEW, &w.0, None);
+        s.rps(104)?;
+        cmds.u32(C_RE_PIPELINE).u32(8).u64(104);
+        cmds.u32(C_RE_SCISSOR).u32(32).u64(8).u64(8).u64(48).u64(48);
+        count += 2;
+        if vfx.is_some() {
+            // Two indexed quads. Rebind the transform independently of the vertex stream.
+            app[128..140].copy_from_slice(&[0, 0, 1, 0, 2, 0, 2, 0, 3, 0, 0, 0]);
+            for side in 0..2 {
+                let mat = 512 + side * 256;
+                let vb = 1024 + side * 256;
+                app[mat..mat + 64].fill(0);
+                for (k, value) in [(0, 0.5f32), (5, 1.), (10, 1.), (12, side as f32 - 0.5), (15, 1.)] {
+                    let at = mat + 4 * k;
+                    app[at..at + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                for (i, (x, y)) in [(-1f32, -1f32), (1., -1.), (1., 1.), (-1., 1.)].into_iter().enumerate() {
+                    let at = vb + 48 * i;
+                    app[at..at + 48].fill(0);
+                    app[at..at + 4].copy_from_slice(&x.to_le_bytes());
+                    app[at + 4..at + 8].copy_from_slice(&y.to_le_bytes());
+                    app[at + 12..at + 16].copy_from_slice(&1f32.to_le_bytes());
+                    app[at + 33 + side * 4] = 0x3c;
+                    app[at + 39] = 0x3c;
+                }
+            }
+            // Red on the right, move the same stream left, then change to blue on the right.
+            for (vb, mat) in [(1024, 768), (1024, 512), (1280, 768)] {
+                for (index, off) in [(1, vb), (2, mat)] {
+                    cmds.u32(C_RE_BUFFER).u32(24).u64(1).u64(off as u64).u32(0).u32(index);
+                }
+                cmds.u32(C_RE_DRAW_INDEXED).u32(40).u32(3).u32(6).u32(0).u32(1).u64(1).u64(128).u32(0).u32(0);
+                count += 3;
+            }
+        } else {
+            cmds.u32(C_RE_DRAW).u32(20).u32(4).u32(0).u32(4).u32(1).u32(0);
+            count += 1;
+        }
+    }
     let mut tb = Wr::default();
     tb.u64(2).u32(0).u32(0).u64(0).u64(0).u64(0).u64(64).u64(64).u64(1).u64(1).u64(LEN as u64).u64(256).u64(LEN as u64).u64(0);
     cmds.u32(C_COPY_TB).u32(tb.0.len() as u32).bytes(&tb.0);
@@ -3302,7 +3392,7 @@ pub fn selftest(device: &Device) -> Res<()> {
     sg.u64(4).u64(7);
     cmds.u32(C_SIGNAL).u32(sg.0.len() as u32).bytes(&sg.0);
     let mut w = Wr::default();
-    w.u64(3).u64(10).u32(4).u32(0).bytes(&cmds.0);
+    w.u64(3).u64(10).u32(count).u32(0).bytes(&cmds.0);
     s.handle(CB_COMMIT, &w.0, None);
     let (op, p) = rx.recv_timeout(std::time::Duration::from_secs(10)).map_err(err("completion"))?;
     let mut r = Rd::new(&p);
@@ -3314,8 +3404,25 @@ pub fn selftest(device: &Device) -> Res<()> {
     let px = &app[LEN..LEN + 4];
     println!("cleared texel via memfd: {px:?}");
     // the device rounds the clear colour its own way (metal2vulkan-degrade-device-color-conversion): +-1 per channel
-    if px.iter().zip([64u8, 128, 191, 255]).any(|(&g, w)| g.abs_diff(w) > 1) {
+    let clear = if vfx.is_some() { [191u8, 128, 64, 255] } else { [64, 128, 191, 255] };
+    if px.iter().zip(clear).any(|(&g, w)| g.abs_diff(w) > 1) {
         return Err(format!("texel {px:?}"));
+    }
+    if count > 4 {
+        for (i, pixel) in app[LEN..].chunks_exact(4).enumerate() {
+            let (x, y) = (i % 64, i / 64);
+            let inside = (8..56).contains(&x) && (8..56).contains(&y);
+            let expected = match (inside, vfx.is_some(), x < 32) {
+                (false, _, _) => px,
+                (true, false, _) => &[0; 4],
+                (true, true, true) => &[0, 0, 255, 255],
+                (true, true, false) => &[255, 0, 0, 255],
+            };
+            if pixel != expected {
+                return Err(format!("QuartzCore draw ({x},{y}): {pixel:?}, expected {expected:?}"));
+            }
+        }
+        println!("QuartzCore draw: 4096 pixels including scissor border ok");
     }
     if app[LEN - 16..LEN] != app[0..16] {
         return Err("buffer copy not visible".into());

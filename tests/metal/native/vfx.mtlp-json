@@ -1,0 +1,19 @@
+{
+  "pipelines": {
+    "render_pipelines": [{
+      "vertex_function": "Vfx",
+      "fragment_function": "Xc",
+      "input_primitive_topology": "Triangle",
+      "color_attachments": [{"pixel_format": "BGRA8Unorm", "write_mask": "All"}],
+      "vertex_descriptor": {
+        "layouts": [{"stride": 48, "step_rate": 1, "step_function": "PerVertex"}],
+        "attributes": [
+          {"format": "Float4", "offset": 0, "buffer_index": 0},
+          {"format": "Float2", "offset": 16, "buffer_index": 0},
+          {"format": "Float2", "offset": 24, "buffer_index": 0},
+          {"format": "Half4", "offset": 32, "buffer_index": 0}
+        ]
+      }
+    }]
+  }
+}

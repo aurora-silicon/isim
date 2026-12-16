@@ -1,9 +1,208 @@
-diff --git i/src/aurora/vulkan/hk_shader.c w/src/aurora/vulkan/hk_shader.c
-index 4bb5349c40c..ce6b1db97f6 100644
---- i/src/aurora/vulkan/hk_shader.c
-+++ w/src/aurora/vulkan/hk_shader.c
-@@ -27461,3 +27461,93 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
-    s->usc.size = b.head - s->usc.data;
+diff --git a/src/aurora/vulkan/hk_cmd_buffer.c b/src/aurora/vulkan/hk_cmd_buffer.c
+index c4f3c45483a..b0c447f8f37 100644
+--- a/src/aurora/vulkan/hk_cmd_buffer.c
++++ b/src/aurora/vulkan/hk_cmd_buffer.c
+@@ -5198,4 +5198,15 @@ hk_g17p_graphics_uniform_ranges(
+       }
+
++      /* Vfx promotes its entire matrix from the second bound buffer. Use
++       * a GPU range so writes preceding this draw are visible at execution. */
++      if (unlikely(s->info.isim_vfx)) {
++         const struct hk_addr_range vb = cmd->state.gfx.vb[1];
++         if (!vb.addr || (vb.addr & 3) || vb.range < 64)
++            return hk_g17p_graphics_ranges_refused(range_count, count);
++         ranges[count++] = (struct agx3_ioto_uniform_range){
++            .start_halfs = 8, .size_halfs = 32, .address = vb.addr,
++         };
++      }
++
+       /* The compiler's vertex ABI reserves these independent ranges after
+        * attribute bases/clamps. Direct draws already upload baseVertex and
+@@ -5338,4 +5349,12 @@ hk_g17p_graphics_uniform_ranges(
+          return hk_g17p_graphics_ranges_refused(range_count, count);
+
++      /* hk_image_view promotes sampled 2D views to arrays for Mesa's
++       * 2D-to-array NIR pass. The native Metal SMP has no layer argument.
++       * Key its immutable single-slice copy separately from the Vulkan
++       * view, using an unused low bit of the aligned descriptor address. */
++      const bool metal_2d = s->info.isim_monolithic &&
++         agx_chip_descriptor_generation(dev->dev.chip) == AGX_DESCRIPTOR_GENERATION_9;
++      const uint64_t key[2] = {pointers[0] | metal_2d, pointers[1]};
++
+       /* On HAL200 compiler bindpoints 0x31/0x35 are the texture and sampler
+        * table addresses, at driver qwords +0xc0/+0xe0. Render state carries
+@@ -5353,21 +5372,32 @@ hk_g17p_graphics_uniform_ranges(
+       uint64_t pointers_va;
+       if (hk_g17p_combined_sampler_valid(&cmd->state.gfx, cache_index) &&
+-          !memcmp(cached->pointers, pointers, sizeof(pointers))) {
++          !memcmp(cached->pointers, key, sizeof(key))) {
+          pointers_va = cached->address;
+       } else {
+          /* The cache stays keyed on the set address; what is published is
+           * the 32-byte-aligned texture state (hk_g17p_texture_state_pointer). */
+-         const uint64_t published[2] = {
+-            hk_g17p_texture_state_pointer(
+-               cmd, pointers[0],
+-               (const uint8_t *)set_map + binding->texture_offset_B,
+-               set_size - binding->texture_offset_B),
+-            pointers[1],
+-         };
++         const uint8_t *tex = (const uint8_t *)set_map + binding->texture_offset_B;
++         uint64_t published[2] = {0, pointers[1]};
++         if (metal_2d) {
++            agx_unpack(NULL, tex, TEXTURE_GEN9, view);
++            if (view.dimension != AGX_TEXTURE_DIMENSION_2D_ARRAY ||
++                view.layout != AGX_LAYOUT_GPU || view.depth != 1)
++               return hk_g17p_graphics_ranges_refused(range_count, count);
++            view.dimension = AGX_TEXTURE_DIMENSION_2D;
++            if (!view.extended && !view.compressed)
++               view.page_aligned_layers = false;
++            uint32_t copy[AGX_TEXTURE_GEN9_LENGTH / 4];
++            AGX_TEXTURE_GEN9_pack(copy, &view);
++            published[0] = hk_pool_upload(cmd, copy, sizeof(copy),
++                                          HK_G17P_TEXTURE_STATE_ALIGN);
++         } else {
++            published[0] = hk_g17p_texture_state_pointer(
++               cmd, pointers[0], tex, set_size - binding->texture_offset_B);
++         }
+          pointers_va = published[0]
+             ? hk_pool_upload(cmd, published, sizeof(published), 8)
+             : 0;
+          if (pointers_va) {
+-            memcpy(cached->pointers, pointers, sizeof(pointers));
++            memcpy(cached->pointers, key, sizeof(key));
+             memcpy(cached->published, published, sizeof(published));
+             cached->address = pointers_va;
+diff --git a/src/aurora/vulkan/hk_cmd_draw.c b/src/aurora/vulkan/hk_cmd_draw.c
+index c006c2a2635..031f120ad18 100644
+--- a/src/aurora/vulkan/hk_cmd_draw.c
++++ b/src/aurora/vulkan/hk_cmd_draw.c
+@@ -13492,4 +13492,29 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
+ }
+
++/* The Metal export sequence is specialized for opaque, single-sample
++ * RGBA8, using pixel class pair 0. A different layout needs another shader. */
++static bool
++isim_link_compatible(bool fragment, bool vfx, const void *key)
++{
++   if (!fragment) {
++      const struct hk_fast_link_key_vs *vs = key;
++      return vs->prolog.hw && !vs->prolog.adjacency;
++   }
++
++   const struct hk_fast_link_key_fs *fs = key;
++   const struct agx_fs_epilog_key *e = &fs->epilog;
++   const unsigned replace = agx_pack_blend_standard(
++      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO,
++      PIPE_BLEND_ADD, PIPE_BLENDFACTOR_ONE, PIPE_BLENDFACTOR_ZERO);
++   return !fs->prolog.statistics && !fs->prolog.run_zs_tests &&
++          !fs->prolog.cull_distance_size && !fs->prolog.line_stipple &&
++          e->nr_samples == 1 && e->api_sample_mask == 1 &&
++          e->rt_formats[0] == (vfx ? PIPE_FORMAT_B8G8R8A8_UNORM : PIPE_FORMAT_R8G8B8A8_UNORM) &&
++          e->remap[0] == 0 && !e->preserve_rt && !e->native_spills &&
++          !e->blend.logicop_enable && !e->blend.alpha_to_coverage &&
++          !e->blend.alpha_to_one && !e->blend.rt[0].advanced_blend &&
++          e->blend.rt[0].colormask == 0xf && e->blend.rt[0].mode == replace;
++}
++
+ static __attribute__((noinline)) struct hk_linked_shader *
+ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
+@@ -13516,4 +13541,13 @@ hk_get_fast_linked_slow(struct hk_device *dev, struct hk_shader *shader,
+       if (promote_fast)
+          hk_shader_fast_link_promote_locked(shader, linked);
++   } else if (shader->info.isim_monolithic) {
++      const bool fs = shader->info.stage == MESA_SHADER_FRAGMENT;
++      linked = isim_link_compatible(fs, shader->info.isim_vfx, key)
++                  ? hk_fast_link(dev, fs, shader, NULL, NULL, 0) : NULL;
++      if (linked) {
++         linked->fs_color_written = fs ? 1 : 0;
++         hk_shader_fast_link_publish_locked_hashed(
++            shader, linked, key, key_size, key_hash, promote_fast);
++      }
+    } else {
+       if (shader->info.stage == MESA_SHADER_VERTEX)
+@@ -18773,4 +18807,7 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
+       }
+
++      if (unlikely(sw_vs->info.isim_vfx))
++         clamp = MIN2(gfx->vb[0].range / 48, UINT32_MAX);
++
+       base_changed |= desc->root.draw.attrib_base[slot] != base;
+       clamp_changed |= desc->root.draw.attrib_clamps[slot] != clamp;
+@@ -18782,5 +18819,12 @@ hk_flush_vertex_attribs_root(struct hk_cmd_buffer *cmd,
+    }
+
+-   if (stride_changed)
++   /* The matrix is read by uniform DMA, outside the attribute table.
++    * Include its VA in the root identity even when the vertex base and
++    * clamp did not change. A cached launch would reuse the old matrix. */
++   if (unlikely(sw_vs->info.isim_vfx) &&
++       desc->root.draw.attrib_base[1] != gfx->vb[1].addr) {
++      desc->root.draw.attrib_base[1] = gfx->vb[1].addr;
++      hk_root_mark_dirty(desc);
++   } else if (stride_changed)
+       hk_root_mark_dirty(desc);
+    else if (base_changed || clamp_changed)
+@@ -22489,5 +22533,6 @@ hk_agx3_direct_draw_fast_shaders_supported(const struct hk_shader *hw_vs,
+ {
+    return hw_vs && hw_vs == sw_vs && linked_vs && !linked_vs->sw_indexing &&
+-          !hw_vs->b.info.uses_draw_id;
++          !hw_vs->b.info.uses_draw_id &&
++          !(hw_vs->info.isim_monolithic && hw_vs->info.vs.attribs_read);
+ }
+
+@@ -24254,4 +24299,33 @@ hk_lower_direct_adj_draw(struct hk_cmd_buffer *cmd, struct agx_draw draw,
+ }
+
++/* The Metal quad reads one 16-byte XYUV record per vertex, with no
++ * clamping prolog. Check the binding and full fetch range on each draw. */
++static bool
++isim_draw_valid(struct hk_cmd_buffer *cmd, const struct agx_draw *draw, bool vfx)
++{
++   const struct hk_graphics_state *gfx = &cmd->state.gfx;
++   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
++   const struct vk_vertex_input_state *vi = dyn->vi;
++   if (vfx)
++      return vi && (vi->attributes_valid & 1) && !vi->attributes[0].binding &&
++             !vi->attributes[0].offset && vi->attributes[0].format == VK_FORMAT_R32G32B32A32_SFLOAT &&
++             dyn->vi_binding_strides[0] == 48 && gfx->vb[0].addr && !(gfx->vb[0].addr & 15) &&
++             gfx->vb[0].range >= 48 && gfx->vb[1].addr && !(gfx->vb[1].addr & 3) &&
++             gfx->vb[1].range >= 64;
++   if (agx_is_indirect(draw->b) || draw->indexed || draw->start ||
++       !vi || (vi->attributes_valid & 3) != 3 ||
++       dyn->vi_binding_strides[0] != 16 || !gfx->vb[0].addr ||
++       (gfx->vb[0].addr & 15) || draw->b.count[0] > gfx->vb[0].range / 16)
++      return false;
++
++   for (unsigned i = 0; i < 2; ++i) {
++      const struct vk_vertex_attribute_state *attr = &vi->attributes[i];
++      if (attr->binding || attr->offset != i * 8 ||
++          attr->format != VK_FORMAT_R32G32_SFLOAT)
++         return false;
++   }
++   return true;
++}
++
+ static __attribute__((hot)) void
+ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+@@ -24266,4 +24340,12 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+       return;
+
++   const struct hk_api_shader *vs_obj = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
++   if (unlikely(vs_obj && vs_obj->variants[HK_VS_VARIANT_HW].info.isim_monolithic &&
++                vs_obj->variants[HK_VS_VARIANT_HW].info.vs.attribs_read) &&
++       !isim_draw_valid(cmd, &draw_, vs_obj->variants[HK_VS_VARIANT_HW].info.isim_vfx)) {
++      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_FEATURE_NOT_PRESENT);
++      return;
++   }
++
+    /* This draw consumes the dirty state the cached direct draw relies on
+     * seeing; it re-arms at the end if it is a plain direct draw. */
+diff --git a/src/aurora/vulkan/hk_shader.c b/src/aurora/vulkan/hk_shader.c
+index 4bb5349c40c..9e513996157 100644
+--- a/src/aurora/vulkan/hk_shader.c
++++ b/src/aurora/vulkan/hk_shader.c
+@@ -27462,2 +27462,392 @@ hk_fast_link_part(struct hk_device *dev, bool fragment, struct hk_shader *main,
     return s;
  }
 +
@@ -11,6 +210,7 @@ index 4bb5349c40c..ce6b1db97f6 100644
 + * kernel against independent encoders before accepting the caller's text. */
 +#include "aurora/compiler/agx3_mem_core.h"
 +#include "aurora/compiler/agx3_sr_core.h"
++#include "aurora/compiler/agx3_isel_core.h"
 +
 +static bool
 +isim_identity(enum agx_isa_encoding enc, const void *text, size_t size)
@@ -96,3 +296,409 @@ index 4bb5349c40c..ce6b1db97f6 100644
 +   *out = vk_shader_to_handle(&obj->vk);
 +   return VK_SUCCESS;
 +}
++
++/* Private test ICD. Only accept the audited Metal programs for this ISA.
++ * Hash the owned bytes before creating any executable mapping. */
++struct isim_shader_set {
++   const char *fullscreen, *solid, *color, *quad, *texture, *read_surf, *clear, *vfx, *xc;
++};
++static const struct isim_shader_set isim_3b = {
++   .vfx = "dba64ff43645efde8acf7bce3bf92d9881e6e37d31574fd35723b1b0d9dccc7d",
++   .xc = "3d3e7709f9955123a0d171ac68fc488932b44ca8adde5bf8a7f45faa924e4f89",
++   .fullscreen = "17310447214ca26bcddf0a7f0ab6cc16eaf5e7d968d57ba2e85ea67875c56426",
++   .solid = "169d1b14d7b6aa1c81e40afccb42126202f08155ad6a7fe1b21e46f53d2875d9",
++   .color = "1fcb880d0d35d5665a2da8668c9e90082046f72960b71108ae989122cd7f0524",
++   .quad = "6b13ec9b545762382af749b1c719e74bf4b48d08a984604f77884ac1ac372767",
++   .texture = "0b49449cbfeea42e197c4e266f8978760012a4985cef7a8b4931b34f4835ca25",
++   .read_surf = "c2fc860f3cc2b86e463fb18fdd3040389ddc1a5eed0450d13e03491c5f76b178",
++   .clear = "29004fe06ce534f84d2e25aa65f2bdf3542cdd420b351a7a6f33f7786cc4bb18",
++};
++static const struct isim_shader_set isim_3c = {
++   .vfx = "db54d21a900e2e919ed588ad685621e95de901fe77e9e365e0a4b66c276a494d",
++   .xc = "d90407c40429b7c99aefde3f48e8990f7947c369a855cabb1a80ff669cb7f389",
++   .fullscreen = "bfaac27540feec69f8e9747cc57327aaf0416203ee0a322a8c0cdf4ba448bdbd",
++   .solid = "dc57344337156beda8f53e96b0a4ad00481bd80bdb08b9b60759007a415d23f8",
++   .color = "ed96a114b67f21d8cdf6d723a4dda3f132613aaa45916a12f2ff1a392d7d4796",
++   .quad = "b877aa95f2e27a724b79227ddbfdfad5667dd945d5f8159c051cf2126549925f",
++   .texture = "ce50329da9b7261356786f5480a591b2765f01fbf22c3b9bf83e67a9386da6f3",
++   .read_surf = "44dc243474e5bc765e1aaf0d7c1087f4629dd388e5ae8aeeb4d2903697e07b45",
++   .clear = "550afaa6a480c08a2fd6865d86b8dbe7daa5ec26dd6923a300ef0ee4afd26ddd",
++};
++
++/* The Metal programs read a promoted constant buffer directly from uniforms.
++ * Name the corresponding bytes of Vulkan push constants as an Ioto DMA span. */
++static void
++isim_push(struct hk_shader *s, unsigned offset, unsigned dest, unsigned halfs)
++{
++   s->info.agx3_uses_root = true;
++   s->info.agx3_root_reads |= HK_ROOT_READS_PUSH;
++   s->info.agx3_push_read_dwords = BITFIELD64_MASK(halfs / 2) << (offset / 4);
++   s->b.info.push_count = MAX2(s->info.agx3_root_uniform + 4, dest + halfs);
++   s->b.info.agx3_uniform_dma_count = 1;
++   s->b.info.agx3_uniform_dma[0] = (struct agx3_uniform_dma_span){
++      .source = AGX3_UNIFORM_DMA_POINTER,
++      .pointer = s->info.agx3_root_uniform, .dest = dest, .halfs = halfs,
++      .offset_B = hk_root_descriptor_offset(push) + offset,
++   };
++}
++
++enum isim_render_pair { ISIM_FULLSCREEN, ISIM_QUAD, ISIM_VFX, ISIM_READ_CLEAR };
++
++static VkResult
++isim_render_stage(struct hk_device *dev, struct hk_shader *s,
++                  mesa_shader_stage stage, const void *text, size_t size,
++                  enum isim_render_pair pair)
++{
++   const bool quad = pair == ISIM_QUAD;
++   const bool vfx = pair == ISIM_VFX;
++   const bool m5 = dev->dev.chip == AGX_CHIP_G17S;
++   const bool fs = stage == MESA_SHADER_FRAGMENT;
++   const struct isim_shader_set *set = m5 ? &isim_3c : &isim_3b;
++   const char *hash = pair == ISIM_READ_CLEAR ? (fs ? set->clear : set->read_surf)
++                      : vfx ? (fs ? set->xc : set->vfx)
++                      : quad ? (fs ? set->texture : set->quad)
++                             : (fs ? set->solid : set->fullscreen);
++   VkResult result = hk_init_link_ht(s, stage);
++   if (result != VK_SUCCESS)
++      return result;
++
++   s->b.binary = malloc(size + (vfx && !fs ? AGX3_ISEL_MAX_LENGTH : 0));
++   if (!s->b.binary)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   memcpy(s->b.binary, text, size);
++   s->code_ptr = s->b.binary;
++   s->code_size = size;
++   blake3_hash digest;
++   char hex[BLAKE3_HEX_LEN];
++   _mesa_blake3_compute(s->code_ptr, size, digest);
++   _mesa_blake3_format(hex, digest);
++   const bool color = fs && pair == ISIM_FULLSCREEN && !strcmp(hex, set->color);
++   if (!color && strcmp(hex, hash))
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   if (vfx && !fs) {
++      /* The audited vertex program begins by reading vertex_id into r0.
++       * Bound its unchecked 48-byte fetch even on GPU-written indices.
++       * Wait on the read here, retain its destination cache for IMADD. */
++      const struct agx3_isel_desc guard = {
++         .cmp1_uniform = true, .cmp1 = 4, .cond = AGX3_ISEL_ICOND_ULT,
++         .false_kind = AGX3_ISEL_IMMEDIATE, .wait_mask = 1,
++         .explicit_hints = true, .dest_cache = true,
++      };
++      uint8_t op[AGX3_ISEL_MAX_LENGTH], len;
++      if (!agx3_isel_encode(agx_chip_isa_encoding(dev->dev.chip), &guard, op, &len))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      uint8_t *code = s->b.binary;
++      memmove(code + 4 + len, code + 4, size - 4);
++      memcpy(code + 4, op, len);
++      size += len;
++      s->code_size = size;
++   }
++   s->info.isim_vfx = vfx;
++   s->info.stage = stage;
++   /* One caller reference plus one per pipeline, without adding the
++    * private native program to the shared pipeline cache. */
++   struct hk_api_shader *obj = container_of(s, struct hk_api_shader, variants[0]);
++   vk_shader_init_cache_obj(&dev->vk, &obj->vk, digest, sizeof(digest));
++   s->info.isim_monolithic = true;
++   s->root_descriptor_size = sizeof(struct hk_root_descriptor_table);
++   s->b.info = (struct agx_shader_info){
++      .stage = stage, .nr_gprs = vfx ? 24 : quad ? 16 : 8,
++      .binary_size = size, .main_size = size,
++      /* GPU_METADATA fields 38 and 42 in halfwords. */
++      .agx3_staging_known = true,
++      .agx3_staging_halfs = vfx ? (fs ? 0 : 32) : quad ? (fs ? 4 : 12) : (fs ? 0 : 8),
++      .agx3_root_uniform_usage_valid = true,
++   };
++   if (fs) {
++      s->info.fs.g17p_samples = 1;
++      s->b.info.depth_layout = FRAG_DEPTH_LAYOUT_UNCHANGED;
++      s->info.fs.epilog_key.loc_written = 1;
++      s->info.fs.colour_unit_range = !color && !quad && !vfx;
++      s->b.info.outputs = BITFIELD64_BIT(FRAG_RESULT_DATA0);
++      s->b.info.color_rts_written = 1;
++      s->b.info.agx3_colour_link.colour_classes = 1;
++      s->info.agx3_root_uniform = AGX_ABI_FUNI_ROOT;
++      if (vfx) {
++         s->b.info.varyings.fs = (struct agx_varyings_fs){
++            .nr_cf = 4, .nr_bindings = 1,
++            .bindings = {{.slot = VARYING_SLOT_VAR0, .count = 4, .smooth = true}},
++         };
++      } else if (color) {
++         isim_push(s, 0, 4, 4); /* half4 color */
++      } else if (quad) {
++         s->b.info.varyings.fs = (struct agx_varyings_fs){
++            .nr_cf = 3, .nr_bindings = 2,
++            .bindings = {
++               {.cf_base = 0, .slot = VARYING_SLOT_POS, .offset = 3,
++                .count = 1, .smooth = true},
++               {.cf_base = 1, .slot = VARYING_SLOT_VAR0, .count = 2,
++                .smooth = true, .perspective = true},
++            },
++         };
++         /* Set 0 binding 0 is a single combined image sampler. Borealis
++          * publishes its native texture and sampler addresses in u0..7. */
++         s->info.agx3_combined_sampler_valid = true;
++         s->info.agx3_combined_sampler.sampler_index_offset_B =
++            offsetof(struct hk_sampled_image_descriptor, sw.sampler_index);
++         s->info.reads_external_memory = s->info.reads_images = true;
++         s->b.info.g17p_sampled_fragment = !m5;
++         s->b.info.needs_quad_derivatives = s->b.info.disable_tri_merging = true;
++         s->info.agx3_root_uniform = 20;
++         isim_push(s, 16, 12, 8); /* float4 tint */
++      }
++   } else {
++      s->info.default_layer_zero = true;
++      s->info.agx3_root_uniform = AGX_ABI_VUNI_COUNT_VK(quad ? 1 : 0);
++      s->b.info.outputs = VARYING_BIT_POS;
++      struct agx_unlinked_uvs_layout *uvs = &s->info.uvs;
++      uvs->components[VARYING_SLOT_POS] = 4;
++      if (vfx) {
++         s->info.agx3_root_uniform = 40;
++         s->info.vs.attribs_read = 1;
++         BITSET_SET_RANGE(s->info.vs.attrib_components_read, 0, 3);
++         s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
++         s->b.info.push_count = 40;
++         s->b.info.agx3_uniform_halfs_valid = true;
++         s->b.info.agx3_uniform_halfs[0] = UINT64_C(0xffffffff3f);
++         uvs->written = BITFIELD64_BIT(VARYING_SLOT_VAR0);
++         uvs->user_size = uvs->components[VARYING_SLOT_VAR0] = 4;
++         s->b.info.outputs |= uvs->written;
++      } else if (quad) {
++         /* One LDDEV reads both XY and UV at base + 16 * vertex_id.
++          * The first attribute provides that base in uniform halves 0..3. */
++         s->info.vs.attribs_read = 1;
++         BITSET_SET_RANGE(s->info.vs.attrib_components_read, 0, 3);
++         s->info.agx3_root_reads = HK_ROOT_READS_VERTEX_INPUT;
++         s->b.info.agx3_uniform_halfs_valid = true;
++         s->b.info.agx3_uniform_halfs[0] = 0xff0f;
++         isim_push(s, 0, 8, 8); /* float4 transform */
++         uvs->written = BITFIELD64_BIT(VARYING_SLOT_VAR0);
++         uvs->user_size = uvs->components[VARYING_SLOT_VAR0] = 2;
++         s->b.info.outputs |= uvs->written;
++      }
++      uvs->size = 4 + uvs->user_size;
++      for (unsigned g = 0; g < UVS_NUM_GROUP; ++g)
++         uvs->group_offs[g] =
++            g == UVS_POSITION ? 0 : g == UVS_VARYINGS ? 4 : uvs->size;
++      agx_pack(&uvs->osel, OUTPUT_SELECT, cfg) {}
++      agx_pack(&uvs->vdm, VDM_STATE_VERTEX_OUTPUTS, cfg) {
++         cfg.output_count_1 = cfg.output_count_2 = uvs->size;
++      }
++      struct hk_agx3_g17p_vertex_compile_info info;
++      hk_g17p_vertex_compile_info_init(s, false, &info);
++      if (!hk_agx3_g17p_vertex_program_info(dev->dev.chip, &info,
++                                             &s->agx3_vdm_state_update))
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++   }
++
++   result = hk_upload_shader(dev, s);
++   s->compiled = result == VK_SUCCESS;
++   return result;
++}
++
++PUBLIC VkResult
++isim_import_render(VkDevice device, const void *vs, size_t vs_size,
++                   const void *fs, size_t fs_size, VkShaderEXT *out);
++
++PUBLIC VkResult
++isim_import_render(VkDevice device, const void *vs, size_t vs_size,
++                   const void *fs, size_t fs_size, VkShaderEXT *out)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   if (dev->vk.shader_ops != &hk_device_shader_ops || !out || !vs || !fs)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   const enum agx_chip chip = dev->dev.chip;
++   const bool m5 = chip == AGX_CHIP_G17S;
++   if (!m5 && chip != AGX_CHIP_G15S && chip != AGX_CHIP_G16G &&
++       chip != AGX_CHIP_G17P)
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   /* Select a single candidate pair. Both stage hashes must then match it. */
++   enum isim_render_pair pair;
++   if (vs_size == (m5 ? 256 : 254) && fs_size == (m5 ? 100 : 94))
++      pair = ISIM_VFX;
++   else if (vs_size == (m5 ? 130 : 128) && fs_size == (m5 ? 162 : 148))
++      pair = ISIM_QUAD;
++   else if (vs_size == (m5 ? 92 : 94) && fs_size == (m5 ? 60 : 54))
++      pair = ISIM_FULLSCREEN;
++   else if (vs_size == (m5 ? 92 : 94) && fs_size == (m5 ? 52 : 48))
++      pair = ISIM_READ_CLEAR;
++   else
++      return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++
++   const mesa_shader_stage stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT};
++   struct hk_api_shader *obj[2] = {NULL, NULL};
++   for (unsigned i = 0; i < 2; ++i) {
++      obj[i] = vk_shader_zalloc(&dev->vk, &hk_shader_ops, stages[i], NULL,
++                                hk_api_shader_size(stages[i], 0));
++      VkResult result = obj[i]
++         ? isim_render_stage(dev, &obj[i]->variants[0], stages[i],
++                             i ? fs : vs, i ? fs_size : vs_size, pair)
++         : VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (result != VK_SUCCESS) {
++         for (unsigned j = 0; j <= i; ++j) {
++            if (obj[j])
++               hk_api_shader_destroy(&dev->vk, &obj[j]->vk, NULL);
++         }
++         return result;
++      }
++   }
++
++   obj[1]->any_variant_combined_sampler = pair == ISIM_QUAD;
++   out[0] = vk_shader_to_handle(&obj[0]->vk);
++   out[1] = vk_shader_to_handle(&obj[1]->vk);
++   return VK_SUCCESS;
++}
++
++PUBLIC VkResult
++isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInfo *info,
++                              const VkShaderEXT *stages, VkPipeline *out);
++
++PUBLIC VkResult
++isim_create_graphics_pipeline(VkDevice device, const VkGraphicsPipelineCreateInfo *info,
++                              const VkShaderEXT *stages, VkPipeline *out)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   if (dev->vk.shader_ops != &hk_device_shader_ops || !info || !stages || !out ||
++       info->stageCount || vk_graphics_pipeline_create_flags(info) ||
++       vk_find_struct_const(info->pNext, PIPELINE_LIBRARY_CREATE_INFO_KHR) ||
++       vk_find_struct_const(info->pNext, GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT) ||
++       vk_find_struct_const(info->pNext, PIPELINE_BINARY_INFO_KHR))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   struct vk_shader *shaders[2];
++   for (unsigned i = 0; i < 2; ++i) {
++      struct vk_shader *s = vk_shader_from_handle(stages[i]);
++      if (!s || s->base.device != &dev->vk || s->ops != &hk_shader_ops ||
++          s->stage != (i ? MESA_SHADER_FRAGMENT : MESA_SHADER_VERTEX) ||
++          !container_of(s, struct hk_api_shader, vk)->variants[0].info.isim_monolithic ||
++          !s->pipeline.cache_obj.ops)
++         return VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT;
++      shaders[i] = s;
++   }
++
++   return vk_create_graphics_pipeline(&dev->vk, NULL, info, NULL, shaders, out);
++}
++
++PUBLIC void
++isim_destroy_render(VkDevice device, const VkShaderEXT *stages);
++
++PUBLIC void
++isim_destroy_render(VkDevice device, const VkShaderEXT *stages)
++{
++   VK_FROM_HANDLE(hk_device, dev, device);
++   for (unsigned i = 0; i < 2; ++i) {
++      struct vk_shader *s = vk_shader_from_handle(stages[i]);
++      if (s)
++         vk_shader_unref(&dev->vk, s);
++   }
++}
+diff --git a/src/aurora/vulkan/hk_shader.h b/src/aurora/vulkan/hk_shader.h
+index f58b86a67bb..7dcddf54286 100644
+--- a/src/aurora/vulkan/hk_shader.h
++++ b/src/aurora/vulkan/hk_shader.h
+@@ -277,4 +277,7 @@ struct hk_shader_info {
+    /* HK_ROOT_READS_* classes of root bytes the shader may read. */
+    uint8_t agx3_root_reads;
++   /* Private test ICD: complete Metal program, with its own ID fetch or
++    * pixel export. Do not splice Mesa prologs or epilogs into its text. */
++   bool isim_monolithic, isim_vfx;
+    /* Bitmask of root.dynamic_buffers[] slots statically read by this shader.
+     * Non-constant dynamic-buffer indexing sets HK_ROOT_READS_DYNAMIC_BUFFERS. */
+diff --git a/src/vulkan/runtime/vk_pipeline.c b/src/vulkan/runtime/vk_pipeline.c
+index a72a79ef476..f145f875913 100644
+--- a/src/vulkan/runtime/vk_pipeline.c
++++ b/src/vulkan/runtime/vk_pipeline.c
+@@ -526,5 +526,5 @@ vk_pipeline_shader_serialize(struct vk_pipeline_cache_object *object,
+ }
+
+-static void
++void
+ vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
+                          const void *key_data, size_t key_size)
+@@ -593,5 +593,5 @@ vk_shader_ref(struct vk_shader *shader)
+ }
+
+-static void
++void
+ vk_shader_unref(struct vk_device *device, struct vk_shader *shader)
+ {
+@@ -2425,9 +2425,10 @@ static const struct vk_pipeline_ops vk_graphics_pipeline_ops = {
+ };
+
+-static VkResult
++VkResult
+ vk_create_graphics_pipeline(struct vk_device *device,
+                             struct vk_pipeline_cache *cache,
+                             const VkGraphicsPipelineCreateInfo *pCreateInfo,
+                             const VkAllocationCallbacks *pAllocator,
++                            struct vk_shader *const *imported,
+                             VkPipeline *pPipeline)
+ {
+@@ -2464,4 +2465,10 @@ vk_create_graphics_pipeline(struct vk_device *device,
+       memset(&state_tmp, 0, sizeof(state_tmp));
+
++   /* Account for the native stages when collecting vertex input and
++    * fragment state. There are no VkShaderModules to hash or compile. */
++   if (imported)
++      state_tmp.shader_stages = VK_SHADER_STAGE_VERTEX_BIT |
++                                VK_SHADER_STAGE_FRAGMENT_BIT;
++
+    struct vk_graphics_pipeline_compile_info compile_info;
+    vk_get_graphics_pipeline_compile_info(
+@@ -2481,5 +2488,14 @@ vk_create_graphics_pipeline(struct vk_device *device,
+    }
+
+-   if (bin_info != NULL && bin_info->binaryCount > 0) {
++   if (imported) {
++      assert(!is_library && !compile_info.stage_count);
++      compile_info.stage_count = 2;
++      for (unsigned i = 0; i < 2; ++i) {
++         compile_info.stages[i].stage = imported[i]->stage;
++         compile_info.stages[i].shader = vk_shader_ref(imported[i]);
++         memcpy(compile_info.stages[i].shader_key, imported[i]->pipeline.cache_key,
++                sizeof(compile_info.stages[i].shader_key));
++      }
++   } else if (bin_info != NULL && bin_info->binaryCount > 0) {
+       const uint32_t expected_binary_count = compile_info.retain_precomp ?
+          (2 * pCreateInfo->stageCount) : pCreateInfo->stageCount;
+@@ -2685,5 +2701,5 @@ vk_common_CreateGraphicsPipelines(VkDevice _device,
+                                                     &pCreateInfos[i],
+                                                     pAllocator,
+-                                                    &pPipelines[i]);
++                                                    NULL, &pPipelines[i]);
+       if (result == VK_SUCCESS)
+          continue;
+diff --git a/src/vulkan/runtime/vk_pipeline.h b/src/vulkan/runtime/vk_pipeline.h
+index 3c7cafd74de..b8f6c4581eb 100644
+--- a/src/vulkan/runtime/vk_pipeline.h
++++ b/src/vulkan/runtime/vk_pipeline.h
+@@ -36,4 +36,6 @@ struct spirv_to_nir_options;
+ struct vk_command_buffer;
+ struct vk_device;
++struct vk_pipeline_cache;
++struct vk_shader;
+
+ #ifdef __cplusplus
+@@ -41,4 +43,19 @@ extern "C" {
+ #endif
+
++void
++vk_shader_init_cache_obj(struct vk_device *device, struct vk_shader *shader,
++                         const void *key_data, size_t key_size);
++
++void
++vk_shader_unref(struct vk_device *device, struct vk_shader *shader);
++
++VkResult
++vk_create_graphics_pipeline(struct vk_device *device,
++                            struct vk_pipeline_cache *cache,
++                            const VkGraphicsPipelineCreateInfo *pCreateInfo,
++                            const VkAllocationCallbacks *pAllocator,
++                            struct vk_shader *const *imported,
++                            VkPipeline *pPipeline);
++
+ bool
+ vk_pipeline_shader_stage_is_null(const VkPipelineShaderStageCreateInfo *info);
