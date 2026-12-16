@@ -23,6 +23,36 @@ static void touch(const char* name, double x, double y, const double* p2, int ty
 	clk += 20000000ull;
 }
 
+// A burst ending before the next frame must deliver its newest position once,
+// even with no subsequent input. Exercise the same stored samples as the timer.
+static void burst(int pinch) {
+	struct ind_touch_state drag = {0};
+	const double a[] = {0.5, 0.5}, b[] = {0.4, 0.6}, c[] = {0.3, 0.7};
+	const unsigned edge = pinch ? 0 : 2;
+	const double* q = pinch ? b : NULL;
+	uint8_t* m = ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LDOWN, 1, 1, edge, clk);
+	assert(m);
+	free(m);
+	m = ind_touch(&drag, b, q, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 1000000);
+	assert(m && !drag.due_ns);
+	free(m);
+	assert(!ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 2000000));
+	assert(!ind_touch(&drag, c, pinch ? a : NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 3000000));
+	assert(drag.due_ns == clk + 9000000);
+	m = ind_touch(&drag, drag.pending, drag.had_second ? drag.pending + 2 : NULL, IND_TGT_TOUCH,
+	              IND_NS_LDRAGGED, 1, 1, edge, drag.due_ns);
+	assert(m && !drag.due_ns && m[0x1c] == (pinch ? 3 : 2));
+	assert(!memcmp(m + 0x3c, c, sizeof c));
+	assert(ind_get32(m, 0x38) == (pinch ? 4 : 0x08040004));
+	if (pinch) assert(!memcmp(m + 0x17c, a, sizeof a));
+	free(m);
+	assert(!ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 10000000));
+	assert(drag.due_ns);
+	m = ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LUP, 1, 1, edge, clk + 11000000);
+	assert(m && !drag.due_ns);
+	free(m);
+}
+
 int main(void) {
 	const uint64_t t = 123;
 	const uint32_t kbtype = 3;   // IndigoHIDGetKeyboardType() on the reference Mac
@@ -85,6 +115,8 @@ int main(void) {
 	}
 	// 120 Hz must accept consecutive samples. Reject sub-frame noise and always deliver the lift.
 	ind_touch_period(120);
+	burst(0);
+	burst(1);
 	const double xy[] = {0.5, 0.5};
 	for (unsigned i = 0; i <= 120; ++i) {
 		uint8_t* m = ind_touch(&st, xy, NULL, IND_TGT_TOUCH, i ? IND_NS_LDRAGGED : IND_NS_LDOWN, 1, 1, 0, clk);

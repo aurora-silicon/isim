@@ -134,7 +134,9 @@ ID | 0x40000000; others by that ID), buttons 0x33 (Apple TV: the Siri Remotes' 2
 Manipulator 300 / 301 / 302. An Indigo event for a target SimulatorHID does not know aborts backboardd.
 
 Like SimulatorKit, the default touch filter drops moves within 16 ms of the last message. Down and up
-always pass. On iOS above 60 Hz, the interval scales with `SIMFB_HZ` down to 8 ms at 120 Hz.
+always pass. On iOS above 60 Hz, the first displacement is sent immediately. Later moves within an
+interval replace one pending position per display. The timer delivers it even if the pointer stops.
+A lift cancels the pending move. The interval scales with `SIMFB_HZ` down to 8 ms at 120 Hz.
 A touch keeps the edge it began on on every message (`IndigoHIDEdge` 1..4 top left bottom right:
 the home indicator, Control / Notification Center); the keyboard type is the host keyboard's (3 on the reference Mac,
 which leaves GraphicsServices' attached state alone; 0xcc..0xce would set it). The host creates the touchscreens once

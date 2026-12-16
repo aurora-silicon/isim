@@ -151,7 +151,7 @@ static inline uint8_t* ind_create_digitizer(uint32_t target, int builtin, const 
 // IndigoHIDMessageForMouseNSEvent(CGPoint* p, CGPoint* p2, IndigoHIDTarget target, NSEventType type, NSSize size,
 // IndigoHIDEdge edge): the touchscreen. One finger = 2 payloads (the hand, then the finger), a second finger (Simulator's
 // Option-drag pinch) a third. Its state lives in this struct (SimulatorKit keeps it in statics): the last message's time
-// (moves within the input interval are dropped), and the second finger's.
+// and second finger, plus one pending drag per display for high refresh rates.
 static uint64_t ind_move_ns = 16000000;
 
 // Configure once before handling input. Leave the same 4% tolerance for host jitter
@@ -163,7 +163,11 @@ static inline uint64_t ind_touch_period(double hz) {
 	return hz == 60 ? 16000000 : (uint64_t)(1000000000.0 / hz);
 }
 
-struct ind_touch_state { uint64_t last_ns; int had_second; double second[2]; };
+struct ind_touch_state {
+	uint64_t last_ns, due_ns;
+	int had_second, first_drag;
+	double last[2], second[2], pending[4];
+};
 
 static inline uint8_t* ind_touch(struct ind_touch_state* st, const double* p, const double* p2, uint32_t target,
 	unsigned type, double w, double h, unsigned edge, uint64_t ns) {
@@ -175,7 +179,25 @@ static inline uint8_t* ind_touch(struct ind_touch_state* st, const double* p, co
 		else if ((1u << type) & 0x14) { mask |= 3; touching = 0; }      // mouse up
 		else if ((1u << type) & 0xc0) { mask |= 4; touching = 1; }      // dragged
 	}
-	if (!(mask & 0x802) && ns - st->last_ns < ind_move_ns) return NULL;
+	if (!(mask & 0x802) && ns - st->last_ns < ind_move_ns) {
+		if (ind_move_ns == 16000000 || type != IND_NS_LDRAGGED) return NULL;
+		// Above 60 Hz, send the first displacement or a finger transition immediately.
+		// The last sample of a burst must still arrive if the pointer stops moving.
+		if ((p2 != NULL) == st->had_second) {
+			if (p[0] == st->last[0] && p[1] == st->last[1] &&
+			    (!p2 || (p2[0] == st->second[0] && p2[1] == st->second[1]))) {
+				st->due_ns = 0;
+				return NULL;
+			}
+			if (!st->first_drag) {
+				memcpy(st->pending, p, 2 * sizeof(double));
+				if (p2) memcpy(st->pending + 2, p2, 2 * sizeof(double));
+				st->due_ns = st->last_ns + ind_move_ns;
+				return NULL;
+			}
+		}
+	}
+	st->due_ns = 0;
 	uint8_t* m = ind_new(second ? 3 : 2);
 	if (!m) return NULL;
 	// payload 0, the hand
@@ -216,6 +238,8 @@ static inline uint8_t* ind_touch(struct ind_touch_state* st, const double* p, co
 		ind_u32(m, 0x1a4, now_second); ind_u32(m, 0x1a8, now_second);
 		ind_u32(m, 0x1ac, target);
 	}
+	st->first_drag = type == IND_NS_LDOWN;
+	st->last[0] = p[0]; st->last[1] = p[1];
 	st->last_ns = ns;
 	return m;
 }

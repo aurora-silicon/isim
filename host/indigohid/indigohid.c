@@ -62,7 +62,7 @@ static uint64_t now_ns(void) {
 
 // ---- SimulatorHID's port
 
-// cmd_mu: one command at a time from every client (and the wheel's thread), as simhid's handle_line was
+// cmd_mu: one command at a time from every client (and the input timer), as simhid's handle_line was
 static pthread_mutex_t cmd_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t port_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t port_cv = PTHREAD_COND_INITIALIZER;
@@ -312,6 +312,14 @@ static int touch_gate(void) {
 	return 0;
 }
 
+static void wake_input_timer(void);
+static void send_sample(struct screen* s, unsigned type, const double* p, const double* q) {
+	uint64_t due = s->st.due_ns;
+	uint8_t* m = ind_touch(&s->st, p, q, s->target, type, 1, 1, (unsigned)s->edge, now_ns());
+	if (m) send_msg(m);
+	else if (!due && s->st.due_ns) wake_input_timer();
+}
+
 static void send_touch(struct screen* s, const char* phase, double x, double y, int edge) {
 	unsigned type = !strcmp(phase, "down") ? IND_NS_LDOWN : !strcmp(phase, "up") ? IND_NS_LUP : !strcmp(phase, "move") ? IND_NS_LDRAGGED : 0;
 	if (!type || !touch_gate()) return;
@@ -326,8 +334,7 @@ static void send_touch(struct screen* s, const char* phase, double x, double y, 
 	// the edge a touch began on stays on all its messages (Simulator's TouchEvent.edge is the touch's)
 	if (type == IND_NS_LDOWN) s->edge = edge;
 	double p[2] = { x, y };
-	uint8_t* m = ind_touch(&s->st, p, NULL, s->target, type, 1, 1, (unsigned)s->edge, now_ns());
-	if (m) send_msg(m);   // NULL: a move within the input interval
+	send_sample(s, type, p, NULL);
 }
 
 static void send_touch2(struct screen* s, const char* phase, double x1, double y1, double x2, double y2) {
@@ -342,8 +349,8 @@ static void send_touch2(struct screen* s, const char* phase, double x1, double y
 	s->touching2 = type != IND_NS_LUP;
 	s->touching = 0;
 	double p[2] = { x1, y1 }, q[2] = { x2, y2 };
-	uint8_t* m = ind_touch(&s->st, p, q, s->target, type, 1, 1, 0, now_ns());
-	if (m) send_msg(m);
+	s->edge = 0;
+	send_sample(s, type, p, q);
 }
 
 // ---- keys
@@ -734,22 +741,44 @@ static void wheel_out_key(unsigned u) {
 	send_msg(ind_key(u, IND_UP, kKeyboardType, now_ns()));
 }
 static void wheel_log(const char* line) { slog("bad wheel command: %s", line); }
-static pthread_cond_t wheel_cv = PTHREAD_COND_INITIALIZER;
-static void* wheel_thread(void* arg) {
+// Share the wheel timer with queued drags. A newer sample can replace or cancel a
+// queued one under cmd_mu without waking this thread again.
+static pthread_cond_t input_cv = PTHREAD_COND_INITIALIZER;
+static void* input_timer(void* arg) {
 	(void)arg;
 	pthread_mutex_lock(&cmd_mu);
 	for (;;) {
-		if (wh.mode == WM_NONE) { pthread_cond_wait(&wheel_cv, &cmd_mu); continue; }
-		const uint64_t t = now_ns();
-		if (t < wh.next_ns) {
-			const uint64_t d = wh.next_ns - t;
-			struct timespec ts = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) };
-			pthread_cond_timedwait_relative_np(&wheel_cv, &cmd_mu, &ts);
-			continue;
+		uint64_t next = wh.mode == WM_NONE ? 0 : wh.next_ns;
+		struct screen* s = NULL;
+		for (int i = 0; i < nscreens; i++) {
+			uint64_t due = screens[i].st.due_ns;
+			if (due && (!next || due < next)) { next = due; s = &screens[i]; }
 		}
-		wheel_tick();
+		if (!next) { pthread_cond_wait(&input_cv, &cmd_mu); continue; }
+		const uint64_t t = now_ns();
+		if (t < next) {
+			const uint64_t d = next - t;
+			struct timespec ts = { (time_t)(d / 1000000000ull), (long)(d % 1000000000ull) };
+			pthread_cond_timedwait_relative_np(&input_cv, &cmd_mu, &ts);
+		} else if (!s) {
+			wheel_tick();
+		} else if (touch_gate() && s->st.due_ns) {
+			send_sample(s, IND_NS_LDRAGGED, s->st.pending, s->st.had_second ? s->st.pending + 2 : NULL);
+		} else {
+			s->st.due_ns = 0;
+		}
 	}
 	return NULL;
+}
+
+static void wake_input_timer(void) {
+	static int started;
+	if (!started) {
+		pthread_t th;
+		if (pthread_create(&th, NULL, input_timer, NULL)) { slog("cannot start input timer"); return; }
+		pthread_detach(th);
+		started = 1;
+	} else pthread_cond_signal(&input_cv);
 }
 
 // ---- commands
@@ -781,10 +810,8 @@ static void handle_line(char* line, Client* cl) {
 		return;
 	}
 	if (!strncmp(line, "wheel ", 6)) {
-		static int started;
-		if (!started) { started = 1; pthread_t th; pthread_create(&th, NULL, wheel_thread, NULL); pthread_detach(th); }
 		note_input();
-		if (wheel_command(line)) pthread_cond_signal(&wheel_cv);
+		if (wheel_command(line)) wake_input_timer();
 		return;
 	}
 	// a touch of the viewer's own ends a wheel's finger first
