@@ -51,6 +51,11 @@ def colors(state, expected):
         if not entry["write_mask"].startswith("MTLColorWriteMask"):
             raise ValueError("invalid write mask")
         entry["write_mask"] = entry["write_mask"].removeprefix("MTLColorWriteMask")
+        if (entry["pixel_format"] == "RG16Float" and
+                entry["write_mask"] == "Red | MTLColorWriteMaskGreen"):
+            entry["write_mask"] = "RG"
+        elif entry["write_mask"] not in ("None", "All", "Red", "Green"):
+            raise ValueError("unsupported color write mask")
         result.append(entry)
         state = state[match.end():]
         if index < 7:
@@ -182,9 +187,19 @@ def stage_image(data, chip, stage, bindings, program, main):
     return image
 
 
+def compiler_pipeline(pipeline):
+    # The JSON reader accepts a single enum. Both physical channels of RG16Float
+    # are enabled by All. Retain the exact Metal mask for the wire and driver.
+    if "color_attachments" not in pipeline:
+        return pipeline
+    targets = [dict(a, write_mask="All") if a["write_mask"] == "RG" else a
+               for a in pipeline["color_attachments"]]
+    return dict(pipeline, color_attachments=targets)
+
+
 def compile_one(path, chip, out, row):
     kind, pipeline = descriptor(path)
-    script = {"pipelines": {f"{kind}_pipelines": [pipeline]}}
+    script = {"pipelines": {f"{kind}_pipelines": [compiler_pipeline(pipeline)]}}
     (out / "pipeline.mtlp-json").write_text(json.dumps(script, indent=2) + "\n")
     stages = ("compute",) if kind == "compute" else ("vertex", "fragment")
     row["stages"] = {}

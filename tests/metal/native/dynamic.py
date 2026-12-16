@@ -11,6 +11,7 @@ from struct import pack
 FORMATS = (
     None, "PIPE_FORMAT_B8G8R8A8_UNORM", "PIPE_FORMAT_R16G16B16A16_FLOAT",
     "PIPE_FORMAT_R16G16_FLOAT", "PIPE_FORMAT_R8_UNORM", "PIPE_FORMAT_R10G10B10A2_UNORM",
+    "PIPE_FORMAT_R16_FLOAT",
 )
 
 
@@ -72,7 +73,7 @@ def _stage(s, buffers, first, vertex, packed):
         raise ValueError("invalid native stage limits")
     pointers = _values(s["pointers"], s["ptr_count"])
     constants = _values(s["constants"], s["constant_count"], _u64)
-    if (any(b >= buffers and b not in (49, 53, 255) for b in pointers)
+    if (any(b >= buffers and b not in (49, 53, 255) and not (vertex and b == 45) for b in pointers)
             or (49 in pointers and not nt) or (53 in pointers and not (ns or constants))
             or (not pointers and s["ptr_base"])):
         raise ValueError("invalid pointer table")
@@ -116,10 +117,11 @@ def encode(specs, formats, masks, samples, buffers, classes, release, packed):
     """Encode a single vertex/fragment pair for isim_decode_recipe."""
     if (len(specs) != 2 or len(formats) not in (1, 2) or len(masks) != len(formats)
             or any(f not in FORMATS[1:] for f in formats)
-            or any(m not in (0, 1, 15) for m in masks) or not any(masks)
+            or any(m not in (0, 1, 2, 15) and not (m == 3 and f == FORMATS[3])
+                   for m, f in zip(masks, formats)) or not any(masks)
             or samples not in (1, 4) or not 0 <= buffers <= 16 or packed not in (0, 1)
             or classes != sum(1 << i for i, mask in enumerate(masks) if mask)
-            or (classes, release) not in ((1, 0x2f3), (1, 0x2f0), (2, 0x2cf))):
+            or (classes, release) not in ((1, 0x2f3), (1, 0x2f2), (1, 0x2f0), (2, 0x2cf), (3, 0x2c3))):
         raise ValueError("invalid native recipe")
     fmt = [FORMATS.index(f) for f in formats] + [0]
     mask = [*masks, 0]

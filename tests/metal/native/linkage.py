@@ -61,7 +61,9 @@ def _varyings(vertex, fragment, cf):
     count = 0
     bindings = []
     has_w = False
-    for kind, index, width, base in coefficients(cf):
+    # The metadata vector can enumerate Z before W. The register base,
+    # independently checked in the linked table, determines hardware order.
+    for kind, index, width, base in sorted(coefficients(cf), key=lambda item: item[3]):
         if not 1 <= width <= 4 or base != count:
             raise ValueError("invalid coefficient range")
         count += width
@@ -69,6 +71,9 @@ def _varyings(vertex, fragment, cf):
             has_w = True
             flags |= 2
             fields = ".slot = VARYING_SLOT_POS, .offset = 3, .smooth = true"
+        elif (kind, index, width) == (6, 0, 1) and base == int(has_w):
+            flags |= 8
+            fields = ".slot = VARYING_SLOT_POS, .offset = 2, .smooth = true"
         elif (kind, index, width) == (5, 0, 2) and point and has_w and base == 1:
             flags |= 4
             fields = ".slot = VARYING_SLOT_PNTC, .smooth = true"
@@ -85,7 +90,7 @@ def _varyings(vertex, fragment, cf):
     if count != cf.scalar(0) or len(widths) != len(inputs):
         raise ValueError("incomplete coefficient interface")
     fs = [f"s->b.info.varyings.fs = (struct agx_varyings_fs){{.nr_cf = {count}, "
-          f".nr_bindings = {len(bindings)}, .bindings = {{", *bindings, "}};"] if bindings else []
+          f".nr_bindings = {len(bindings)}, .reads_z = {int(bool(flags & 8))}, .bindings = {{", *bindings, "}};"] if bindings else []
     vs = ["struct agx_unlinked_uvs_layout *uvs = &s->info.uvs;",
           "uvs->components[VARYING_SLOT_POS] = 4;",
           "s->b.info.outputs = VARYING_BIT_POS;"]

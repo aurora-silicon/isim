@@ -10,6 +10,7 @@ from relocate import instructions, isa
 FORMATS = {
     "BGRA8Unorm": (0, 4),
     "R8Unorm": (0, 1),
+    "R16Float": (1, 1),
     "RGB10A2Unorm": (2, 1),
     "RGBA16Float": (1, 4),
     "RG16Float": (1, 2),
@@ -49,7 +50,7 @@ def relocate_tiles(chip, code, pipeline, mesa):
     dest = offsets(formats, sorted(indices, key=lambda i: -formats[i][0]))
     masks = []
     for target, (_, count) in zip(targets, formats):
-        mask = {"None": 0, "All": (1 << count) - 1, "Red": 1}.get(target["write_mask"])
+        mask = {"None": 0, "All": (1 << count) - 1, "Red": 1, "Green": 2, "RG": 3}.get(target["write_mask"])
         if mask is None or (target["pixel_format"] == "RGB10A2Unorm" and
                             target["write_mask"] == "Red"):
             raise ValueError("unsupported native MRT write mask")

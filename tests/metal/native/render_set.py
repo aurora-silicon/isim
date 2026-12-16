@@ -7,10 +7,10 @@ from struct import pack
 from batch import descriptor
 
 PIXEL = {"BGRA8Unorm": 80, "RGBA16Float": 115, "RG16Float": 65,
-         "R8Unorm": 10, "RGB10A2Unorm": 90}
+         "R8Unorm": 10, "R16Float": 25, "RGB10A2Unorm": 90}
 BLEND = {"Zero": 0, "One": 1, "OneMinusSourceColor": 3, "SourceAlpha": 4,
          "OneMinusSourceAlpha": 5, "DestinationColor": 6, "DestinationAlpha": 8}
-MASK = {"All": 15, "Red": 8, "None": 0}
+MASK = {"All": 15, "Red": 8, "Green": 4, "RG": 12, "None": 0}
 
 
 def record(data):

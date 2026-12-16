@@ -67,15 +67,29 @@ class WorkerTests(unittest.TestCase):
                      pointers="{0}", load_count=0, loads="{{0}}", constants="{0}", constant_count=0)
         def pair(vs, release):
             return dynamic.encode([vs, stage], [dynamic.FORMATS[1]], [15], 1, 0, 1, release, 0)
-        self.assertEqual(pair(stage, 0x2f3)[:4], b"ISR1")
+        for release in (0x2f3, 0x2f2, 0x2f0):
+            self.assertEqual(pair(stage, release)[12:14], pack("<H", release))
         with self.assertRaises(ValueError):
             pair(stage, 0x2cf)
+        # RenderBox can update only the RG pair, or both color targets.
+        def mrt(primary, secondary, classes, release, fmt=3):
+            return dynamic.encode([stage, stage], [dynamic.FORMATS[2], dynamic.FORMATS[fmt]],
+                                  [primary, secondary], 1, 0, classes, release, 0)
+        r16 = dynamic.encode([stage, stage], [dynamic.FORMATS[6], dynamic.FORMATS[3]],
+                             [0, 2], 1, 0, 2, 0x2cf, 0)
+        self.assertEqual(r16[4:8], bytes([6, 3, 0, 2]))
+        self.assertEqual(mrt(0, 3, 2, 0x2cf)[6:8], bytes([0, 3]))
+        self.assertEqual(mrt(15, 2, 3, 0x2c3)[6:8], bytes([15, 2]))
+        for args in [(15, 2, 3, 0x2cf), (0, 3, 3, 0x2c3), (0, 3, 2, 0x2cf, 1)]:
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                mrt(*args)
+        self.assertEqual(pair(dict(stage, ptr_count=1, pointers="{45}"), 0x2f3)[:4], b"ISR1")
         for b in (0, 49, 53):
             with self.assertRaises(ValueError):
                 pair(dict(stage, ptr_count=1, pointers="{%d}" % b), 0x2f3)
 
     def test_attachment_alignment_and_empty_replay(self):
-        for primary, expected in [("R8Unorm", [4, 0]), ("BGRA8Unorm", [4, 0]),
+        for primary, expected in [("R16Float", [0, 2]), ("R8Unorm", [4, 0]), ("BGRA8Unorm", [4, 0]),
                                   ("RGB10A2Unorm", [0, 4]), ("RGBA16Float", [0, 8])]:
             formats = [FORMATS[primary], FORMATS["RG16Float"]]
             order = sorted(range(2), key=lambda i: -formats[i][0])

@@ -51,6 +51,22 @@ class NativeBatch(unittest.TestCase):
         with self.assertRaises(ValueError):
             pixel_protocol(ops, 0x2f3)
 
+    def test_rg_color_mask(self):
+        def colors(fmt, mask):
+            fields = [fmt, "false", "One", "Zero", "Add", "One", "Zero", "Add", mask]
+            state = ", ".join(f"{k}: {v}" for k, v in zip(batch.COLOR_FIELDS, fields))
+            return batch.colors("Some(ColorAttachmentDescriptor { " + state + " })" +
+                                ", None" * 7, ["0:" + fmt])
+        mask = "MTLColorWriteMaskRed | MTLColorWriteMaskGreen"
+        wire = {"color_attachments": colors("RG16Float", mask)}
+        compiler = batch.compiler_pipeline(wire)
+        self.assertEqual(wire["color_attachments"][0]["write_mask"], "RG")
+        self.assertEqual(compiler["color_attachments"][0]["write_mask"], "All")
+        with self.assertRaises(ValueError):
+            colors("RGBA16Float", mask)
+        with self.assertRaises(ValueError):
+            colors("RG16Float", mask.replace("Green", "Blue"))
+
     def test_refuse_compute_specialization(self):
         with tempfile.TemporaryDirectory() as d:
             path = Path(d) / "7b.txt"

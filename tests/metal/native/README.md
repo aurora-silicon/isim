@@ -8,8 +8,9 @@ in the patched checkout.
 
 The iOS 27.3 (24C64) Home boot-and-drag capture has 53 render pipelines and
 one compute pipeline. All 54 compiled offline for G15S, G16G, G17P and G17S.
-The private G15S and G17S builds created all 53 graphics pipelines
-without translation and verified both directions of SiriBlur on the GPU.
+The four private builds created all 53 captured graphics pipelines plus two
+live-compiled variants without translation. Both directions of SiriBlur
+passed pixel checks on each GPU.
 Creation tests do not establish correct pixels for every draw. Later boots
 requested more QuartzCore variants. Use the compiler worker below for
 descriptors absent from the initial capture.
@@ -17,6 +18,7 @@ descriptors absent from the initial capture.
 | Native wire test | What the pixel check exercises |
 | --- | --- |
 | SiriBlur | Two impulse images, 64×64 grid via dispatchThreadgroups and 63×63 dispatchThreads grid, one-pixel guard |
+| QuartzCore `VfxU10/TimgXc_Isrc` | Two indexed draws, a texture-only rebind, transparent pixels and a scissor border |
 | Home `Vfx/Xc` | Indexed vertices, half color and a separately rebound transform |
 | RenderBox `plane__vertex/fca16feba4` | BGRA8, masked RG16Float and Stencil8 |
 | RenderBox `plane__vertex/fca15dheba4` | RGBA16Float, masked RG16Float and Stencil8 |
@@ -134,6 +136,9 @@ full graphics set through the wire handlers. Use
 `MTLVK_TEST_SIRI=$PWD/7b-compute.metallib ./mtlvk selftest` for compute
 dispatch and readback. The helper `check_home.sh` runs both in a kit with
 a local SHA256SUMS manifest. Check the actual pixel reports as well as exit status.
+For the separate textured draw test, run
+`MTLVK_TEST_IMAGE=$PWD/capture ./mtlvk selftest` with the original
+`17-vert.metallib` and `17-frag.metallib` in that directory.
 
 ## Compile previously unseen render pairs
 

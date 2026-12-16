@@ -947,10 +947,10 @@ index 000000000..0101ce0b1
 +}
 diff --git a/crates/metal2vulkan-runtime/src/render/agx/compiled.rs b/crates/metal2vulkan-runtime/src/render/agx/compiled.rs
 new file mode 100644
-index 000000000..1cbe4883c
+index 000000000..f8b067ed9
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/render/agx/compiled.rs
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,142 @@
 +//! The matching table is generated from an inspected local compiler capture.
 +//! Metal and the ICD both verify their own inputs before a pipeline can run.
 +use super::*;
@@ -1042,12 +1042,19 @@ index 000000000..1cbe4883c
 +            PixelFormat::RG16Float => vk::Format::R16G16_SFLOAT,
 +            PixelFormat::RGB10A2Unorm => vk::Format::A2B10G10R10_UNORM_PACK32,
 +            PixelFormat::R8Unorm => vk::Format::R8_UNORM,
++            PixelFormat::R16Float => vk::Format::R16_SFLOAT,
 +            _ => return None,
 +        });
 +        let mask = if a.write_mask == ColorWriteMask::ALL {
 +            vk::ColorComponentFlags::RGBA
 +        } else if a.write_mask == ColorWriteMask::RED {
 +            vk::ColorComponentFlags::R
++        } else if a.write_mask == ColorWriteMask::try_from(4u32).ok()? {
++            vk::ColorComponentFlags::G
++        } else if a.pixel_format == PixelFormat::RG16Float
++            && a.write_mask == ColorWriteMask::try_from(12u32).ok()?
++        {
++            vk::ColorComponentFlags::R | vk::ColorComponentFlags::G
 +        } else if a.write_mask == ColorWriteMask::try_from(0u32).ok()? {
 +            vk::ColorComponentFlags::empty()
 +        } else {

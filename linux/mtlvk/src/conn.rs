@@ -3333,10 +3333,16 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
 }
 
 #[cfg(feature = "native-agx")]
+mod image;
+#[cfg(feature = "native-agx")]
 mod siri;
 
 /// Exercises the handlers on this GPU the way metalhostd drives them, with a memfd as the app's memory.
 pub fn selftest(device: &Device) -> Res<()> {
+    #[cfg(feature = "native-agx")]
+    if let Some(path) = std::env::var_os("MTLVK_TEST_IMAGE") {
+        return image::run(device, std::path::Path::new(&path));
+    }
     #[cfg(feature = "native-agx")]
     if let Some(path) = std::env::var_os("MTLVK_TEST_SIRI") {
         return siri::run(device, std::path::Path::new(&path));

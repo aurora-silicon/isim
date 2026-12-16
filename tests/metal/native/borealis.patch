@@ -583,7 +583,7 @@ index 0aee5c5c07f..3047b14dca0 100644
        kind != AGX3_G17P_GRID_HELPER_LDSHDR_F1 &&
        cmd->state.cs.descriptors.push_dirty == 0;
 diff --git a/src/aurora/vulkan/hk_cmd_draw.c b/src/aurora/vulkan/hk_cmd_draw.c
-index c006c2a2635..e5b555bbfac 100644
+index c006c2a2635..a7020226f93 100644
 --- a/src/aurora/vulkan/hk_cmd_draw.c
 +++ b/src/aurora/vulkan/hk_cmd_draw.c
 @@ -13492,4 +13492,55 @@ hk_get_fast_linked_locked_fs(struct hk_device *dev, struct hk_shader *shader,
@@ -744,7 +744,7 @@ index c006c2a2635..e5b555bbfac 100644
 +
  static __attribute__((hot)) void
  hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
-@@ -24266,4 +24390,22 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
+@@ -24266,4 +24390,24 @@ hk_draw_impl(struct hk_cmd_buffer *cmd, uint16_t draw_id, struct agx_draw draw_,
        return;
 
 +   const struct hk_api_shader *vs_obj = cmd->state.gfx.shaders[MESA_SHADER_VERTEX];
@@ -753,7 +753,9 @@ index c006c2a2635..e5b555bbfac 100644
 +      const struct hk_addr_range *vb = cmd->state.gfx.vb;
 +      const struct agx_shader_info *info = &vs_obj->variants[HK_VS_VARIANT_HW].b.info;
 +      /* siriChipVert selects one of six transforms via instance_id. */
-+      if ((vs->isim_recipe && info->uses_base_param &&
++      const struct isim_recipe *r = isim_recipe_for(vs->isim_recipe);
++      if ((r && info->uses_base_param && r->stages[0].textures == 1 &&
++           r->stages[0].ptr_count == 4 && r->stages[0].pointers[0] == 49 &&
 +           (agx_is_indirect(draw_.b) || draw_.start_instance > 6 ||
 +            draw_.b.count[1] > 6 - draw_.start_instance || vb[1].range < 466)) ||
 +          (vs->isim_plane_format &&
@@ -922,10 +924,10 @@ index 00000000000..8447fd51420
 +}
 diff --git a/src/aurora/vulkan/hk_isim_dynamic.h b/src/aurora/vulkan/hk_isim_dynamic.h
 new file mode 100644
-index 00000000000..88c3249f67d
+index 00000000000..7ad96dc7506
 --- /dev/null
 +++ b/src/aurora/vulkan/hk_isim_dynamic.h
-@@ -0,0 +1,207 @@
+@@ -0,0 +1,209 @@
 +/* SPDX-License-Identifier: MIT
 + *
 + * Private native recipe wire format. See tests/metal/native/dynamic.py.
@@ -1043,7 +1045,7 @@ index 00000000000..88c3249f67d
 +         return false;
 +      for (unsigned i = 0; i < s->ptr_count; i++) {
 +         unsigned b = p[i];
-+         if (b >= buffers && b != 255 && !(b == 49 && nt) &&
++         if (b >= buffers && b != 255 && !(vertex && b == 45) && !(b == 49 && nt) &&
 +             !(b == 53 && (ns || s->constant_count)))
 +            return false;
 +         s->pointers[i] = b;
@@ -1097,6 +1099,7 @@ index 00000000000..88c3249f67d
 +   static const unsigned formats[] = {
 +      PIPE_FORMAT_NONE, PIPE_FORMAT_B8G8R8A8_UNORM, PIPE_FORMAT_R16G16B16A16_FLOAT,
 +      PIPE_FORMAT_R16G16_FLOAT, PIPE_FORMAT_R8_UNORM, PIPE_FORMAT_R10G10B10A2_UNORM,
++      PIPE_FORMAT_R16_FLOAT,
 +   };
 +   if (!r || !blob || size < 14 || memcmp(blob, "ISR1", 4))
 +      return false;
@@ -1105,7 +1108,7 @@ index 00000000000..88c3249f67d
 +   for (unsigned i = 0; i < 2; i++) {
 +      unsigned f = blob[4 + i], mask = blob[6 + i];
 +      if (f >= sizeof(formats) / sizeof(formats[0]) || (!f && (!i || mask)) ||
-+          (mask != 0 && mask != 1 && mask != 15))
++          (mask != 0 && mask != 1 && mask != 2 && !(mask == 3 && f == 3) && mask != 15))
 +         return false;
 +      out.formats[i] = formats[f];
 +      out.masks[i] = mask;
@@ -1116,8 +1119,9 @@ index 00000000000..88c3249f67d
 +   out.release = isim_u16(blob + 12);
 +   if ((out.samples != 1 && out.samples != 4) || out.buffers > 16 ||
 +       blob[11] > 1 || out.classes != ((out.masks[0] ? 1 : 0) | (out.masks[1] ? 2 : 0)) ||
-+       !((out.classes == 1 && (out.release == 0x2f3 || out.release == 0x2f0)) ||
-+         (out.classes == 2 && out.release == 0x2cf)))
++       !((out.classes == 1 && (out.release == 0x2f3 || out.release == 0x2f2 || out.release == 0x2f0)) ||
++         (out.classes == 2 && out.release == 0x2cf) ||
++         (out.classes == 3 && out.release == 0x2c3)))
 +      return false;
 +   out.packed = blob[11];
 +
@@ -1135,10 +1139,10 @@ index 00000000000..88c3249f67d
 +}
 diff --git a/src/aurora/vulkan/hk_isim_dynamic_link.h b/src/aurora/vulkan/hk_isim_dynamic_link.h
 new file mode 100644
-index 00000000000..234a1faa68a
+index 00000000000..b2dbb92613e
 --- /dev/null
 +++ b/src/aurora/vulkan/hk_isim_dynamic_link.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,112 @@
 +/* Native Metal stage interface. Keep in sync with linkage.py. */
 +#pragma once
 +
@@ -1146,21 +1150,22 @@ index 00000000000..234a1faa68a
 +
 +/* Version 1: version, flags, UVS words, CF registers, user binding count.
 + * Bindings follow in CF order as (physical slot, mode * 4 + width - 1).
-+ * W and point coordinates are implicit prefixes. UVSW indices must already
++ * W, Z and point coordinates are implicit prefixes. UVSW indices must already
 + * have been relocated for agx_assign_uvs() by the same link operation.
 + */
 +static bool
 +isim_dynamic_link(struct hk_shader *s, bool fs, const uint8_t *blob, size_t size)
 +{
-+   if (!s || !blob || size < 5 || blob[0] != 1 || (blob[1] & ~7u))
++   if (!s || !blob || size < 5 || blob[0] != 1 || (blob[1] & ~15u))
 +      return false;
 +
 +   const bool point = blob[1] & 1;
 +   const bool w = blob[1] & 2;
 +   const bool coord = blob[1] & 4;
++   const bool z = blob[1] & 8;
 +   const unsigned words = blob[2], nr_cf = blob[3], count = blob[4];
-+   if (count > 32 || size != 5 + 2 * count || (coord && (!w || !point)) ||
-+       words > 128 || count + w + coord > AGX_MAX_CF_BINDINGS)
++   if (count > 32 || size != 5 + 2 * count || (coord && (!w || !point || z)) ||
++       words > 128 || count + w + z + coord > AGX_MAX_CF_BINDINGS)
 +      return false;
 +
 +   /* Validate both sides first, even if loading only one stage. The physical
@@ -1177,7 +1182,7 @@ index 00000000000..234a1faa68a
 +      seen |= BITFIELD_BIT(slot);
 +      user += (spec & 3) + 1;
 +   }
-+   if (words != 4 + point + user || nr_cf != w + 2 * coord + user)
++   if (words != 4 + point + user || nr_cf != w + z + 2 * coord + user)
 +      return false;
 +
 +   if (fs) {
@@ -1187,6 +1192,14 @@ index 00000000000..234a1faa68a
 +      if (w) {
 +         cf->bindings[n++] = (struct agx_cf_binding){
 +            .slot = VARYING_SLOT_POS, .offset = 3, .count = 1, .smooth = true,
++         };
++         base++;
++      }
++      if (z) {
++         cf->reads_z = true;
++         cf->bindings[n++] = (struct agx_cf_binding){
++            .slot = VARYING_SLOT_POS, .cf_base = base, .offset = 2,
++            .count = 1, .smooth = true,
 +         };
 +         base++;
 +      }
@@ -1244,10 +1257,10 @@ index 00000000000..234a1faa68a
 +}
 diff --git a/src/aurora/vulkan/hk_isim_ranges.h b/src/aurora/vulkan/hk_isim_ranges.h
 new file mode 100644
-index 00000000000..903ce8cbda3
+index 00000000000..2f69d25f8d4
 --- /dev/null
 +++ b/src/aurora/vulkan/hk_isim_ranges.h
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,78 @@
 +#include "hk_isim.h"
 +
 +/* Copy only addresses and compiler literals on the CPU. Promoted buffer
@@ -1274,7 +1287,9 @@ index 00000000000..903ce8cbda3
 +         unsigned b = p->pointers[j];
 +         if (b == 255)
 +            continue; /* unused aligned word in the compiler's pointer table */
-+         if (b == 49 || b == 53)
++         if (b == 45 && !fs && cmd->state.gfx.draw_params)
++            pointers[j] = cmd->state.gfx.draw_params + sizeof(uint32_t);
++         else if (b == 49 || b == 53)
 +            pointers[j] = table[b == 53];
 +         else if (b < r->buffers && vb[b].range && !(vb[b].addr & 3))
 +            pointers[j] = vb[b].addr;
@@ -1326,10 +1341,10 @@ index 00000000000..903ce8cbda3
 +}
 diff --git a/src/aurora/vulkan/hk_isim_render.h b/src/aurora/vulkan/hk_isim_render.h
 new file mode 100644
-index 00000000000..9694e2c2bf1
+index 00000000000..cb1706e1fd7
 --- /dev/null
 +++ b/src/aurora/vulkan/hk_isim_render.h
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,227 @@
 +/* Apple-compiled, monolithic shaders. The private tables are generated from
 + * this chip's inspected compiler output. Never infer the ABI from code size. */
 +#include "hk_isim.h"
@@ -1473,12 +1488,15 @@ index 00000000000..9694e2c2bf1
 +      s->info.fs.epilog_key.loc_written = r->classes;
 +      i->outputs = (uint64_t)r->classes << FRAG_RESULT_DATA0;
 +      i->reads_tib = true;
-+      i->writes_sample_mask = s->info.isim_xgc;
-+      i->early_fragment_tests = !s->info.isim_xgc;
++      /* Class 0 belongs to shaders with coverage writes. Xgc also owns class 1. */
++      i->writes_sample_mask = !(r->release & 1);
++      i->early_fragment_tests = !i->writes_sample_mask;
 +      i->needs_quad_derivatives = i->disable_tri_merging = p->textures != 0;
 +      i->g17p_sampled_fragment = p->textures && dev->dev.chip != AGX_CHIP_G17S;
 +   } else {
 +      s->info.default_layer_zero = true;
++      for (unsigned j = 0; j < p->ptr_count; j++)
++         i->uses_base_param |= p->pointers[j] == 45;
 +      for (unsigned j = 0; j < p->load_count; j++)
 +         i->uses_base_param |= p->loads[j].binding == 45;
 +      struct hk_agx3_g17p_vertex_compile_info info;

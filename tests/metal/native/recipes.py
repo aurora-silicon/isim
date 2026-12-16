@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 import struct
 
-from batch import descriptor
+from batch import compiler_pipeline, descriptor
 from bindings import Table
 from extract import CHIPS, check_preamble
 
@@ -21,6 +21,7 @@ FORMATS = {
     "RGBA16Float": "R16G16B16A16_FLOAT",
     "RG16Float": "R16G16_FLOAT",
     "R8Unorm": "R8_UNORM",
+    "R16Float": "R16_FLOAT",
     "RGB10A2Unorm": "R10G10B10A2_UNORM",
 }
 SLOTS = {"vertex": 0, "fragment": 1}
@@ -88,8 +89,10 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
     if first + len(slots) > 16 or len(pointers) > 16 or len(ranges) > 12:
         raise ValueError("layout exceeds private binding limits")
     def binding(slot):
-        if slot in (49, 53):
+        if slot in (49, 53) or (slot == 45 and name == "vertex"):
             return slot
+        if slot not in slots:
+            raise ValueError(f"unsupported {name} binding slot {slot}")
         return first + slots.index(slot)
 
     base = pointers[0]["start_halfs"] if pointers else 0
@@ -108,7 +111,7 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
             if len(value) > 128 or len(value) != 2 * op["count"]:
                 raise ValueError("unexpected literal size")
             op.update(binding=255, literal=sequence(value))
-        elif r["slot"] == 45 and name == "vertex" and info["function"] == "siriChipVert" and r["size_halfs"] == 2 and not r["offset_bytes"]:
+        elif r["slot"] == 45 and name == "vertex" and r["size_halfs"] == 2 and not r["offset_bytes"]:
             op.update(binding=45)
         else:
             op.update(binding=binding(r["slot"]), offset=r["offset_bytes"])
@@ -144,7 +147,7 @@ def generate(chip, root, capture, selected, out, mesa=None, *, dynamic=False):
         directory = root / ident
         kind, pipeline = descriptor(capture / f"{ident}.txt")
         saved = json.loads((directory / "pipeline.mtlp-json").read_text())
-        if kind != "render" or saved["pipelines"]["render_pipelines"] != [pipeline]:
+        if kind != "render" or saved["pipelines"]["render_pipelines"] != [compiler_pipeline(pipeline)]:
             raise ValueError("pipeline changed")
         linkage_info = linkage(directory, chip)
         slots, resources, stages = [], [], []
@@ -168,13 +171,13 @@ def generate(chip, root, capture, selected, out, mesa=None, *, dynamic=False):
         fs = row["stages"]["fragment"]
         targets = pipeline["color_attachments"]
         formats = ["PIPE_FORMAT_" + FORMATS[a["pixel_format"]] for a in targets]
-        masks = [{"All": 15, "Red": 1, "None": 0}[a["write_mask"]] for a in targets]
+        masks = [{"All": 15, "Red": 1, "Green": 2, "RG": 3, "None": 0}[a["write_mask"]] for a in targets]
         if len(formats) > 2 or not any(masks):
             raise ValueError("unexpected attachment layout")
-        size = sum({"BGRA8Unorm":4,"RGBA16Float":8,"RG16Float":4,"R8Unorm":1,"RGB10A2Unorm":4}[a["pixel_format"]] for a in targets)
+        size = sum({"BGRA8Unorm":4,"RGBA16Float":8,"RG16Float":4,"R8Unorm":1,"R16Float":2,"RGB10A2Unorm":4}[a["pixel_format"]] for a in targets)
         samples = pipeline["raster_sample_count"]
         release = int(fs["layout"]["pixel_release_mask"], 16)
-        if release not in (0x2f3, 0x2cf, 0x2f0) or "loader_pixrel_hex" not in fs["layout"]:
+        if release not in (0x2f3, 0x2f2, 0x2cf, 0x2f0, 0x2c3) or "loader_pixrel_hex" not in fs["layout"]:
             raise ValueError("unsupported pixel protocol")
         if dynamic:
             from dynamic import encode

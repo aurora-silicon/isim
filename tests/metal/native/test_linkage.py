@@ -63,6 +63,18 @@ class LinkageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "non-contiguous UVS"):
             self.blob(interface([(0, 2, 2), (1, 2, 2)]))
 
+    def test_depth_and_reciprocal_w(self):
+        vs, fs, cf = interface([], w=True)
+        cf[0] = 2
+        cf[2].insert(0, {0: 6, 2: 1, 3: 1})
+        self.assertEqual(self.blob((vs, fs, cf)), bytes([1, 10, 4, 2, 0]))
+        _, init, _ = varyings(*map(table, (vs, fs, cf)))
+        self.assertIn(".reads_z = 1", init)
+        self.assertLess(init.index(".offset = 3"), init.index(".offset = 2"))
+        cf[2][0][3] = 0
+        with self.assertRaises(ValueError):
+            self.blob((vs, fs, cf))
+
     def test_units(self):
         shader = {0: 96, 14: 48, 31: 32, 37: 4, 38: 368, 41: 48, 42: 256,
                   26: [{0: b"agc.main.constant_program", 2: 94, 3: [8, 9, 10, 11]}]}
