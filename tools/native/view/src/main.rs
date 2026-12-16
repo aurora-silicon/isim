@@ -398,7 +398,7 @@ struct App {
     ptr_enter_serial: u32,
     ptr_cursor: Option<wp_cursor_shape_device_v1::Shape>,
     drag: Drag,
-    touch_id: Option<i32>,
+    contact: Option<(i32, Surf)>,
     touch_moved: bool,
     touch_pos: (f64, f64),
     wheel: (f64, f64),
@@ -1547,6 +1547,7 @@ impl Dispatch<WlPointer, ()> for App {
                 }
                 let (x, y) = app.ptr;
                 if down && app.drag == Drag::None {
+                    app.ptr_moved = false; // Earlier motion in this frame predates the press.
                     if app.in_display(x, y) {
                         if app.alt > 0 || app.mods & 8 != 0 {
                             app.drag = Drag::Pinch;
@@ -1675,41 +1676,34 @@ impl Dispatch<WlTouch, ()> for App {
     fn event(app: &mut Self, _: &WlTouch, ev: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         match ev {
             wl_touch::Event::Down { surface, id, x, y, .. } => {
-                if app.touch_id.is_none() {
+                if app.contact.is_none() {
                     let s = surface.data::<Surf>().copied().unwrap_or(Surf::Other);
                     let (wx, wy) = app.win_pos(s, x, y);
                     if app.screen_rect.contains(wx as f32, wy as f32) {
-                        app.touch_id = Some(id);
+                        app.contact = Some((id, s));
                         app.touch_pos = (wx, wy);
                         app.finger_down(wx, wy);
                     }
                 }
             }
             wl_touch::Event::Motion { id, x, y, .. } => {
-                if app.touch_id == Some(id) {
-                    // touch coordinates stay the surface's the touch began on: the screen's
-                    app.touch_pos = (x + app.screen_rect.x as f64, y + app.screen_rect.y as f64);
+                if let Some((_, surface)) = app.contact.filter(|(active, _)| *active == id) {
+                    app.touch_pos = app.win_pos(surface, x, y);
                     app.touch_moved = true;
                 }
             }
-            wl_touch::Event::Frame => {
-                if app.touch_moved {
-                    app.touch_moved = false;
-                    let (x, y) = app.touch_pos;
-                    app.finger("move", x, y);
-                }
+            wl_touch::Event::Frame if app.touch_moved => {
+                app.touch_moved = false;
+                let (x, y) = app.touch_pos;
+                app.finger("move", x, y);
             }
-            wl_touch::Event::Up { id, .. } => {
-                if app.touch_id == Some(id) {
-                    let (x, y) = app.touch_pos;
-                    app.finger("up", x, y);
-                    app.touch_id = None;
-                }
-            }
-            wl_touch::Event::Cancel if app.touch_id.is_some() => {
+            wl_touch::Event::Up { id, .. } if !app.contact.is_some_and(|(active, _)| active == id) => {}
+            wl_touch::Event::Up { .. } | wl_touch::Event::Cancel if app.contact.is_some() => {
+                // Release carries the last position. Never flush it as motion on the next contact.
+                app.touch_moved = false;
+                app.contact = None;
                 let (x, y) = app.touch_pos;
                 app.finger("up", x, y);
-                app.touch_id = None;
             }
             _ => {}
         }
@@ -1891,7 +1885,7 @@ fn main() {
         ptr_enter_serial: 0,
         ptr_cursor: None,
         drag: Drag::None,
-        touch_id: None,
+        contact: None,
         touch_moved: false,
         touch_pos: (0.0, 0.0),
         wheel: (0.0, 0.0),
