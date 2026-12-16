@@ -602,13 +602,13 @@ fn bytes_hash(bytes: &[u8]) -> u64 {
     }
     let part = (bytes.len() / THREADS) & !7;
     std::thread::scope(|s| {
-        let parts: Vec<_> = (0..THREADS)
-            .map(|i| {
-                let b = if i == THREADS - 1 { &bytes[i * part..] } else { &bytes[i * part..(i + 1) * part] };
-                s.spawn(move || lanes(b))
-            })
-            .collect();
-        parts.into_iter().fold(0u64, |a, h| (a ^ h.join().unwrap()).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23))
+        // The submitting thread hashes the tail while the other three run.
+        let workers = std::array::from_fn::<_, { THREADS - 1 }, _>(|i| {
+            s.spawn(move || lanes(&bytes[i * part..(i + 1) * part]))
+        });
+        let tail = lanes(&bytes[(THREADS - 1) * part..]);
+        workers.into_iter().map(|h| h.join().unwrap()).chain([tail])
+            .fold(0u64, |a, h| (a ^ h).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(23))
     })
 }
 
@@ -2241,13 +2241,26 @@ impl State {
         for m in &mirrors {
             m.to_gpu();
         }
-        for id in &refresh {
-            if let (Some(p), Ok(v)) = (self.proxies.get(id), self.tex(*id)) {
-                let (w, h) = (v.descriptor().width, v.descriptor().height);
-                let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
-                if let Err(e) = self.helper_blit(|e| e.copy_from_buffer(&p.buf, layout, [w, h, 1], v, place(0, 0, [0; 3]))) {
-                    eprintln!("mtlvk: texture {id:#x}: refresh from its surface failed ({e})");
+        // All mirrors are uploaded now. Submit the surface refreshes together and wait
+        // once before committing the commands that sample them.
+        if !refresh.is_empty() {
+            let result = self.helper_blit(|enc| {
+                for id in &refresh {
+                    let (Some(p), Ok(v)) = (self.proxies.get(id), self.tex(*id)) else { continue };
+                    let (w, h) = (v.descriptor().width, v.descriptor().height);
+                    let layout = BufferLayout { offset: p.offset, bytes_per_row: p.bpr, bytes_per_image: p.bpr * h as u64 };
+                    enc.copy_from_buffer(&p.buf, layout, [w, h, 1], v, place(0, 0, [0; 3]))?;
                 }
+                Ok(())
+            });
+            if let Err(e) = result {
+                // Never cache a failed upload or sample the previous contents.
+                for id in &refresh {
+                    if let Some(p) = self.proxies.get(id) {
+                        p.hash.set(None);
+                    }
+                }
+                return Err(format!("refresh from surfaces failed for textures {refresh:#x?} ({e})"));
             }
         }
         let up_mb = mirrors.iter().map(|m| m.len).sum::<usize>() as f64 / 1048576.0;
@@ -3427,34 +3440,34 @@ pub fn selftest(device: &Device) -> Res<()> {
         const BPR: u64 = W * 4;
         let bytes = (BPR * H) as usize;
         let memfd = unsafe { libc::memfd_create(c"sampled".as_ptr(), 0) };
-        unsafe { libc::ftruncate(memfd, bytes as i64) };
-        let base = unsafe { libc::mmap(std::ptr::null_mut(), bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
-        let surf = unsafe { std::slice::from_raw_parts_mut(base, bytes) };
+        unsafe { libc::ftruncate(memfd, (2 * bytes) as i64) };
+        let base = unsafe { libc::mmap(std::ptr::null_mut(), 2 * bytes, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0) } as *mut u8;
+        let (surf, other) = unsafe { std::slice::from_raw_parts_mut(base, 2 * bytes) }.split_at_mut(bytes);
         surf.fill(0x11);
         let mut w = Wr::default();
-        w.u64(0x201).u64(bytes as u64).u64(0).u64(0).u32(1).u32(1);
+        w.u64(0x201).u64((2 * bytes) as u64).u64(0).u64(0).u32(1).u32(1);
         s.handle(BUF_NEW, &w.0, Some(unsafe { OwnedFd::from_raw_fd(libc::dup(memfd)) }));
         let mut w = Wr::default();
-        w.u64(0x203).u64(bytes as u64).u64(0).u64(0).u32(0).u32(0);
+        w.u64(0x203).u64((2 * bytes) as u64).u64(0).u64(0).u32(0).u32(0);
         s.handle(BUF_NEW, &w.0, None);
-        // usage ShaderRead only
-        let mut w = Wr::default();
-        w.u64(0x202).u64(0x201).u32(2).u32(80).u64(W).u64(H).u64(1).u32(1).u32(1).u64(1).u64(0).u64(0x1).u32(0x05040302).u32(1).u64(0).u64(BPR).u32(1).u32(0);
-        let rep = s.handle(TEX_NEW_BUF, &w.0, None).unwrap();
-        if rep[0] != 0 {
-            return Err("sampled TEX_NEW_BUF failed".into());
-        }
-        if !s.proxies.get(&0x202).is_some_and(|p| p.host_written) {
-            return Err("sampled: expected a host-written VRAM proxy for a 1024x1024 sampled IOSurface".into());
-        }
-        // the GPU reads the texture: copied whole into buffer 0x203
-        let read_back = |s: &mut State, cb: u64| -> Res<u8> {
-            let mut body = Wr::default();
-            body.u64(0x202).u32(0).u32(0).u64(0).u64(0).u64(0).u64(W).u64(H).u64(1).u64(0x203).u64(0).u64(BPR).u64(BPR * H);
-            let mut cmds = Wr::default();
-            cmds.u32(C_COPY_TB).u32(body.0.len() as u32).bytes(&body.0);
+        // Two sampled surfaces in distinct ranges of one allocation.
+        for (id, offset) in [(0x202, 0), (0x205, bytes as u64)] {
             let mut w = Wr::default();
-            w.u64(0x103).u64(cb).u32(1).u32(0).bytes(&cmds.0);
+            w.u64(id).u64(0x201).u32(2).u32(80).u64(W).u64(H).u64(1).u32(1).u32(1).u64(1).u64(0).u64(0x1).u32(0x05040302).u32(1).u64(offset).u64(BPR).u32(1).u32(0);
+            if s.handle(TEX_NEW_BUF, &w.0, None).unwrap()[0] != 0 || !s.proxies.get(&id).is_some_and(|p| p.host_written) {
+                return Err(format!("sampled: expected a host-written VRAM proxy for {id:#x}"));
+            }
+        }
+        // Copy both textures into buffer 0x203 in the same command buffer.
+        let read_back = |s: &mut State, cb: u64| -> Res<[u8; 2]> {
+            let mut cmds = Wr::default();
+            for (id, offset) in [(0x202, 0), (0x205, bytes as u64)] {
+                let mut body = Wr::default();
+                body.u64(id).u32(0).u32(0).u64(0).u64(0).u64(0).u64(W).u64(H).u64(1).u64(0x203).u64(offset).u64(BPR).u64(BPR * H);
+                cmds.u32(C_COPY_TB).u32(body.0.len() as u32).bytes(&body.0);
+            }
+            let mut w = Wr::default();
+            w.u64(0x103).u64(cb).u32(2).u32(0).bytes(&cmds.0);
             s.handle(CB_COMMIT, &w.0, None);
             let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(err("sampled completion"))?;
             let mut r = Rd::new(&p);
@@ -3463,13 +3476,21 @@ pub fn selftest(device: &Device) -> Res<()> {
                 return Err("sampled command buffer failed".into());
             }
             let c = s.buf(0x203)?.contents().ok_or("no contents")?;
-            // SAFETY: inside the buffer's `bytes`.
-            Ok(unsafe { *c.as_ptr().add(bytes / 2 + 5) })
+            let sample = bytes / 2 + 5;
+            // SAFETY: one byte inside each of the two images copied above.
+            Ok(unsafe { [*c.as_ptr().add(sample), *c.as_ptr().add(bytes + sample)] })
         };
-        let first = read_back(&mut s, 0x21)?;
+        let [first, _] = read_back(&mut s, 0x21)?;
         surf[bytes / 2..bytes / 2 + 16].fill(0x22);
-        let changed = read_back(&mut s, 0x22)?;
-        let unchanged = read_back(&mut s, 0x23)?;
+        other[bytes / 2..bytes / 2 + 16].fill(0x55);
+        let before = device.counters().metrics().submissions;
+        let [changed, second] = read_back(&mut s, 0x22)?;
+        let submissions = device.counters().metrics().submissions - before;
+        println!("two changed sampled surfaces: {changed:#x}, {second:#x}, {submissions} submissions including readback");
+        if second != 0x55 || submissions != 2 {
+            return Err("sampled surfaces did not refresh in one submission".into());
+        }
+        let [unchanged, _] = read_back(&mut s, 0x23)?;
         let changes = s.proxies.get(&0x202).map(|p| p.changes.get());
         surf[bytes / 2..bytes / 2 + 16].fill(0x33);
         let mut w = Wr::default();
@@ -3492,7 +3513,7 @@ pub fn selftest(device: &Device) -> Res<()> {
         let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(err("touch completion"))?;
         let status = Rd::new(&p[8..]).u32();
         let hashed = s.proxies.get(&0x202).and_then(|p| p.hash.get()) == Some(bytes_hash(surf));
-        let after = read_back(&mut s, 0x27)?;
+        let [after, _] = read_back(&mut s, 0x27)?;
         println!("sampled surface reached only through C_TOUCH: status {status}, refreshed at that commit {hashed}, then reads {after:#x}");
         if status != 4 || !hashed || after != 0x44 {
             return Err("sampled surface reached through C_TOUCH: not refreshed".into());
@@ -3521,18 +3542,18 @@ pub fn selftest(device: &Device) -> Res<()> {
         let (_, p) = rx.recv_timeout(std::time::Duration::from_secs(30)).map_err(err("render target completion"))?;
         let status = Rd::new(&p[8..]).u32();
         // a green clear: the byte read back (byte 1 of a BGRA texel) is 255
-        let drawn = read_back(&mut s, 0x25)?;
+        let [drawn, _] = read_back(&mut s, 0x25)?;
         println!("render target over the sampled surface: status {status}, the sampled texture reads {drawn:#x} where it drew");
         if status != 4 || drawn < 0xfe {
             return Err("render target over a sampled surface: not drawn, or not seen by the sampled texture".into());
         }
-        for id in [0x204u64, 0x202, 0x203, 0x201] {
+        for id in [0x204u64, 0x205, 0x202, 0x203, 0x201] {
             let mut w = Wr::default();
             w.u64(id);
             s.handle(OBJ_DEL, &w.0, None);
         }
         unsafe {
-            libc::munmap(base.cast(), bytes);
+            libc::munmap(base.cast(), 2 * bytes);
             libc::close(memfd);
         }
         println!("IOSurface sampled texture refresh ok");
