@@ -72,7 +72,7 @@ use draw::Rect;
 use ring::{Ring, Slot, Waiter};
 
 const USAGE: &str = "usage: isim-view [DEVICE] [--ring PATH] [--dmabuf PATH] [--shm] [--hid PATH] [--bezel|--no-bezel]
-                 [--pad PX] [--ssd] [--size points|pixels|<factor>] [--fullscreen] [--title TEXT] [--stats] [--exit-after SECS]
+                 [--pad PX] [--ssd] [--size points|pixels|<factor>] [--fullscreen] [--title TEXT] [--stats|--trace-present] [--exit-after SECS]
   DEVICE   the device directory (default $ISIM_DEVICE, else $ISIM_WORK/devices/iphone, else
            ~/isim-native/devices/iphone); its sim.env gives the ring (SIMFB_RING) and the input socket
            (SIMHID_SOCKET), else <DEVICE>/simfb.ring and <DEVICE>/data/simhid.sock
@@ -80,7 +80,8 @@ const USAGE: &str = "usage: isim-view [DEVICE] [--ring PATH] [--dmabuf PATH] [--
            output pixel), or a factor of points (default 0.85)
   --pad    space around the device in logical pixels (default 20)
   --ssd    request the desktop titlebar instead of the built-in controls
-  --stats  report frame counts and latency at exit (last 8192 samples per metric)";
+  --stats  report frame counts and latency at exit (last 8192 samples per metric)
+  --trace-present  also log frame sequence and Wayland presentation timestamps";
 
 struct Args {
     dev: PathBuf,
@@ -96,6 +97,7 @@ struct Args {
     fullscreen: bool,
     title: String,
     stats: bool,
+    trace_present: bool,
     exit_after: Option<Duration>,
     /// the panel's size and scale from sim.env (before the first frame)
     panel: (u32, u32),
@@ -123,6 +125,7 @@ fn parse_args() -> Args {
     let mut a = std::env::args().skip(1);
     let (mut dev, mut ring, mut dmabuf_p, mut hidp) = (None::<PathBuf>, None::<PathBuf>, None::<PathBuf>, None::<PathBuf>);
     let (mut bezel, mut pad, mut ssd, mut size) = (true, 20.0f32, false, SizeMode::Points(0.85));
+    let mut trace_present = false;
     let (mut fullscreen, mut title, mut stats, mut exit_after, mut force_shm) = (false, None, false, None, false);
     while let Some(x) = a.next() {
         let mut val = |n: &str| a.next().unwrap_or_else(|| die(&format!("{n} needs a value")));
@@ -137,6 +140,7 @@ fn parse_args() -> Args {
             "--ssd" => ssd = true,
             "--fullscreen" => fullscreen = true,
             "--stats" => stats = true,
+            "--trace-present" => { stats = true; trace_present = true; }
             "--title" => title = Some(val("--title")),
             "--exit-after" => {
                 let secs = val("--exit-after").parse().unwrap_or_else(|_| die("--exit-after SECS"));
@@ -196,7 +200,7 @@ fn parse_args() -> Args {
         };
         if ver.is_empty() { pretty } else { format!("{pretty} · iOS {ver}") }
     };
-    Args { title: title.unwrap_or(default_title), dev, ring, dmabuf, force_shm, hid: hidp, data, bezel, pad, ssd, size, fullscreen, stats, exit_after, panel, dev_scale }
+    Args { title: title.unwrap_or(default_title), dev, ring, dmabuf, force_shm, hid: hidp, data, bezel, pad, ssd, size, fullscreen, stats, trace_present, exit_after, panel, dev_scale }
 }
 
 fn die(m: &str) -> ! {
@@ -852,7 +856,7 @@ impl App {
         }
         if let Some(p) = &self.presentation {
             let committed = now_ns(self.stats.clock as libc::clockid_t);
-            let _ = p.feedback(&self.screen, &self.qh, (committed, input_ms));
+            let _ = p.feedback(&self.screen, &self.qh, Feedback { committed, input_ms, seq, dmabuf: is_dmabuf });
         }
     }
 
@@ -1402,11 +1406,22 @@ impl Dispatch<WpPresentation, ()> for App {
     }
 }
 
-impl Dispatch<WpPresentationFeedback, (u64, Option<f64>)> for App {
-    fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, timing: &(u64, Option<f64>), _: &Connection, _: &QueueHandle<Self>) {
+struct Feedback {
+    committed: u64,
+    input_ms: Option<f64>,
+    seq: u64,
+    dmabuf: bool,
+}
+
+impl Dispatch<WpPresentationFeedback, Feedback> for App {
+    fn event(app: &mut Self, _: &WpPresentationFeedback, ev: wp_presentation_feedback::Event, timing: &Feedback, _: &Connection, _: &QueueHandle<Self>) {
         if let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, .. } = ev {
             let t = ((tv_sec_hi as u64) << 32 | tv_sec_lo as u64) * 1_000_000_000 + tv_nsec as u64;
             // A variable-refresh compositor may report no fixed output period.
+            if app.args.trace_present {
+                let source = if timing.dmabuf { "dmabuf" } else { "shm" };
+                eprintln!("isim-view: presented {source} {} {} {} {t}", timing.seq, app.stats.clock, timing.committed);
+            }
             app.stats.presented += 1;
             app.stats.present_refresh_ns = refresh;
             if let Some(prev) = app.stats.last_presented_ns {
@@ -1416,9 +1431,9 @@ impl Dispatch<WpPresentationFeedback, (u64, Option<f64>)> for App {
                 }
             }
             app.stats.last_presented_ns = Some(t);
-            let elapsed = t.saturating_sub(timing.0) as f64 / 1e6;
+            let elapsed = t.saturating_sub(timing.committed) as f64 / 1e6;
             app.stats.commit_to_present.push(elapsed);
-            if let Some(ms) = timing.1 {
+            if let Some(ms) = timing.input_ms {
                 app.stats.input_present.push(ms + elapsed);
             }
         }

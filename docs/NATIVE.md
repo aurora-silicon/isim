@@ -232,7 +232,13 @@ tools/native/isim view --no-bezel --fullscreen
   feedback over the whole session, including idle time, even when the output reports no fixed refresh.
   To compare gesture recognition with rendering delay, start at Home and run
   `python3 host/simfb/drag_latency.py "$ISIM_DEVICE"`. This sends real drags, checks the HID socket
-  and times the next submission and publication. It cannot identify a changed pixel.
+  and times the next submission and publication. It samples eight horizontal rows for the first observed
+  change. To include presentation, launch the viewer with `--shm --trace-present 2>view.log` and add
+  `--present-log view.log` to the probe. Only matching ring sequences on a monotonic compositor clock
+  yield a time. A dropped frame leaves the field empty. Use a fresh log for each run.
+  These times start at socket injection. The changed rows can include unrelated animation.
+  Use `--first-delay-ms 2` to exercise a move soon after touch-down or `--no-pixels` to leave
+  DMA-BUF scanout alone. Requesting ring pixels can add a copy.
 - **Rotation.** On `rotate left|right`, simhid writes `<data>/orientation`. The screen subsurface then turns via
   `set_buffer_transform`, so the compositor rotates it without a copy. Input is unrotated the way the launcher does
   it.
