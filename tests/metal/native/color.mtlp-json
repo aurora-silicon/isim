@@ -1,0 +1,10 @@
+{
+  "pipelines": {
+    "render_pipelines": [{
+      "vertex_function": "fullscreen",
+      "fragment_function": "solid",
+      "input_primitive_topology": "Triangle",
+      "color_attachments": [{"pixel_format": "RGBA8Unorm", "write_mask": "All"}]
+    }]
+  }
+}

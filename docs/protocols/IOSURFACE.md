@@ -5,15 +5,14 @@ the probe (the x86_64 one, since removed) (two processes, 14 checks). Answers to
 client's messages once simshim skips `xpc_connection_enable_sim2host_4sim` for this name, and `xpc_shmem_map` of the
 server's `MAP_SHARED|MAP_ANON` memory gives every process the same pages (darlingserver memfd).
 
-Sources (read from the iOS 26.5 x86_64 runtime, the path removed in 32c0e84f; offsets may differ in iOS 27's arm64
-slices; the disassembly files named below are not in the repository):
-- Client: sim runtime `IOSurface.framework/IOSurface` (x86_64 slice), disassembled (`/tmp/ios.s` was used; regenerate with llvm-objdump).
-- Server: macOS 26 host `IOSurface.framework` (in the dyld shared cache) contains `IOSurfaceRemoteServer` / `IOSurfaceRemoteRemoteClient` and `__IOSurfaceRemoteMethod*` handlers. Disassembly saved at
-  `hostfw/macIOSurface/IOSurface.arm64e.dis` (made with `dyld_info -disassemble` on the Mac).
+Sources (the iOS 26.5 runtime; iOS 27 may differ). The interface was worked out by reading the binaries of both sides.
+This document describes it in our own words, with no address and no listing of Apple's code:
+- Client: sim runtime `IOSurface.framework/IOSurface`.
+- Server: macOS 26 host `IOSurface.framework` (in the dyld shared cache) contains `IOSurfaceRemoteServer` / `IOSurfaceRemoteRemoteClient` and `__IOSurfaceRemoteMethod*` handlers.
   The host process that hosts it is CoreSimulator's
-  `SimRenderingServices.simdeviceio/.../SimRenderServer.xpc` (copy in `hostfw/SimRenderServer/`). It just creates an `IOSurfaceRemoteServer`. The protocol logic lives in IOSurface.framework.
+  `SimRenderingServices.simdeviceio/.../SimRenderServer.xpc`. It just creates an `IOSurfaceRemoteServer`. The protocol logic lives in IOSurface.framework.
 
-Confidence: **[C]** = read directly from disassembly on both sides. **[I]** = inferred. **[?]** = not sure.
+Confidence: **[C]** = read in the binaries of both sides. **[I]** = inferred. **[?]** = not sure.
 
 ---
 

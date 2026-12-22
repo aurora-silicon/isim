@@ -12,7 +12,10 @@ mod bufstate;
 mod conn;
 mod gpus;
 mod hang;
+mod limits;
 mod memstat;
+mod offers;
+mod prof;
 mod proto;
 mod startup;
 mod udmabuf;
@@ -67,6 +70,7 @@ fn start_term(set: libc::sigset_t) {
 /// isim: the end of a serving mtlvk: quiesce the device (MTLVK_QUIESCE seconds, default 3: its pipeline cache's blob
 /// written where it changed), then _exit, as the runtime's README asks.
 pub fn stop(code: i32) -> ! {
+    conn::icb_readback_total();
     if let Some(d) = DEVICE.get() {
         startup::report(d);
         let secs = std::env::var("MTLVK_QUIESCE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
@@ -81,12 +85,16 @@ pub fn stop(code: i32) -> ! {
 
 /// The device mtlvk serves every phone on, among the Vulkan devices above metal2vulkan-runtime's floor:
 /// MTLVK_DEVICE_ID's (a GPU's "<deviceUUID>,<vendor>:<device>", or "cpu" for lavapipe; gpus.rs), else MTLVK_DEVICE=<n>'s
-/// (the n-th, in the loader's order), else a discrete GPU, an integrated one, the first, a CPU device last.
+/// (the n-th, in the loader's order); with neither set (or auto) a discrete GPU, an integrated one, the first, a CPU
+/// device last. A choice that is not there is an error, never another device.
+///
+/// Triangle acceleration structures only in a build with the `ray-tracing-test` feature, the suite and selftest
+/// kits': the driver may reserve substantial ray tracing state at device creation, and no simulator client can use
+/// ray tracing yet. No environment variable turns them on. HELLO offers acceleration structures to metalhostd
+/// (`supportsRaytracing`) only where a kernel can use them: on the native build, and on a plain build only where the
+/// translator lowers ray queries (conn/rt.rs `accel_refusal`).
 ///
 /// Dropped with the new runtime (metal2vulkan-runtime 0.2, upstream's rewrite): the old runtime's x86Sim RAM 2 options.
-/// - Ray tracing withheld: the new runtime enables only the floor's extensions and those the consumer names
-///   (`DeviceOptions::extensions`); it never asks for VK_KHR_acceleration_structure / ray_query, so NVIDIA's
-///   libnvidia-rtcore stays out without a knob (MTLVK_RAYTRACING is gone).
 /// - METAL2VULKAN_QUEUES=8: the new runtime takes one VkQueue for its work and a second for presenting, not the
 ///   family's 16.
 /// - The in-memory memo (MTLVK_MEMO_MB): the new runtime keeps the last 1,024 compiled contents by its own rule, and
@@ -97,7 +105,7 @@ pub fn stop(code: i32) -> ! {
 pub fn open_device() -> Result<(Device, gpus::Gpu), String> {
     use metal2vulkan_runtime::{DeviceOptions, Instance};
     gpus::prepare_loader(false);
-    let instance = Instance::new(&[]).map_err(|e| format!("Vulkan instance: {e}"))?;
+    let instance = Instance::new(&[]).map_err(gpus::no_instance)?;
     startup::mark(startup::Mark::Instance);
     let mut physical = instance.physical_devices().map_err(|e| format!("physical devices: {e}"))?;
     let mut all = gpus::describe(instance.raw().1, &physical);
@@ -106,12 +114,7 @@ pub fn open_device() -> Result<(Device, gpus::Gpu), String> {
         eprintln!("mtlvk: a Vulkan device below the runtime's floor: {} ({}): it lacks {}", g.name, g.kind, g.missing.join("; "));
     }
     let want = gpus::want();
-    let Some((pick, note)) = gpus::pick(&all, &want) else {
-        return Err("no Vulkan device above metal2vulkan-runtime's floor".into());
-    };
-    if let Some(n) = note {
-        eprintln!("mtlvk: {n}");
-    }
+    let pick = gpus::pick(&all, &want)?;
     let gpu = all.swap_remove(pick);
     eprintln!("mtlvk: GPU {} ({}, {}, {}) id {} [asked: {want}]", gpu.name, gpu.kind, gpu.driver, gpu.pci(), gpu.uuid);
     let physical = physical.swap_remove(pick);
@@ -119,6 +122,17 @@ pub fn open_device() -> Result<(Device, gpus::Gpu), String> {
         eprintln!("mtlvk: colour attachment reads ([[color(n)]]): {}", fetch_form(&c));
     }
     let mut o = DeviceOptions::default();
+    o.ray_tracing = cfg!(feature = "ray-tracing-test");
+    #[cfg(feature = "ray-tracing-test")]
+    eprintln!("mtlvk: ray-tracing-test build: ray tracing where the device offers it");
+    #[cfg(feature = "offers-test")]
+    eprintln!("mtlvk: offers-test build: {:#x} left out of what the GPU offers", offers::off().map_err(|e| format!("MTLVK_TEST_OFFERS_OFF: {e}"))?);
+    // As for native kernels, only pass raw handles to a single, explicitly selected ICD without layers.
+    if o.ray_tracing && std::env::var("VK_LOADER_LAYERS_DISABLE").as_deref() == Ok("~all~")
+        && std::env::var_os("VK_DRIVER_FILES").is_some_and(|files| !files.as_encoded_bytes().contains(&b':'))
+    {
+        o.acceleration_structure_icd = std::env::var_os("ISIM_AGX_ICD").map(std::path::PathBuf::from);
+    }
     let root = std::env::var_os("MTLVK_CACHE_ROOT").filter(|r| !r.is_empty() && std::env::var_os("MTLVK_PIPELINE_CACHE").is_none());
     let dir = std::env::var_os("MTLVK_PIPELINE_CACHE").map(std::path::PathBuf::from).or_else(|| {
         if let Some(r) = &root {
@@ -301,10 +315,17 @@ fn tune_malloc() {
     }
 }
 
+/// x86Sim: the stack of each connection's thread, which builds the client's pipelines in the Vulkan driver and the
+/// translator. Rust gives a spawned thread 2 MiB; Mesa's compilers recurse on the 8 MiB a main thread or a pthread of
+/// the default ulimit gets, and RealityKit's pipelines overflowed 2 MiB in plain mtlvk (M5 r24: "thread 'conn0' has
+/// overflowed its stack"). Reserved, not committed: a connection touches what it uses.
+const CONN_STACK: usize = 64 << 20;
+
 /// Ends the process with CODE without running exit handlers: the Vulkan driver's threads still run, and tearing
 /// down under them crashed (exit 139 after a selftest's PASS)
 fn quit(code: i32) -> ! {
     use std::io::Write;
+    prof::finish_samples();
     let _ = std::io::stdout().flush();
     // SAFETY: _exit has no preconditions
     unsafe { libc::_exit(code) }
@@ -325,8 +346,24 @@ fn exit_with(what: &str, r: Result<(), String>) -> ! {
 }
 
 fn main() {
+    #[cfg(feature = "native-agx")]
+    {
+        Device::require_native_agx();
+        eprintln!("mtlvk: native AGX only, translation disabled");
+        if std::env::var_os("ISIM_AGX_ICD").is_none() {
+            eprintln!("mtlvk: native AGX requires ISIM_AGX_ICD");
+            quit(2);
+        }
+    }
+    #[cfg(not(feature = "native-agx"))]
+    if std::env::vars_os().any(|(key, _)| key.as_bytes().starts_with(b"ISIM_AGX_")) {
+        eprintln!("mtlvk: native AGX requested from a build without --features native-agx");
+        quit(2);
+    }
     startup::init();
     tune_malloc();
+    prof::start_sampler();
+    prof::start_process_line();
     // x86Sim Speed 7: SIGUSR1 -> per-connection object counts on stderr (next request)
     // SAFETY: the handler only bumps an atomic.
     unsafe { libc::signal(libc::SIGUSR1, on_usr1 as extern "C" fn(libc::c_int) as libc::sighandler_t) };
@@ -425,6 +462,7 @@ fn main() {
                 let guard = ConnGuard::new();
                 std::thread::Builder::new()
                     .name(format!("conn{n}"))
+                    .stack_size(CONN_STACK)
                     .spawn(move || {
                         let _g = guard;
                         conn::serve(n, device, s)

@@ -1,0 +1,26 @@
+--- a/lib/actors/ember.dart
++++ b/lib/actors/ember.dart
+@@ -75,8 +75,9 @@
+       game.objectSpeed = -moveSpeed;
+     }
+ 
+-    // Apply basic gravity.
+-    velocity.y += gravity;
++    // Apply basic gravity, per 1/60 s rather than per frame, so that jumps are
++    // as high on a 120 Hz display.
++    velocity.y += gravity * dt * 60;
+ 
+     // Determine if ember has jumped.
+     if (hasJumped) {
+--- a/lib/overlays/hud.dart
++++ b/lib/overlays/hud.dart
+@@ -43,7 +43,8 @@
+     );
+ 
+     for (var i = 1; i <= game.health; i++) {
+-      final positionX = 40 * i;
++      // Clear of the isim harness touch marker (64 x 64 at the top left).
++      final positionX = 120 + 40 * i;
+       await add(
+         HeartHealthComponent(
+           heartNumber: i,

@@ -975,12 +975,14 @@ pub fn make(dev: &Path, jobs: &[String], env: &Env) -> Result<String> {
         sim.put("X86SIM_A64_DEBUG_DIR", env.val("X86SIM_A64_DEBUG_DIR").map(String::from).unwrap_or_else(|| crate::rundir::run_dir().display().to_string()));
     }
     // launchd jobs only see Bootstrap.Child: the JIT's flags and its scratch dir go through it, and libsimshim's Metal
-    // switches (MTLCompilerService is an XPC service, it sees no other environment). Natively the X86SIM_A64_ ones still
-    // pass: libsimshim reads a few itself (X86SIM_A64_UISENSOR, _STATS, _RB_TIMEOUT_MS)
+    // switches (MTLCompilerService is an XPC service, it sees no other environment), and the boot rows' hook log
+    // (SIMULATOR_ISIM_HOOKLOG: each process's hooks line, MTLCompilerService's ablimits line; launchctl setenv reaches
+    // no XPC service). Natively the X86SIM_A64_ ones still pass: libsimshim reads a few itself (X86SIM_A64_UISENSOR,
+    // _STATS, _RB_TIMEOUT_MS)
     for (k, v) in &env.0 {
         if (k.starts_with("X86SIM_A64_") && k != "X86SIM_A64_EXE" && k != "X86SIM_A64_LOG")
-            || ["X86SIM_METAL_RETARGET", "X86SIM_METAL_FBFETCH", "X86SIM_METAL_ERRLOG"].contains(&k.as_str())
-            || ["SIMFB_HZ", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR"].contains(&k.as_str())
+            || ["X86SIM_METAL_RETARGET", "X86SIM_METAL_FBFETCH", "X86SIM_METAL_ERRLOG", "X86SIM_METAL_FAMILIES"].contains(&k.as_str())
+            || ["SIMFB_HZ", "X86SIM_SCRATCH", "X86SIM_OSLOG", "X86SIM_OSLOG_DIR", "SIMULATOR_ISIM_HOOKLOG"].contains(&k.as_str())
         {
             sim.put(k, v.clone());
         }

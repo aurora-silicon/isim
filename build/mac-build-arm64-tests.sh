@@ -52,4 +52,6 @@ for k in sim mac; do
 done
 xcrun -sdk iphonesimulator swiftc -target arm64-apple-ios17.0-simulator -O -o "$O/sleepprobe.sim" "$S/sleepprobe.swift"
 rm -f "$O"/*.o
+# built in place: what from, for CI (tests/ci/guest-binaries.lock)
+[ "$O" -ef "$(dirname "$0")/../tests/arm64" ] && python3 "$(dirname "$0")/../tests/ci/guest_binaries.py" --record "$O"/*.sim "$O"/*.mac "$O"/*.dylib
 ls -l "$O"

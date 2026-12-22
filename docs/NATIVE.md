@@ -2,13 +2,14 @@
 
 isim runs Apple's arm64 iOS simulator runtime (iOS 27.3, 24C64) on Apple-silicon Macs running Linux. The
 simulator's code runs **natively** on the CPU. Darling supplies the Darwin side and the Linux GPU supplies Metal.
-There is no dynarmic, no arm64jit, no AOT cache and no translator.
+CPU execution needs no dynarmic, arm64jit, AOT cache or CPU translation.
 The x86_64 setup this repo grew out of (x86Sim: the same runtime on x86_64 Linux through a JIT) still builds and
 runs unchanged on x86_64 hosts. Everything here is about aarch64 hosts with 16 KiB pages.
 
-Status (2026-12-15, M3 Pro "m3", Asahi kernel, Honeykrisp Vulkan): SpringBoard reaches its home screen with
-software CoreAnimation. mtlvk's GPU self-tests pass on Honeykrisp with zero-copy buffer imports. Metal for the
-booted device (metalhostd → mtlvk) is wired up and is the next step.
+SpringBoard boots to Home on M3 Pro with Metal through metalhostd and mtlvk. The default path translates
+AIR to SPIR-V. The [native AGX build](#native-agx) runs code from Apple's compiler, which runs
+on the same Linux host. On M3 Pro it rendered Home, a swipe to widgets, Settings, a Safari page and Maps
+with translation disabled. Unsupported pipelines still fail.
 
 ## Quick start
 
@@ -19,8 +20,18 @@ tools/native/isim doctor                    # what is missing: Darling, holder, 
 tools/native/isim boot                      # warm boot of ~/isim-native/devices/iphone (made from the golden if new)
 tools/native/isim view                      # the device in a window: mouse = touch, keyboard, Home/Lock/rotate keys
 tools/native/isim dev watch                 # build, install, launch tools/native/apps/hello, again on every save
-tools/native/isim stop
+tools/native/isim stop                      # parks it at Home (frozen, memory reclaimed): the next boot is a thaw
 ```
+
+The first `isim boot` from a terminal also installs the login prewarm (`ISIM_AT_LOGIN=0`: not), so a device boots
+cold once and then only thaws, after a host reboot too (docs/native/RESUME.md). `isim prewarm --at-login` at install
+time does it before the first `isim boot`.
+
+With the native compiler ("Native AGX"), a prewarm also opens the system apps and screens once, before it parks the
+phone, so their shaders compile then and not under your finger. It stops as soon as you ask for the device, and the next
+prewarm does the rest. Each step runs once per compiler cache, not per phone. A login prewarm uses the settings in
+`~/isim-native/native.env`, as every start does. If they or the compiler server are missing, it fails and says so in the
+journal (`journalctl --user -u isim-prewarm-iphone`) instead of booting a phone that has nothing prepared.
 
 `ln -s "$PWD/tools/native/isim" ~/.local/bin/isim` puts it on the PATH. "The isim command" lists the rest.
 
@@ -41,6 +52,16 @@ tools/native/isim stop
  simfb2png.py, isim-view, launcher readers           launchd_sim ◄─ simhost-arm64 ◄─ boot.sh
                                                      every job: DYLD_INSERT_LIBRARIES = libsimshim (+ simaudio)
 ```
+
+### The launcher on this host
+
+The x86sim launcher (tools/launcher) runs phones natively too. Two settings, from the environment or x86sim.env:
+
+- `X86SIM_NATIVE`: whether the phone's code runs on the CPU as it is, with no translator and none of its caches or
+  checks. Unset, the launcher's own architecture decides: on in an aarch64 build, off in an x86_64 one. `0` on aarch64
+  leaves nothing to run the phone, and `1` on x86_64 still needs the translator: both are only for debugging.
+- `X86SIM_DARLING_BIN`: a program to run in place of `$X86SIM_PREFIX/bin/darling`, taking the same arguments, for a host
+  without a setuid Darling install (a rootless wrapper that holds a user namespace and enters it).
 
 ## Loading: Darling's dyld, then dyld_sim
 
@@ -64,13 +85,13 @@ launchd_sim's bootstrap plist):
 | # | Symptom | Cause | Fix |
 |---|---|---|---|
 | 1 | "Library not loaded: /usr/lib/libSystem.B.dylib … incompatible platform" | dyld_sim silently skipped the shared cache. Its `F_ADDFILESIGS_RETURN` / `_FOR_DYLD_SIM` fcntl must report coverage up to the cache's code signature, which darlingserver can't parse | The isim-darling-xnu fork answers `F_ADDFILESIGS*` itself and covers the file up to its signature blob |
-| 2 | SIGSEGV in dyld_sim right after `mrs Xt, TPIDRRO_EL0` | On Linux that register reads 0, but Darwin keeps its TSD base there | dyld 5a19fd7a: dyld's mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Darwin TSD reads become `mrs tpidr_el0; ldr <native slot>`, lone reads become a UDF trap that is emulated, and CPU-number reads become rseq loads |
+| 2 | SIGSEGV in dyld_sim right after it reads the thread register TPIDRRO_EL0 | On Linux that register reads 0, but Darwin keeps its TSD base there | dyld 5a19fd7a: dyld's mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Reads of Darwin's thread-specific data go to a slot of the native thread, lone reads become a UDF trap that is emulated, and CPU-number reads become rseq loads |
 | 3 | Every sim process spent 0.5 s starting | 95% of samples were in `simScanSites`, which scanned the 1.5 GB of cache text in every process | dyld 67b222b9: sites are recorded per mapping in `/private/var/db/dyld/isim-tsd/<cacheUUID>-<fileoff>-<size>` and checked, not rescanned. Only pages that hold a site are made writable. The key includes the size because dyld_sim also maps 0x4000-byte probes at offset 0 |
-| 4 | dyld_sim TSD reads still trapped | dyld_sim masks with `and x8, x8, #0xfffffffffff8` (imms 44), not `#~7` | dyld 7d37250c accepts N=1, immr=61, imms 44..60 |
+| 4 | dyld_sim TSD reads still trapped | dyld_sim clears the register's low three bits with another mask than the one looked for | dyld 7d37250c accepts every such mask |
 | 5 | launchd_sim SIGTRAP: "BUG IN LIBDISPATCH: QoS Maintenance support required" | Upstream Darling's `bsdthread_register` reports no workqueue features. Darling's own libdispatch has that check removed, but Apple's sim libdispatch does not | The forks' `isim` branches: workqueue features plus XNU-style async kevent workqueues for "foreign libSystem" processes (`darling_foreign_libsystem()`), and about 180 other runtime fixes from x86Sim. Their x86_64-only parts build for aarch64 with xnu 5f8563d9 |
 | 6 | darlingserver abort after "simhost: sent service port" | `bank.c:1093` asserts `ba_thread_group != NULL`, but Darling has no thread groups | darlingserver ad949be |
 | 7 | backboardd showed no frames: "failed to query region 0xffff3c08c000 … Failed to decode shmem" | `dtape_region_lookup` cut user addresses off at the x86 limit 0x800000000000, but arm64 Linux user VAs reach 2^48 | darlingserver 0503cda (`DTAPE_USER_VA_END`, also used for `map->max_offset`) |
-| 8 | SpringBoard SIGTRAP every ~23 s | sqlite checks each FTS tokenizer pointer with `mincore(ptr, 8)` and runs `brk #1` on failure. A 4 KiB-aligned mincore gets EINVAL on 16 KiB pages | xnu 17610576 aligns to `vm_page_size` and retries at 16K/64K |
+| 8 | SpringBoard SIGTRAP every ~23 s | sqlite checks each FTS tokenizer pointer with `mincore(ptr, 8)` and stops the process on failure. A 4 KiB-aligned mincore gets EINVAL on 16 KiB pages | xnu 17610576 aligns to `vm_page_size` and retries at 16K/64K |
 | 9 | The boot overlay stayed up for ~2.5 min ("Accessibility ready in 52 s") | libAccessibility checks `geteuid() == 0`, and Darling returns euid 0. That sent backboardd's main thread into an AX IPC to its own blocked AX server, which then timed out | simshim (be2fc96f): a dyld interpose of `geteuid` returns 501 for callers inside libAccessibility's `__TEXT` and for fileproviderd. It replaces the JIT's `h_geteuid` hook |
 | 10 | Shims made raw `svc` calls with x86_64 Linux syscall numbers | Under the JIT the host was x86_64 | `host: map Linux syscall numbers to arm64` (8f78e4b3): a runtime probe picks the arm64 numbers (gettid, memfd_create, ftruncate, …) in simfb, openurl, fseventsd, bluetoothsim and simshim_net |
 
@@ -104,7 +125,7 @@ Stock Darling installs `bin/darling` setuid root. isim installs nothing system-w
   `/opt/isim/darling/bin/darling "$@"`. That is Darling's own launcher, which now runs as "root" inside the
   namespace. A `flock` serializes holder start-up. `DPREFIX` defaults to `$ISIM_WORK/dprefix`.
 - `ISIM_DARLING_TREE`, `ISIM_RUN` and `DPREFIX` select another install, holder and prefix, so two Darling trees
-  can run side by side, as on m3 with `darling` and `darling-isim`.
+  can run side by side, for example with `darling` and `darling-isim`.
 - The host filesystem is at `/Volumes/SystemRoot` inside Darling. Every path that mkdev.py hands to Darling is
   the host path under that prefix.
 
@@ -144,7 +165,7 @@ native patches only switch on when libsimshim detects it is running natively:
 
 | JIT patch | Native |
 |---|---|
-| BackBoardServices `-[_BKSHIDUISensorOverseer _connectionLock_connectToRemoteServiceIfNeeded]` → nil (a race that aborted SpringBoard with "we must have a remote target") | libsimshim: a masked signature scan when the image loads, a prologue check, then `mov x0, #0; ret`. `X86SIM_A64_UISENSOR=1` turns it off |
+| BackBoardServices `-[_BKSHIDUISensorOverseer _connectionLock_connectToRemoteServiceIfNeeded]` → nil (a race that aborted SpringBoard with "we must have a remote target") | libsimshim: a masked signature scan when the image loads, a prologue check, then the method answers nil. `X86SIM_A64_UISENSOR=1` turns it off |
 | RenderBox ImageProvider GPU wait raised from 2000 to 30000 ms | libsimshim rewrites the {250, 2000, 5000} ms table entry to `X86SIM_A64_RB_TIMEOUT_MS` (default 30000; 0 leaves it alone) |
 | `geteuid` → 501 for libAccessibility / fileproviderd | libsimshim dyld interpose (table above, #9) |
 | libobjc `_collecting_in_critical` guard (under the JIT, PCs were host PCs) | Not needed if Darling's `thread_get_state` returns real ARM_THREAD_STATE64 PCs. If wrong, the symptom is rare `objc_msgSend` crashes after cache growth |
@@ -152,10 +173,122 @@ native patches only switch on when libsimshim detects it is running natively:
 
 `X86SIM_A64_STATS=1` logs each native patch: the image, the address, and whether it worked.
 
-GPU results: on m3 (M3 Pro, Vulkan 1.4, Mesa 26.3 Honeykrisp), `mtlvk selftest` and `mtlvk selftest-compute`
+GPU results: on an M3 Pro (Vulkan 1.4, Mesa 26.3 Honeykrisp), `mtlvk selftest` and `mtlvk selftest-compute`
 (AIR→SPIR-V compute) both pass, and buffers are imported as host pointers with no mirroring. `/dev/udmabuf` isn't
-needed. On Neo (A18 Pro), mtlvk starts, but `vkEnumeratePhysicalDevices` fails, and `vulkaninfo` fails as well.
-That is the trial kernel/Mesa pairing on that machine, not isim.
+needed. M3 Pro, M4, Neo and M5 Pro also pass the Borealis overlay tests for native compute,
+graphics, shader-object replay and four native mtlvk pipeline tests. Three of those pipelines occur in the
+54-pipeline Home capture. The fourth tests a separate QuartzCore clear. All 54 compiled offline for each
+chip. The subsequent M3 Pro session imported 336 render pipelines (including `VfxXg/Xgc`) and
+11 compute pipelines (including `SiriBlur`). Another 92 render states matched previously imported inputs.
+The [pass log audit](../tests/metal/native/README.md#audit-a-native-session) explains the evidence required
+to count a reused pipeline. This session covers those specific UI interactions.
+
+### Native AGX
+
+By default mtlvk translates Metal shaders to SPIR-V. Built with `native-agx`, it runs GPU code that Apple's own Metal
+compiler makes on the same Mac, and translates nothing: what cannot be imported is refused by name. Supported: G15S (M3
+Pro), G16G (M4), G17P (A18 Pro) and G17S (M5 Pro). Not every chip has everything yet; the rest is refused by name. Mesh
+pipelines with an object stage run on G17S only. G16G and G17P run simple tile functions, but refuse those that use
+threadgroup memory or barriers, store no colour, store to memory on partial tiles or are long. They also refuse explicit
+imageblocks in a render pass and, in the ray tracing test build, intersection functions. On every chip an app can choose
+tiles of 16x16 or 32x32 pixels, no other size. Sparse resources need a kernel driver with GPU soft faults, and on G15S and
+G16G that driver has to be `aurora-agx`.
+
+**Steps 1 to 4 were followed from a clean checkout on an x86_64 build host, all but the boot in step 1. That boot and
+steps 5 and 6 need the Mac, and nobody has yet followed them there from a clean checkout.**
+
+1. **Build isim** with `tools/native/build.sh` and boot it once ("Building and running").
+2. **Borealis with the native import.** It is a tag of its own in aurora-silicon/mesa, for this version of isim: the branch
+   `aurora-wip` takes that code in parts and doesn't have all of it yet.
+
+   ```sh
+   git clone --branch isim-native-13-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
+   meson setup build -Dvulkan-drivers=aurora -Dgallium-drivers= -Dplatforms=x11,wayland \
+       -Dmesa-clc=enabled -Dprecomp-compiler=enabled && ninja -C build
+   ```
+
+   With these options the build needs, besides meson and ninja: a C and C++ compiler, pkg-config, glslang, Python with
+   mako, PyYAML and packaging, and the development files of LLVM, clang, the SPIR-V LLVM translator (of the same LLVM
+   version), SPIRV-Tools, libdrm, Wayland, libX11, libxcb, libXrandr and libxshmfence. It wants wayland-protocols 1.50, and
+   meson downloads that if yours is older. The list comes from our own build on Arch Linux and hasn't been tried on other
+   distributions. Your distribution's build dependencies for Mesa cover most of it: `dnf builddep mesa` on Fedora, the
+   `makedepends` of the `mesa` package on Arch.
+
+   Do not install this driver system-wide. Point an overlay at it, with an absolute path:
+
+   ```sh
+   echo '{"file_format_version":"1.0.0","ICD":{"library_path":"/abs/libvulkan_aurora.so","api_version":"1.4.0"}}' > overlay.json
+   ```
+3. **mtlvk,** in a target directory of its own, so that it does not replace the default build's:
+
+   ```sh
+   (cd linux/mtlvk && cargo build --locked --release --features native-agx --bin mtlvk --target-dir target/native-agx)
+   ```
+
+   The program is `linux/mtlvk/target/native-agx/release/mtlvk`. The `ray-tracing-test` feature is for the test suite only.
+4. **Apple's compiler.** This needs 7-Zip, clang, lld and llvm-lipo. Both downloads come from Apple and need no Apple ID:
+
+   ```sh
+   cli/x86sim dev setup sdks             # sdks/MacOSX.sdk: two small libraries for the compiler are built with it
+   cli/x86sim dev setup metal --native   # about 840 MB; the Metal toolchain, this Mac's slice of it
+   ```
+
+   The toolchain is Apple's: never pass it on, nor what it compiles.
+5. **Start the compiler server** and wait for `oncc: ready on ...`. It needs Python 3 and `libblake3.so` (some distributions
+   have that name only in the development package), and an instruction decoder built from the Mesa tree of step 2. The
+   [compiler notes](../tests/metal/native/README.md#compile-on-the-mac-itself) say what the server does.
+
+   ```sh
+   chip=g15s src=$PWD/tests/metal/native private=~/isim-native/agx; mkdir -p -m 700 "$private"
+   mesa=<mesa tree>; python3 -B "$src/agx3walk.py" "$mesa" "$private/libagx3walk.so"
+   export LD_LIBRARY_PATH="$private" ISIM_RUNTIME_ROOT=~/isim-native/rt
+   export ISIM_DARLING_TREE=~/isim-native/dinst/opt ISIM_RUN="$private/run" DPREFIX="$private/dprefix"
+   python3 -B "$src/oncc.py" serve "$private/oncc.sock" --chip "$chip" --toolchain ~/.local/share/omarchy-apple-dev/metal/current \
+       --mesa "$mesa" --darling "$PWD/tools/native/darling-holder.sh" --cache user --jobs 4
+   ```
+   `--cache user` keeps what it compiles in `~/.cache/isim/native/<runtime build>`, for every phone of yours. After an
+   update it compiles all of it again in the background when a phone first starts, not when an app first needs it.
+
+   To have it at every login, as `isim prewarm --at-login` needs it, make it the user unit `isim-oncc.service` instead
+   (`~/.config/systemd/user/isim-oncc.service`, absolute paths, then `systemctl --user enable --now isim-oncc`):
+
+   ```ini
+   [Unit]
+   Description=isim: the native Metal compiler server
+
+   [Service]
+   UMask=0077
+   Environment=LD_LIBRARY_PATH=%h/isim-native/agx ISIM_RUNTIME_ROOT=%h/isim-native/rt
+   Environment=ISIM_DARLING_TREE=%h/isim-native/dinst/opt ISIM_RUN=%h/isim-native/agx/run DPREFIX=%h/isim-native/agx/dprefix
+   ExecStart=/usr/bin/python3 -B /abs/isim/tests/metal/native/oncc.py serve %h/isim-native/agx/oncc.sock --chip g15s \
+       --toolchain %h/.local/share/omarchy-apple-dev/metal/current --mesa /abs/mesa \
+       --darling /abs/isim/tools/native/darling-holder.sh --cache user --jobs 4
+
+   [Install]
+   WantedBy=default.target
+   ```
+6. **Boot with it.** Its settings are the lines of `~/isim-native/native.env` (`$ISIM_WORK/native.env`), which `build.sh` and
+   `isim` read on every start, from a shell or at login:
+
+   ```sh
+   cat > ~/isim-native/native.env << END
+   ISIM_AGX_SOCKET=$HOME/isim-native/agx/oncc.sock
+   ISIM_AGX_COMPILER=$PWD/tests/metal/native/oncc_client.py
+   ISIM_AGX_ICD=/abs/libvulkan_aurora.so
+   ISIM_MTLVK_BIN=$PWD/linux/mtlvk/target/native-agx/release/mtlvk
+   VK_DRIVER_FILES=/abs/overlay.json
+   VK_LOADER_LAYERS_DISABLE=~all~
+   MESA_SHADER_CACHE_DISABLE=true
+   END
+   ISIM_METAL=all tools/native/build.sh device boot home
+   ```
+
+   Use another shell than the server's, so that its `ISIM_RUN` and `DPREFIX` do not reach the phone. A value stands as it
+   is, without quotes. A shell that exports an `ISIM_AGX_*` variable or `ISIM_MTLVK_BIN` itself uses only what it exports.
+
+mtlvk's log then says `native AGX only, translation disabled`, and `direct AGX ...` for each pipeline. `NATIVE REFUSAL` names
+what it could not run. To go back, move `native.env` away (and unset every `ISIM_AGX_*` variable and `ISIM_MTLVK_BIN`): the default
+build refuses to start with them set. Boot once by hand after that, or the next login prewarm reports them as missing.
 
 ### mtlvk startup and caches
 
@@ -192,7 +325,7 @@ dropped the blob. Now:
   render pipeline, first commit and completion, the first frame in simfb.ring, and home. It also records mtlvk's own
   split and pipeline counters.
 
-On pc, with lavapipe on the CPU (pc has no GPU tests), `selftest-compute` takes 0.125 s cold and lowers 6 functions.
+On an x86_64 PC, with lavapipe on the CPU, `selftest-compute` takes 0.125 s cold and lowers 6 functions.
 Warm, it takes 0.040 s and reads all 6 from the cache. The device is ready 0.12 s after main (instance +0.02,
 devices +0.05). With early listen, the socket is up at +0.008 s.
 
@@ -200,29 +333,54 @@ devices +0.05). With early listen, the socket is up at +0.008 s.
 
 x86Sim shows a device in a browser: `x86sim serve` encodes the screen as H.264/JPEG over a WebSocket, and a Chromium
 `--app` window plays it. Native has its own window instead: `tools/native/view` (`isim-view`), a small Wayland
-client. Its protocol code is pure Rust, so the aarch64 build links nothing beyond glibc (0.85 MB stripped).
+client. The viewer uses the desktop sans-serif face selected by Fontconfig (`fc-match`), with common
+DejaVu and Noto font paths as fallbacks. The Rust renderer draws the frame and antialiased title at the
+output scale when the layout changes. The aarch64 cross-build needs no desktop development libraries.
 
-```
-tools/native/build.sh viewer                       # cargo build (--cross aarch64 viewer: the aarch64 binary, on pc)
-tools/native/build.sh view                         # or: isim-view <dev> [--bezel] [--size points|pixels|F] [--fullscreen]
-ISIM_VIEW_ARGS=--bezel tools/native/build.sh view
+```sh
+tools/native/build.sh viewer                      # or build.sh --cross aarch64 viewer
+tools/native/isim view                            # floating device, 85% of point size, 20 px padding
+tools/native/isim view --size points --pad 12
+tools/native/isim view --no-bezel --fullscreen
 ```
 
-- **Zero-copy.** The window maps `<dev>/simfb.ring` once and gives the compositor a `wl_shm` pool over the ring
-  file, with one `wl_buffer` per slot. A new frame is one `attach`+`commit` of the slot simfb just published, and
-  the viewer never touches pixels. simfb never writes the latest slot, so the compositor can read it at its leisure.
-- **Present on damage, no polling.**
-  - A thread waits on the ring's seq futex (simfb v2 wakes it on each publish) and pokes the main loop through an
-    eventfd.
-  - simfb republishes an unchanged frame at most once a second; the viewer skips those.
-  - Frame callbacks throttle a busy screen to the compositor's rate. A hidden window stops presenting.
-  - While the window is visible, a 1 s timer keeps the ring's `want_ns` ahead; otherwise simfb publishes at most 1/s.
-  - inotify notices a new boot's ring and changes to `<data>/orientation`.
-- **Scaling.** The window opens at the phone's size in points (panel px / `SIMULATOR_MAINSCREEN_SCALE`). A
-  `wp_viewport` scales the screen to whatever size the compositor gives, keeping the aspect (letterboxed) and
-  honouring fractional scale. `--size pixels` (Ctrl+Shift+0) asks for one screen pixel per output pixel.
-- **Bezel-free by default.** `--bezel` (Ctrl+Shift+B) adds a drawn frame: a subsurface with an empty input region.
-  Its side buttons are clickable: volume, action and side/lock.
+- **Display.** On compatible Wayland hosts, isim-view passes simfb's IOSurface memory to the compositor
+  via `/dev/udmabuf` and the Linux dma-buf protocol. Without access to `/dev/udmabuf`, or with
+  `--no-dmabuf`, the compositor gets the same surfaces as `wl_shm` memory and copies each frame it shows; the log says so
+  once. When import fails or `--shm` is requested, the viewer
+  maps the frame ring as a `wl_shm` pool, waits on its futex and compares slots to limit damage. Both paths
+  use compositor frame callbacks and present the newest available frame. A new boot's ring and socket are detected automatically.
+- **Refresh rate.** A boot in a desktop session (`WAYLAND_DISPLAY` or `DISPLAY` set) runs the guest at the
+  panel's refresh rate. `tools/native/panelhz.py` reads the compositor's current mode and clamps it to the
+  iPhone's 60–120 Hz, so a ProMotion MacBook Pro panel gets the 120 Hz guest: CADisplayLink,
+  `maximumFramesPerSecond` and 8 ms touch moves. A headless boot, or one whose rate is unknown, keeps the device's
+  rate; a new device starts at 60 Hz. The rate only changes at a boot. After the window moves to a screen with
+  another rate, or the panel's own rate changes, the device needs a restart to follow it; until then the guest keeps
+  the rate it booted with, and `isim view` warns when it starts on a panel whose rate differs. `ISIM_HZ=120` (or
+  60) with the device stopped sets a fixed rate, and `ISIM_HZ=` (empty) keeps the current one. Changing the rate
+  preserves installed apps. iOS drag, pinch and scroll updates follow rates up to 120 Hz. The compositor and
+  monitor limit visible frames. Adaptive
+  ProMotion inside the guest is unsupported. On the M3 Pro internal ProMotion display, a synthetic
+  1206×2622 feed at 120 Hz presented 1,195 frames in 10 seconds under KWin via shared memory.
+- **Scaling.** `--size` takes a factor of the phone's point size, `points` (1.0) or `pixels` (one screen
+  pixel per output pixel). The screen keeps its aspect ratio and zoom across rotation and bezel toggles.
+- **Window.** Drag the titlebar or bezel to move, and the padding to resize. The close button exits the viewer
+  and leaves the device running. Home, rotate and the side buttons send device input. Use `--ssd` to request
+  desktop decorations, `--no-bezel` to hide the frame, or `--pad PX` to change the outer space.
+- **Timing.** `--stats` reports session counts and latency percentiles for the latest 8192 samples per metric.
+  With Wayland presentation feedback, input → presented measures the time from the last marked input to
+  presentation of a newer frame. The viewer excludes frames submitted before input when simfb reports
+  their age. An unrelated animation can still supply the next frame. Presented fps counts compositor
+  feedback over the whole session, including idle time, even when the output reports no fixed refresh.
+  To compare gesture recognition with rendering delay, start at Home and run
+  `python3 host/simfb/drag_latency.py "$ISIM_DEVICE"`. This sends real drags, checks the HID socket
+  and times the next submission and publication. It samples eight horizontal rows for the first observed
+  change. To include presentation, launch the viewer with `--shm --trace-present 2>view.log` and add
+  `--present-log view.log` to the probe. Only matching ring sequences on a monotonic compositor clock
+  yield a time. A dropped frame leaves the field empty. Use a fresh log for each run.
+  These times start at socket injection. The changed rows can include unrelated animation.
+  Use `--first-delay-ms 2` to exercise a move soon after touch-down or `--no-pixels` to leave
+  DMA-BUF scanout alone. Requesting ring pixels can add a copy.
 - **Rotation.** On `rotate left|right`, simhid writes `<data>/orientation`. The screen subsurface then turns via
   `set_buffer_transform`, so the compositor rotates it without a copy. Input is unrotated the way the launcher does
   it.
@@ -238,7 +396,7 @@ ISIM_VIEW_ARGS=--bezel tools/native/build.sh view
 
     A chord releases the Ctrl and Shift it already sent to the phone.
 
-Measured on pc with this setup:
+Measured on an x86_64 PC with this setup:
 - headless sway 1.12 (pixman renderer, output 1280x1600 at scale 2);
 - the stand-in sim `tools/native/view/fakesim.py` (a v2 ring of 1206x2622 BGRA plus a simhid socket);
 - `isim-view-probe`, which clicks through the compositor's virtual pointer and watches the output through
@@ -251,7 +409,7 @@ Measured on pc with this setup:
 | Memory | 3.1 MB RSS, 1.0 MB PSS (only the compositor reads the ring's pixels) |
 | Tap → frame committed (simhid line out → fakesim paints 12.6 MB → futex → commit) | median 3.5 ms, p95 6.2 ms |
 | Click → changed pixel on the output (12 taps) | median 17.4 ms, max 17.7 ms: one 60 Hz compositor frame |
-| Live Neo (J700, A18 Pro, kwin_wayland, `neo2` GPU) | 0 idle ticks (3 s), 0.18% CPU over 11 s / 158 frames, 3.6 MB max RSS, publish → commit median 0.1 ms (p95 0.4 ms) |
+| Live Neo (J700, A18 Pro, kwin_wayland) | 0 idle ticks (3 s), 0.18% CPU over 11 s / 158 frames, 3.6 MB max RSS, publish → commit median 0.1 ms (p95 0.4 ms) |
 
 To reproduce with the test kit:
 1. `python3 tools/native/view/fakesim.py DEV [--animate 60]` starts the stand-in sim.
@@ -265,8 +423,6 @@ Limits:
   --host` / `isim pbpaste --host` move text through the phone's pasteboard instead (openurl's `pasteboard`
   request, UIPasteboard), in either direction and in full Unicode.
 - There is no device artwork beyond the drawn bezel.
-- On a GPU compositor, each new frame is a 12.6 MB texture upload. A dmabuf path (udmabuf over the ring) would
-  remove even that.
 
 ## Measurements
 
@@ -296,8 +452,10 @@ whole 2.1 GB cache resident.
 With the `sbp` set and Metal through mtlvk, a device's first boot takes 42–45 s to reach home, and icons fill in
 10–15 s after that. A warm boot of the same device reaches home in 10.0 s with everything drawn by home+1 s.
 docs/native/GOLDEN.md describes seeding new devices from a golden device so that a first boot behaves like a warm
-one. mkdev parks Spotlight.app by default (`SIMULATOR_ISIM_PARK`, set from `ISIM_PARK`): libsimshim stops it before
-its initializers run, which saves about 190 MB PSS. This replaces the JIT's `X86SIM_A64_SLIM_PARK`.
+one. The `lean` and `dev` sets include the Spotlight index and query services on demand. At boot,
+Darling's prefix links CoreSpotlight to the selected runtime so search suggestions can load localized strings.
+Setting `ISIM_PARK=Spotlight.app` prevents its initializers from running
+and leaves Search unresponsive. The static poster option parks only the wallpaper extension once a snapshot exists.
 MTLCompilerService (Metal's compiler: `newLibraryWithSource`, function specialization, one service instance per
 Metal client) exits after 30 s idle: this simulator build compiles out Apple's own idle timer, so every poster
 extension or app that once compiled a shader kept one alive. libsimshim counts the requests in its connection
@@ -309,7 +467,10 @@ docs/native/LEAN.md lists it, the other memory/CPU knobs and the tools in tools/
 ## Building and running
 
 On the aarch64 Mac, as a normal user, with clang, cmake, ninja, cargo, python3, util-linux (`unshare`,
-`nsenter`) and, optionally, ccache. Everything goes under `$ISIM_WORK` (default `~/isim-native`):
+`nsenter`) and, optionally, ccache. If there's no iOS runtime on the Mac yet, the `runtime` step downloads 8 GB from Apple.
+For that it needs [`ipsw`](https://github.com/blacktop/ipsw) and 7-Zip under the name `7z`. Install both first, because the
+step looks for them only after the download. It also needs 45 GB of free disk space, of which about 30 GB stay in use.
+Everything goes under `$ISIM_WORK` (default `~/isim-native`):
 
 ```sh
 tools/native/build.sh                      # fetch darling install holder mtlvk launcher runtime device
@@ -349,19 +510,21 @@ x86sim device (`<data>/var/device-a64-<name>`) works too, through its x86sim CLI
 | Command | What it does |
 |---|---|
 | `isim boot [DEVICE] [--jobset SET]` | `build.sh boot home` (`device boot home` for a new device, seeded from its job set's golden). It returns at once if the device is up, waits if it is booting and resumes it if it is suspended. No time limit (`ISIM_BOOT_TIMEOUT=0`), and in the systemd user slice when the manager runs (`ISIM_SCOPE=1`) |
-| `isim view [ARGS]` | isim-view on the device |
-| `isim shot [OUT.png]` | simfb2png.py on the ring, to `$ISIM_WORK/shots/` by default; prints the path |
+| `isim view [ARGS]` | isim-view on the device. A parked device thaws when the window opens and parks again when its last window closes (`ISIM_PARK_ON_CLOSE=0`: it stays up) |
+| `isim shot [OUT.png]` | simfb2png.py on the ring, to `$ISIM_WORK/shots/` by default; prints the path. A parked device thaws for it and parks again |
 | `isim install APP` | an app dir (built with `devloop.sh build`) or a built .app, through openurl's `install` (installcoordinationd → installd) |
-| `isim launch APP\|BUNDLEID` | openurl's `launch`, terminating a running copy |
+| `isim launch APP\|BUNDLEID [--keep]` | openurl's `launch`, terminating a running copy (`--keep`: brings a running or prewarmed one to the front) |
 | `isim dev [watch\|build\|check] [APP] [OPTIONS]` | devloop.sh with the device; `watch` reruns the loop on every save |
 | `isim pbpaste [--host]`, `isim pbcopy [--host\|TEXT]` | the phone's pasteboard, to stdout or the host clipboard, and from TEXT, stdin or the host clipboard (wl-clipboard, xclip or xsel) |
-| `isim suspend [--reclaim[=SIZE]]`, `isim resume`, `isim stop` | build.sh suspend / resume / shutdown |
+| `isim suspend [--reclaim[=SIZE]]`, `isim resume` | build.sh suspend / resume |
+| `isim stop [--kill]` | parks the device: frozen at Home with its memory reclaimed (build.sh suspend, `ISIM_RECLAIM=all`), so the next `isim boot` thaws it in milliseconds (docs/native/RESUME.md "Park and prewarm"). `--kill`, `ISIM_PARK_ON_STOP=0` or a boot outside a systemd slice: build.sh shutdown |
+| `isim prewarm [--apps BUNDLEID,...] [--at-login\|--no-login]` | boots the device, launches the apps (default: the last four `isim launch` started) in the background (suspended), and parks it once it is quiet (under 10 % of a core over 3 s); `--at-login` installs a systemd user unit that does it at every login (and starts it now when nothing runs), so the first `isim boot` after a host boot is a thaw too; the first `isim boot` from a terminal installs it by itself (`ISIM_AT_LOGIN=0`: not). A device asked for meanwhile stays up |
 | `isim status [--cpu]` | up, booting, suspended or down; the container's processes (everything in darlingserver's mount namespace), PSS and CPU (`--cpu`: a 1 s sample), mtlvk, the last frame, boot times |
 | `isim doctor [--fix] [--du]` | the Darling install, holder, user namespaces, runtime, goldens, device, guest shims, Vulkan ICDs and devices (Honeykrisp), render nodes, mtlvk, isim-view, Wayland, audio, free disk, systemd user manager and app toolchain. Audio must be 0 % and muted on every sink; `--fix` mutes, and nothing in isim ever unmutes |
 
 The no-op paths are plain bash, with no python and no systemctl. `tools/native/test-isim.sh` runs every command
 against a stand-in Darling (fakesim.py as the device, with its openurl queue) through the real build.sh, holder and
-openurl paths, on any Linux host. On pc (x86_64, loaded) it measured these medians over 20 runs:
+openurl paths, on any Linux host. On a busy x86_64 PC it measured these medians over 20 runs:
 
 | Command | Time |
 |---|---|
@@ -374,6 +537,7 @@ openurl paths, on any Linux host. On pc (x86_64, loaded) it measured these media
 | `isim launch` | 68 ms |
 | `isim pbcopy` / `isim pbpaste` | 37 / 57 ms |
 | `isim suspend` / `isim resume` | 25 / 23 ms |
+| `isim stop` (park) / `isim boot` (thaw) | 45-87 / 27-38 ms |
 
 Against pc's x86sim device nat17 (84 processes, 1.7 GB PSS), `isim status` took 87 ms and `isim pbpaste` took
 0.44 s, which is the real openurl round trip.
@@ -410,7 +574,7 @@ that depends on the host. The Mach-O part is the same clang output on any build 
 can build the whole install for a Mac, which helps Macs without clang or cmake (Neo):
 
 ```sh
-tools/native/build.sh --cross aarch64 darling install           # dinst/ for /opt/isim/darling, as on m3
+tools/native/build.sh --cross aarch64 darling install           # dinst/ for /opt/isim/darling
 tools/native/build.sh --cross aarch64 --components isim darling install   # just the simulator host's set: dinst-isim/
 ```
 
@@ -427,7 +591,7 @@ tools/native/build.sh --cross aarch64 --components isim darling install   # just
   - Linux compiles get `--target=aarch64-unknown-linux-gnu --sysroot=<sysroot>`, and links also get `-fuse-ld=lld`.
 - Darling's `DARLING_CROSS_BUILD` builds the build-time tools for the build machine (`host-tools-build/`), and
   generators use `DARLING_BUILD_CC`. Nothing built for the target runs during the build.
-  - If qemu-user binfmt is registered (pc has it), a target program that the build did run would still fail on pc,
+  - If qemu-user binfmt is registered on the build machine, a target program that the build did run would still fail there,
     because there is no aarch64 loader at `/lib`.
 - Arch has moved to OpenSSL 4. darlingserver is the only ELF that links libcrypto, and it is linked against the
   sysroot's `openssl-3` compat package. The result needs only `libcrypto.so.3`, which Fedora (Neo) and Arch both

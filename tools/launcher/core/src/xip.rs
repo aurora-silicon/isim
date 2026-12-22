@@ -2,6 +2,11 @@
 //! .pkg files in it are xar archives (a header, a zlib-compressed XML table of contents, then the heap); the .xip's
 //! Content member and a package's Payload are pbzx streams (aar.rs) of an odc cpio archive. Everything is read forward
 //! only, so XcodeSystemResources.pkg is walked in place inside the .xip's cpio.
+//!
+//! Xcode 27.3's .xip holds a file it has more than once (the same header in several platforms' SDKs, the same icon in
+//! several platforms' Library) with its data only the first time: every later copy is a PLACEHOLDER of the same size
+//! and the same (dev, ino). take() writes such a copy from the first one, and Links::fill() reads the archive again
+//! for those whose first copy was not taken.
 use crate::aar::{skip, Pbzx};
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -11,6 +16,10 @@ use std::path::Path;
 
 /// The package CoreSimulator and the simulator device types are installed from (a path in Xcode.app)
 pub const SYSTEM_RESOURCES: &str = "Contents/Resources/Packages/XcodeSystemResources.pkg";
+
+/// What an Xcode.xip holds for the second and later copies of a file: these bytes, then zeros to the file's size, with
+/// the first copy's (dev, ino) (Xcode 27.3's: 26163 of them, the smallest 4 KiB; 2108 in AppleTVSimulator.sdk alone)
+pub const PLACEHOLDER: &[u8] = b"NULLcanary";
 
 #[derive(Deserialize)]
 struct Xar {
@@ -137,10 +146,77 @@ pub struct Entry {
     pub size: u64,
     /// (dev, ino) of a file with more than one link: the archive holds its data once, the other names come empty
     pub link: Option<(u64, u64)>,
+    /// (dev, ino) whatever the link count: a PLACEHOLDER shares its first copy's
+    pub ino: (u64, u64),
 }
 
-/// The files written so far by (dev, ino), for take() to hard-link the other names of one
-pub type Links = std::collections::HashMap<(u64, u64), std::path::PathBuf>;
+/// The files take() wrote so far by (dev, ino), to hard-link the other names of one and to write a PLACEHOLDER's copy
+/// from its first copy; and the placeholders whose first copy was not taken, for fill()
+#[derive(Default)]
+pub struct Links {
+    written: std::collections::HashMap<(u64, u64), std::path::PathBuf>,
+    pending: std::collections::HashMap<(u64, u64), (u64, Vec<std::path::PathBuf>)>,
+}
+
+impl Links {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The placeholders take() wrote whose first copy it did not take (outside what was asked for), written from that
+    /// copy in a second read of ARCHIVE, the one walked (only when there are any); the number written. A placeholder
+    /// with no other copy in the archive stays as the archive has it.
+    pub fn fill(&mut self, archive: &Path) -> Result<usize> {
+        if self.pending.is_empty() {
+            return Ok(0);
+        }
+        let (pending, mut n) = (&mut self.pending, 0);
+        walk(archive, &mut |e, r| {
+            let Some((size, paths)) = pending.get(&e.ino) else { return Ok(true) };
+            if e.mode & 0o170000 != 0o100000 || e.size != *size {
+                return Ok(true);
+            }
+            let first = &paths[0];
+            if copy_checked(r, &mut std::fs::File::create(first)?)? {
+                // another placeholder of it: the first copy comes before them all
+                return Ok(true);
+            }
+            for p in &paths[1..] {
+                copy_keeping_mode(first, p)?;
+            }
+            n += paths.len();
+            pending.remove(&e.ino);
+            Ok(!pending.is_empty())
+        })?;
+        Ok(n)
+    }
+}
+
+/// Copies R into W; whether it was a PLACEHOLDER (those bytes, then only zeros)
+fn copy_checked(r: &mut dyn Read, w: &mut dyn std::io::Write) -> std::io::Result<bool> {
+    let mut buf = vec![0u8; 1 << 16];
+    let (mut at, mut marker) = (0, true);
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        marker = marker && buf[..n].iter().enumerate().all(|(i, &b)| b == PLACEHOLDER.get(at + i).copied().unwrap_or(0));
+        w.write_all(&buf[..n])?;
+        at += n;
+    }
+    Ok(marker && at >= PLACEHOLDER.len())
+}
+
+/// FROM's data into TO, which keeps its own mode
+fn copy_keeping_mode(from: &Path, to: &Path) -> Result<()> {
+    let mode = std::fs::metadata(to)?.permissions();
+    std::io::copy(&mut std::fs::File::open(from)?, &mut std::fs::File::create(to)?)?;
+    std::fs::set_permissions(to, mode)?;
+    Ok(())
+}
 
 /// An odc ("070707") cpio archive read forward; it reads as the current member's data
 pub struct Cpio<R> {
@@ -162,7 +238,8 @@ impl<R: Read> Cpio<R> {
         ensure!(&h[..6] == b"070707", "not an odc cpio archive");
         let oct = |a: usize, b: usize| std::str::from_utf8(&h[a..b]).ok().and_then(|s| u64::from_str_radix(s, 8).ok()).context("a damaged cpio header");
         let (mode, nsize, size) = (oct(18, 24)? as u32, oct(59, 65)? as usize, oct(65, 76)?);
-        let link = (oct(36, 42)? > 1).then_some((oct(6, 12)?, oct(12, 18)?));
+        let ino = (oct(6, 12)?, oct(12, 18)?);
+        let link = (oct(36, 42)? > 1).then_some(ino);
         let mut name = vec![0u8; nsize];
         self.r.read_exact(&mut name)?;
         name.pop();
@@ -171,7 +248,7 @@ impl<R: Read> Cpio<R> {
             return Ok(None);
         }
         self.left = size;
-        Ok(Some(Entry { name, mode, size, link }))
+        Ok(Some(Entry { name, mode, size, link, ino }))
     }
 }
 
@@ -297,6 +374,7 @@ pub fn platform_support(xip: &Path, sdk: &Path) -> Result<usize> {
         n += take(e, r, &sdk.join("Developer/Platforms").join(platform).join(rel), &mut links)?;
         Ok(true)
     })?;
+    links.fill(xip)?;
     Ok(n)
 }
 
@@ -355,26 +433,35 @@ pub fn dirs(xip: &Path, map: &[(&str, &Path)]) -> Result<usize> {
         }
         Ok(true)
     })?;
+    links.fill(xip)?;
     Ok(n)
 }
 
 /// One member written to TO (a dir, a file with its mode and the owner's write bit, a link, another name of a file
-/// written before as a hard link): 1 for a file
+/// written before as a hard link, a PLACEHOLDER as its first copy when that was written before, else noted for
+/// Links::fill()): 1 for a file
 pub fn take(e: &Entry, r: &mut dyn Read, to: &Path, links: &mut Links) -> Result<usize> {
     use std::os::unix::fs::PermissionsExt;
     match e.mode & 0o170000 {
         0o040000 => std::fs::create_dir_all(to)?,
         0o100000 => {
             std::fs::create_dir_all(to.parent().unwrap_or(Path::new(".")))?;
-            if let Some(first) = e.link.filter(|_| e.size == 0).and_then(|k| links.get(&k)) {
+            if let Some(first) = e.link.filter(|_| e.size == 0).and_then(|k| links.written.get(&k)) {
                 let _ = std::fs::remove_file(to);
                 std::fs::hard_link(first, to)?;
                 return Ok(1);
             }
-            std::io::copy(r, &mut std::fs::File::create(to)?)?;
+            let placeholder = copy_checked(r, &mut std::fs::File::create(to)?)?;
             std::fs::set_permissions(to, std::fs::Permissions::from_mode(e.mode & 0o777 | 0o200))?;
-            if let Some(k) = e.link {
-                links.insert(k, to.to_path_buf());
+            if placeholder {
+                match links.written.get(&e.ino).filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == e.size)) {
+                    Some(first) => copy_keeping_mode(first, to)?,
+                    None => links.pending.entry(e.ino).or_insert_with(|| (e.size, vec![])).1.push(to.to_path_buf()),
+                }
+            } else if e.link.is_some() {
+                links.written.insert(e.ino, to.to_path_buf());
+            } else {
+                links.written.entry(e.ino).or_insert_with(|| to.to_path_buf());
             }
             return Ok(1);
         }
@@ -416,6 +503,118 @@ pub(crate) mod tests {
             v.extend_from_slice(data);
         }
         v
+    }
+
+    /// An odc cpio archive of (name, mode, data, ino) with every link count 0, as Xcode.xip 27.3 has them
+    fn cpio_nlink0(members: &[(&str, u32, &[u8], u64)]) -> Vec<u8> {
+        let mut v = vec![];
+        for &(name, mode, data, ino) in members.iter().chain([&("TRAILER!!!", 0, &b""[..], 0)]) {
+            write!(v, "070707{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:06o}{:011o}{:06o}{:011o}", 0, ino, mode, 0, 0, 0, 0, 0, name.len() + 1, data.len()).unwrap();
+            v.extend_from_slice(name.as_bytes());
+            v.push(0);
+            v.extend_from_slice(data);
+        }
+        v
+    }
+
+    /// A placeholder of a file of `len` bytes
+    fn placeholder(len: usize) -> Vec<u8> {
+        let mut v = PLACEHOLDER.to_vec();
+        v.resize(len, 0);
+        v
+    }
+
+    #[test]
+    fn placeholders_written_from_their_first_copy() {
+        let dir = std::env::temp_dir().join(format!("x86sim-xip-placeholder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Xcode.xip");
+        let icon: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
+        let (hold, lookalike) = (placeholder(icon.len()), b"NULLcanary\0\0".to_vec());
+        let sup = |plat: &str, f: &str| format!("./Xcode.app/Contents/Developer/Platforms/{plat}.platform/{PLATFORM_SUPPORT}/{f}");
+        let sdk = |plat: &str| format!("./Xcode.app/Contents/Developer/Platforms/{plat}.platform/Developer/SDKs/{plat}.sdk/h.h");
+        let (a, b, c, d) = (sup("iPhoneOS", "icon.png"), sup("XRSimulator", "icon.png"), sup("iPhoneSimulator", "icon.png"), sup("XROS", "own"));
+        let (h1, h2, h3) = (sdk("iPhoneOS"), sdk("AppleTVSimulator"), sdk("XRSimulator"));
+        let members: [(&str, u32, &[u8], u64); 8] = [
+            ("./Xcode.app", 0o40755, b"", 1),
+            // the header's first copy, in an SDK not asked for below, then its placeholders
+            (&h1, 0o100644, b"#define H 1\n", 2),
+            (&a, 0o100644, &icon, 3),
+            (&b, 0o100444, &hold, 3),
+            (&h2, 0o100644, &placeholder(12), 2),
+            (&c, 0o100644, &hold, 3),
+            (&h3, 0o100644, &placeholder(12), 2),
+            // a file that only looks like one: no earlier copy
+            (&d, 0o100644, &lookalike, 4),
+        ];
+        std::fs::write(&p, xar(&[("Metadata", b"<plist/>"), ("Content", &pbzx(&cpio_nlink0(&members), 100))])).unwrap();
+        // every platform's Library: the first copy among them, so written in the one read
+        let out = dir.join("sdk");
+        assert_eq!(platform_support(&p, &out).unwrap(), 4);
+        let got = |plat: &str, f: &str| std::fs::read(out.join("Developer/Platforms").join(format!("{plat}.platform")).join(PLATFORM_SUPPORT).join(f)).unwrap();
+        for plat in ["iPhoneOS", "XRSimulator", "iPhoneSimulator"] {
+            assert_eq!(got(plat, "icon.png"), icon, "{plat}");
+        }
+        assert_eq!(got("XROS", "own"), lookalike);
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |q: &Path| std::fs::metadata(q).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&out.join("Developer/Platforms/XRSimulator.platform").join(PLATFORM_SUPPORT).join("icon.png")), 0o644);
+        // two SDKs whose header's first copy is in a third: written from a second read
+        let (tv, xr) = (dir.join("tv"), dir.join("xr"));
+        let map = [
+            ("Contents/Developer/Platforms/AppleTVSimulator.platform/Developer/SDKs", tv.as_path()),
+            ("Contents/Developer/Platforms/XRSimulator.platform/Developer/SDKs", xr.as_path()),
+        ];
+        assert_eq!(dirs(&p, &map).unwrap(), 2);
+        assert_eq!(std::fs::read(tv.join("AppleTVSimulator.sdk/h.h")).unwrap(), b"#define H 1\n");
+        assert_eq!(std::fs::read(xr.join("XRSimulator.sdk/h.h")).unwrap(), b"#define H 1\n");
+        // through take() alone, a placeholder whose first copy was not taken waits for fill()
+        let (one, mut links) = (dir.join("one"), Links::new());
+        walk(&p, &mut |e, r| if e.name.ends_with("AppleTVSimulator.sdk/h.h") { take(e, r, &one, &mut links).map(|_| true) } else { Ok(true) }).unwrap();
+        assert_eq!(std::fs::read(&one).unwrap(), placeholder(12));
+        assert_eq!(links.fill(&p).unwrap(), 1);
+        assert_eq!(std::fs::read(&one).unwrap(), b"#define H 1\n");
+        assert_eq!(links.fill(&p).unwrap(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn placeholder_before_its_first_copy_filled_in_second_pass() {
+        let dir = std::env::temp_dir().join(format!("x86sim-xip-placeholder-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("Xcode.xip");
+        // no zero byte in it: a placeholder left as it is (or zeros written for it) shows
+        let icon: Vec<u8> = (0..300u32).map(|i| (i % 255 + 1) as u8).collect();
+        let hold = placeholder(icon.len());
+        let sup = |plat: &str| format!("./Xcode.app/Contents/Developer/Platforms/{plat}.platform/{PLATFORM_SUPPORT}/icon.png");
+        let (early, first, late) = (sup("XRSimulator"), sup("iPhoneOS"), sup("iPhoneSimulator"));
+        let members: [(&str, u32, &[u8], u64); 4] = [
+            ("./Xcode.app", 0o40755, b"", 1),
+            // the placeholder comes before the copy with the data: nothing to write it from in the first read
+            (&early, 0o100644, &hold, 7),
+            (&first, 0o100644, &icon, 7),
+            (&late, 0o100644, &hold, 7),
+        ];
+        std::fs::write(&p, xar(&[("Metadata", b"<plist/>"), ("Content", &pbzx(&cpio_nlink0(&members), 100))])).unwrap();
+        let out = dir.join("sdk");
+        assert_eq!(platform_support(&p, &out).unwrap(), 3);
+        for plat in ["XRSimulator", "iPhoneOS", "iPhoneSimulator"] {
+            let got = std::fs::read(out.join("Developer/Platforms").join(format!("{plat}.platform")).join(PLATFORM_SUPPORT).join("icon.png")).unwrap();
+            assert_eq!(got, icon, "{plat}");
+            assert!(!got.contains(&0), "{plat}: zeros written");
+        }
+        // take() alone leaves it as the archive has it; fill() reads on past the placeholder to the first copy
+        let (one, mut links) = (dir.join("one"), Links::new());
+        let in_app = early.strip_prefix("./Xcode.app/").unwrap();
+        walk(&p, &mut |e, r| if e.name == in_app { take(e, r, &one, &mut links).map(|_| true) } else { Ok(true) }).unwrap();
+        assert_eq!(std::fs::read(&one).unwrap(), hold);
+        assert_eq!(links.fill(&p).unwrap(), 1);
+        let got = std::fs::read(&one).unwrap();
+        assert_eq!(got, icon);
+        assert!(!got.contains(&0), "zeros written");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A pbzx stream of `data` in chunks of `chunk` bytes, xz-compressed or stored

@@ -1,0 +1,139 @@
+# Tile shading from the simulator client
+
+Every mode claims Apple4, and tile shading and imageblocks belong to Apple4. An engine that goes by the family
+calls the tile API. The iOS 27.3 simulator runtime does not carry it:
+
+- MTLSimDevice's two `newRenderPipelineStateWithTileDescriptor:` entry points abort ("not supported in the
+  simulator");
+- the render encoder the client gets (MTLSimRenderCommandEncoder, a MetalSerializer render encoder) raises on
+  `setTile*`, `setThreadgroupMemoryLength:offset:atIndex:` and `dispatchThreadsPerTile:`;
+- MTLSimRenderPipelineState has no `requiredThreadsPerTileThreadgroup`, and answers 0 for `imageblockSampleLength`
+  and `imageblockMemoryLengthForDimensions:`.
+
+Phase A (isim/tile-client) made each of these answer the way the API allows, with no abort and no exception, and
+refused the pipeline by name. Phase B carries the pipeline. On native AGX (mtlvk `--features native-agx`, `tile.md`)
+the app gets a tile render pipeline state, binds it with `setRenderPipelineState:` and its tile dispatches draw. The
+plain (translating) build still refuses the pipeline by name. `supportsTileShaders` and `supportsImageBlocks` keep
+Metal's own answer, NO.
+
+## The path
+
+| call | libsimshim (`host/simshim/compat/simshim_tile.m`) | metalhostd (`vkmtl.m`) | mtlvk (`conn/tile.rs`) | the app sees |
+|---|---|---|---|---|
+| `newRenderPipelineStateWithTileDescriptor:options:reflection:error:` | sends the descriptor through MetalSerializer's render pipeline operation (`XT_TILE_RPD_MARKER`, `struct xt_tile_rpd` version 3), the tile function as MetalSerializer's own reference of it (an app's library function has `functionRef` 0 until it is sent: `simshim_link.m`'s `shim_function_ref` sends it once as a function variant of its library's metallib listing it alone, as Metal sends a pipeline's stage functions) | `vk_tile_rpd` resolves the reference through the deserialization context (`functionWithFunctionRef:`), makes an `MTLTileRenderPipelineDescriptor` and asks its tile maker: `TILE_RPS_NEW` | native: compiles the tile function as a tile pipeline. Plain: refuses, `TILE_PIPELINE_ERROR` | native: an `MTLSimRenderPipelineState` (below). Plain or refused: nil, and an NSError (`MTLLibraryErrorDomain`, 3) "x86Sim: tile render pipeline refused: <reason>" |
+| `newRenderPipelineStateWithTileDescriptor:options:completionHandler:` | the same, on a global queue | the same | the same | the handler gets the same state, or nil and the same NSError |
+| `setRenderPipelineState:` with a tile state | MetalSerializer's own command (0x74, the state's `pipelineRef`) | binds the `VKMTLRenderPipelineState`, which is marked as a tile state; the encoder remembers it | `C_RE_PIPELINE` | - |
+| `setTileBuffer:` / `setTileBuffers:` / `setTileBufferOffset:` / `setTileBytes:` / `setTileTexture:` / `setTileTextures:` / `setTileSamplerState:` (four forms) | writes an `XT_*` command into the render stream | records it on the encoder (`vk_tile_record`: the last bind of each slot; an offset moves the buffer recorded there) | at the next tile dispatch: stage 4 binds | nothing: the bind is kept |
+| `setThreadgroupMemoryLength:offset:atIndex:` | `XT_TGMEM` | records it, and at the next tile dispatch sends it | native: kept for the dispatch, in 16-byte steps; a driver without DISPATCH version 4 has already refused the pipeline (`tile.md`). Plain: `TILE_PIPELINE_ERROR` | an encoder that only sets it completes; a tile dispatch whose argument is outside the pass's `threadgroupMemoryLength` fails its command buffer by name |
+| `dispatchThreadsPerTile:` with a tile state bound | `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
+| `dispatchThreadsPerTile:` with no tile state bound | `XT_DISPATCH` | refuses: "dispatchThreadsPerTile:{w, h, d}: no tile render pipeline is bound", `VKMTL_C_RE_REFUSE` (94) | fails the command buffer with the text | the command buffer fails with that error; none of its work runs |
+| `requiredThreadsPerTileThreadgroup` | a tile state: the descriptor's; any other: `{0, 0, 0}` | - | - | `{0, 0, 0}`: this runtime's descriptor has no `requiredThreadsPerThreadgroup`, and a nonzero one is refused by name |
+| `threadgroupSizeMatchesTileSize` | Metal's own initializer keeps it | - | - | the descriptor's |
+| `imageblockSampleLength` | a tile state: metalhostd's answer to a number sent with the descriptor (`XT_ASK_SAMPLE`, on the connection `shim_host_ask` keeps); any other: the runtime's | its colour formats' texels packed as Apple's driver packs them, then the function's explicit imageblock struct (`xt_tile_sample_length`) | the struct's size and alignment, in the answer to `TILE_RPS_NEW` | e.g. 4 for one BGRA8Unorm attachment, 24 beside a struct of 16 bytes |
+| `imageblockMemoryLengthForDimensions:` | a tile state: that times width, height and the raster sample count (the depth not counted); any other: the runtime's | the same | - | e.g. 4096 for `{32, 32, 1}` |
+
+The app's tile state is made the way MTLSimDevice makes its render pipeline states (`initWithDevice:pipelineRef:
+descriptor:`): Metal's own initializer for the descriptor (`_MTLRenderPipelineState`'s
+`initWithDeviceAndTileDesc:tilePipelineStateDescriptor:`), then the device and metalhostd's reference in the reply.
+Its `dealloc` is the runtime's, so the reference is released as any other render pipeline state's.
+
+What libsimshim refuses before anything is sent, by name in the NSError:
+- a descriptor with no tile function, or one that is not the simulator's;
+- `requiredThreadsPerThreadgroup` other than `{0, 0, 0}`;
+- linked functions, or preloaded libraries;
+- a colour format with no imageblock texel on the native tile path.
+
+metalhostd refuses an unreadable descriptor, a version other than 3, or a function reference it cannot resolve. In
+each case it names the reason in its tile maker's error.
+
+libsimshim refuses what it cannot carry in a render encoder with `XT_REFUSE`: an object that is not the simulator's,
+more than 16 MiB of bytes, or a size past 32 bits. metalhostd turns that into `VKMTL_C_RE_REFUSE` (94), and mtlvk fails
+the command buffer with the text. metalhostd refuses a command it cannot read in the same way.
+
+The sample length beside a struct is measured in Apple's compiler output (applegpu-nt 27.3, g15s and g17s: 240 pipelines,
+all equal): the struct starts at the next multiple of 8, or of its own larger alignment, and the end is not rounded.
+What macOS answers an app for such a pipeline has not been read from a Mac. Without an answer from metalhostd (a build for
+tvOS, watchOS or visionOS does not ask) the state answers for its colours only and one line says so.
+
+## The tile size of a pass
+
+An app names the pass's tile size in `dispatchThreadsPerTile:`, most often as the encoder's own `tileWidth` and
+`tileHeight`. MetalSerializer's render encoder declares both, answers them, and never sets them: 0. Nothing comes back
+from metalhostd as an encoder is made, so libsimshim works the size out from the descriptor (`xt_tile_size`) and sets
+both as MTLSimCommandBuffer makes the encoder. A parallel render encoder's encoders are made there too. A Metal 4
+encoder is libsimshim's own and answers by the same function.
+
+- A descriptor that names `tileWidth` and `tileHeight` gets them. mtlvk takes 16x16 and 32x32 and refuses a pass with
+  another size by name.
+- Otherwise 32x32 where a pixel holds at most 32 bytes, else 16x16. A pixel holds its colours, or the pass's
+  `imageblockSampleLength` where that is more, in steps of 8 bytes. In tile memory a packed 16-bit format takes 6 or 8
+  bytes, RGB10A2Uint 8, and R8Unorm_sRGB and RG8Unorm_sRGB 4 (`xt_tile_bytes`).
+
+mtlvk makes that true. A pass with no tile dispatch keeps the driver's own tile, which nothing can see. Where the size
+is 16x16 and the pass's first tile dispatch names it, mtlvk begins the pass with it (`small_tile`): Borealis alone would
+take 32x32 for up to 64 bytes a pixel on an M5, and 32x16 on an M3 or M4. `tile_size.tsv` holds both ends to one list,
+and the suite's `tile_size_*` cases draw at each size. For every set of three formats and 800,000 random sets of up to
+eight, the answer was no larger than the tile of Borealis's layout, with 32 KB and with 64 KB of tile memory
+(`agx_tilebuffer.c` of Mesa a99e6baf, on the host).
+
+With more than one sample the answer is Borealis's own choice with 32 KB of tile memory: at most 32x32 at two samples,
+32x16 at four, 16x16 at eight. An M5 has 64 KB and can take a larger one. Only an app's own arithmetic sees that: a tile
+dispatch in a multisampled pass is refused by name.
+
+Which sizes macOS answers has not been read from a Mac. A dispatch of another size than the pass's is refused by
+Borealis by name ("threadsPerTile is not the pass's tile size").
+
+Gap: the tile state's `maxTotalThreadsPerThreadgroup` is the runtime's (0).
+
+## The stream
+
+`simshim_tilestream.h` is shared by both ends. Its types are 0x58540001 to 0x585400ff ("XT"), registered to
+tile-client in modern's `WIRE-NUMBERS.md`. MetalSerializer's render decoder throws on any type past Apple's last
+(0x98). metalhostd's hook on `-[MTLDeserializerRenderDecoder decodeWithHeader:withIterator:]` therefore decodes a
+segment that holds XT commands in pieces. The decoder takes the commands up to the next XT command, and metalhostd
+applies that command to the decoder's render encoder. Every piece but the first continues the encoder, and every
+piece but the last leaves it open, so the encoder begins and ends once. The hook wraps whatever decoder is there
+when it is made. The mesh client's hook (`simshim_meshstream.h`) is made first, so the tile hook hands each of its
+pieces to it, and the mesh hook cuts them again around its own commands.
+
+`struct xt_tile_rpd` version 2 (60 bytes) is version 1 plus `functionRef`. Version 1, from a Phase A client, is
+refused by name.
+
+## Installation
+
+`tile_added` runs from dyld's add-image callback and again after each dlopen, through `shim_tile_load`, which
+`simshim.c` calls from `shim_metal_dlopen`. It installs once, as soon as MTLSimDriver's classes exist. A method is
+replaced or added only where the runtime has what is described above. That means:
+- MTLSimDevice's own entry points;
+- MetalSerializer's raising methods (or Metal's default);
+- no `requiredThreadsPerTileThreadgroup` at all (this runtime's `MTLRenderPipelineState` protocol does not declare it
+  either, so it is added with the types the SDK declares);
+- MTLSimRenderPipelineState's own `imageblockSampleLength` and `imageblockMemoryLengthForDimensions:`.
+
+The method must also have the type encoding the tables were written for.
+
+The pipeline entry points need more: the tile state initializer (`@@:@@`), `functionRef` on MTLSimFunction (`I@:`),
+and MTLSimRenderPipelineState's `_device` and `_pipelineRef` ivars. Without them the runtime's entry points stay.
+Anything else is reported on stderr and left as the runtime has it. Neither end reads an environment switch.
+
+## Tests
+
+- `tests/metal/native/test_tile_client.py`: the header and the texel table, through a C driver, checked against
+  metal2vulkan's (`isr2_targets`). Also the tile size of each pass in `tile_size.tsv`, the method types, installation,
+  how the state is made, the host's tile states, binds and dispatch, and the refusal number shared by both ends.
+- `cargo test` in `linux/mtlvk`: `conn::tile` covers `TILE_PIPELINE_ERROR`, the tile commands' refusals and
+  `tile_size.tsv`.
+- Coverage: `unbound/tile_nil_after_one` and `render/tile_size` dispatch at the encoder's own size.
+- `tests/metal/native/test_apicov.py`: the tile entries are carried (`apicov.py IMPL_TABLES`), except
+  `setThreadgroupMemoryLength:offset:atIndex:` and the two features, which keep `refuse` lines.
+- The suite's `modern_tile_*` cases (`tile.md`) cover the wire mtlvk gets.
+- On a device: `mtlprobe features tile-pipeline`.
+  - Native, it makes the tile pipeline and prints the state's answers. It then dispatches the tile function twice
+    over a 64x64 BGRA8Unorm pass, with 2 x 2 tiles of 32x32: first with `setTileBytes` (set before the pipeline),
+    then with `setTileBuffer` + `setTileBufferOffset`. The readback must be exact: every pixel is (R, G, B, A) =
+    (4 lx + ly % 4 + 8, 4 lx + ly % 4, 100, 255).
+  - Plain, the maker refuses by name.
+  - In either mode it then calls the completion handler form (which must answer as the other did) and
+    `requiredThreadsPerTileThreadgroup` of a render pipeline. It also calls the eleven tile binds with no tile
+    render pipeline bound (the command buffer completes) and `dispatchThreadsPerTile:` with none bound (the command
+    buffer fails by name). Each call is named before it is made.

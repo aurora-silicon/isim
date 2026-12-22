@@ -54,6 +54,15 @@ class Finger(unittest.TestCase):
         self.assertGreaterEqual(frames[len(travel)], 140)
         self.assertEqual(r[-1][0] - frames[len(travel)], 6 * 16)
 
+    def test_high_refresh_scroll_keeps_distance_and_hold(self):
+        cmd = "wheel notch 0 1 0.5 0.5"
+        normal = run(cmd, "run")
+        fast = run("hz 120", cmd, "run")
+        self.assertEqual(texts(normal), texts(fast))
+        self.assertEqual(fast, run("hz 144", cmd, "run"))
+        self.assertEqual([t for t, _ in fast[1:4]], [8, 16, 24])
+        self.assertEqual(normal[-1], fast[-1])
+
     def test_scroll_during_the_hold_carries_on(self):
         r = run("wheel notch 0 1 0.5 0.5", "wait 160", "wheel notch 0 1 0.5 0.5", "run")
         self.assertEqual(texts(r)[-1], "touch up 0.50000 0.37500")   # the same finger moved on, no new slop

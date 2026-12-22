@@ -1493,6 +1493,12 @@ pub fn start_as(inst: &Instance, others: &[Status], wait_s: u64, who: &crate::qu
 
 fn start_one(inst: &Instance, others: &[Status], mtlvk_wait: Option<&Path>) -> Result<u32> {
     let s = load_settings(&inst.dir);
+    // said where the phone is started, not only in its boot log
+    if s.metal != "0" && !matches!(s.gpu.as_str(), "" | "auto") {
+        if let Some(m) = crate::gpu::list().ok().and_then(|l| crate::gpu::missing(&inst.name, &s.gpu, &l)) {
+            tracing::warn!("{m}");
+        }
+    }
     let log = std::fs::File::create(boot_log(inst))?;
     let mut cmd = Command::new("setsid");
     cmd.arg(crate::aot::bin())

@@ -1856,9 +1856,12 @@ What one Mach-O file is and what the conversion did to it.
 | `dropped_slices` | [string] | always | slices of a fat file other than arm64 that were dropped (armv7, arm64e, x86_64) |
 | `encrypted` | boolean | always | FairPlay: cryptid != 0 |
 | `entitlements` | boolean | always | has entitlements in its signature (kept) |
+| `flat_imports` | integer | always | imports of Metal API the runtime lacks (crate::flatmetal), retargeted to libsimshim by flat lookup |
+| `metalfx` | boolean | always | loads MetalFX, which the runtime lacks: bound to host/metalfx's MetalFX.framework, copied into Frameworks/ |
 | `path` | string | always | path inside the bundle |
 | `platform` | integer | always | platform before (LC_BUILD_VERSION / LC_VERSION_MIN_*), 0 = none recorded |
 | `platform_name` | string | always |  |
+| `swift_overlay_imports` | integer | always | imports of Swift Metal API the runtime lacks, bound from libswiftMetal_x86sim.dylib in place of libswiftMetal |
 <!-- /fields -->
 
 ## Pre-translation and setup (x86sim aot)

@@ -2,7 +2,7 @@
 # darling-daemons-lean.sh [prefix] [lower]: the native port of x86sim's "RAM 14" (tools/launcher/core/src/boot/prep.rs
 # host_daemons). It trims the macOS daemons that Darling's own launchd starts in the container before the simulator.
 #
-# Measured on m3 (dev4, 2026-12-15 04:26): 16 Darling processes hold 132 MB PSS and ~105 MB private dirty. Natively,
+# Measured on an M3 Pro (2026-12-15 04:26): 16 Darling processes hold 132 MB PSS and ~105 MB private dirty. Natively,
 # every arm64 Darling daemon carries a 4.5-12 MB private-dirty floor. The x86_64 ones in the JIT reference carry 2-6 MB.
 # None of the jobs below is used by the iOS simulator at load. The Mach-service ones still start on demand from a lookup.
 #   ondemand: usernoted 6.6, locationd 6.5, launchservicesd 12.1, securityd 7.7, aslmanager 4.2, diskarbitrationd 4.6,
@@ -24,9 +24,10 @@ ONDEMAND="com.apple.usernoted com.apple.locationd com.apple.coreservices.launchs
 com.apple.aslmanager com.apple.diskarbitrationd com.apple.mediaremoted"
 OFF="org.darlinghq.eventmonitor com.darlinghq.settingsd org.darlinghq.kcm-hostsocket org.darlinghq.hostcerts"
 [ -d "$SRC" ] || { echo "no $SRC" >&2; exit 1; }
-if pgrep -f "darlingserver $PFX " >/dev/null; then
-	echo "the container of $PFX is up: shut it down first" >&2; exit 1
-fi
+for p in $(pgrep -x darlingserver); do   # its first argument is its prefix
+	mapfile -d '' -t a 2>/dev/null < "/proc/$p/cmdline" || continue
+	[ "${a[1]:-}" != "$PFX" ] || { echo "the container of $PFX is up: shut it down first" >&2; exit 1; }
+done
 mkdir -p "$DST"
 # launchd skips a job whose plist or a folder above it others can write (x86sim: umask 002 hosts never booted)
 chmod go-w "$PFX/System" "$PFX/System/Library" "$DST"

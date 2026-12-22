@@ -1,7 +1,8 @@
 # x86Sim: the committed guest binaries and what they are built from (tests/ci/guest_binaries.py). CI cannot rebuild
-# them (the Apple SDKs in sdks/ come from each developer's Xcode.xip), so it checks that a change keeps source and
-# binary together: a source change rebuilds every binary of its group (all platforms), a binary changes only with its
-# source (or with a note saying why: tests/ci/guest_binaries.py). Globs: * and [..] within one path component; {n} is
+# them (the Apple SDKs in sdks/ come from each developer's Xcode.xip), so the build scripts record in
+# guest-binaries.lock what they built each binary from, and CI compares that with the tree: a source change rebuilds
+# every binary of its group (all platforms), a binary changes only with its source (or with a note saying why:
+# tests/ci/guest_binaries.py). Globs: * and [..] within one path component; {n} is
 # a name, the same in a group's binaries and sources (one group per name); except lists names (globs) {n} does not take.
 # build is the command that makes the group (build/linux-env.sh's toolchain and sdks/, docs/LINUX-BUILD.md).
 
@@ -12,13 +13,15 @@ fixtures = ["tests/dev/fixtures/device/*"]
 name = "simshim"
 build = "build/mac-build-arm64-shims.sh simshim (X86SIM_PLATFORM=ios|tvos|watchos|xros)"
 binaries = ["host/simshim/arm64*/compat/libsimshim.dylib"]
-sources = ["host/simshim/compat/*.[ch]", "host/simshim/diag/oslogdiag.m", "host/simshim/diag/diagpath.h"]
+sources = ["host/simshim/compat/*.[chm]", "host/simshim/diag/oslogdiag.m", "host/simshim/diag/diagpath.h",
+  "host/metalhostd/vkmtl_ibcarry.h", "host/metalhostd/vkmtl_sparse_carrier.h", "host/metalhostd/vkmtl_sparse_shim.h",
+  "linux/arm64jit/third_party/lzfse/*.[ch]"]
 
 [[group]]
 name = "simshim-diag-{n}"
 build = "build/mac-build-diag.sh {n}"
 binaries = ["host/simshim/diag/arm64/lib{n}.dylib"]
-sources = ["host/simshim/diag/{n}.[cm]"]
+sources = ["host/simshim/diag/{n}.[cm]", "host/simshim/diag/diagpath.h"]
 
 [[group]]
 name = "simax"
@@ -84,7 +87,9 @@ sources = ["host/indigohid/hinge.m", "host/indigohid/hinge.h"]
 name = "metalhostd"
 build = "build/mac-build-arm64-shims.sh metalhostd (each X86SIM_PLATFORM)"
 binaries = ["host/metalhostd/arm64*/metalhostd"]
-sources = ["host/metalhostd/metalhostd.m", "host/metalhostd/vkmtl.m", "host/metalhostd/vkmtl_*.h"]
+sources = ["host/metalhostd/metalhostd.m", "host/metalhostd/vkmtl.m", "host/metalhostd/vkmtl_*.h",
+  "host/simshim/compat/simshim_meshstream.h", "host/simshim/compat/simshim_tilestream.h",
+  "host/simshim/compat/simshim_features.h", "host/simshim/compat/simshim_icbwire.h"]
 
 [[group]]
 name = "{n}"
@@ -114,15 +119,18 @@ sources = ["host/coremlc/coremlc.m"]
 
 [[group]]
 name = "simhost"
-build = "build/mac-build-simhost.sh"
-binaries = ["host/simhost/simhost"]
+# macOS executables (Darling's host side): simhost is x86_64 for the JIT, simhost-arm64 is for native arm64 hosts
+build = "build/mac-build-simhost.sh (SIMHOST_ARCH=x86_64 and SIMHOST_ARCH=arm64)"
+binaries = ["host/simhost/simhost", "host/simhost/simhost-arm64"]
 sources = ["host/simhost/simhost.c"]
 
 [[group]]
 name = "mtlprobe"
 build = "build/mac-build-arm64-shims.sh mtlprobe (each X86SIM_PLATFORM)"
 binaries = ["tests/metal/arm64*/mtlprobe"]
-sources = ["tests/metal/mtlprobe.m", "tests/metal/shaders/probe_metallib.h", "tests/metal/shaders/probe_source.h"]
+sources = ["tests/metal/mtlprobe.m", "tests/metal/shaders/probe_metallib.h", "tests/metal/shaders/probe_source.h",
+  "host/simshim/compat/simshim_userapp.h", "host/simshim/compat/simshim_features.h", "host/simshim/compat/simshim_respond.h",
+  "host/metalhostd/vkmtl_proto.h"]
 
 [[group]]
 name = "icstress"
@@ -148,4 +156,11 @@ name = "tests-arm64-{n}"
 build = "build/mac-build-arm64-tests.sh tests/arm64 <out>, or the command in tests/arm64/{n}.c's header"
 binaries = ["tests/arm64/{n}.sim", "tests/arm64/{n}.dylib"]
 sources = ["tests/arm64/{n}.c", "tests/arm64/{n}.m", "tests/arm64/{n}.swift"]
-except = ["icstress*", "objcswift", "bench"]
+except = ["icstress*", "objcswift", "bench", "ideagent-attachments"]
+
+[[group]]
+name = "ideagent-attachments"
+# host/ideagent's own source, included by the test
+build = "build/mac-build-arm64-tests.sh tests/arm64 <out>"
+binaries = ["tests/arm64/ideagent-attachments.sim"]
+sources = ["tests/arm64/ideagent-attachments.m", "host/ideagent/ideagent.m"]

@@ -119,6 +119,7 @@ pub const TOOLS: &[Tool] = &[
     Tool { name: "mapc", places: &[Place::SdkPlatforms], run: super::mapc::run },
     Tool { name: "metal", places: &[Place::SdkDeveloper, Place::SdkPlatforms], run: super::shims::metal },
     Tool { name: "metallib", places: &[Place::SdkDeveloper, Place::SdkPlatforms], run: super::shims::metallib },
+    Tool { name: "applegpu-nt", places: &[], run: |a| super::setup::metal::run("applegpu-nt", &a) },
     Tool { name: "coremlc", places: &[Place::SdkPlatforms], run: super::coremlc::run },
     // /usr/bin/what for swbuild (bound there by swbuild-events: Swift Build reads coremlc's version with it)
     Tool { name: "what", places: &[], run: super::what::run },

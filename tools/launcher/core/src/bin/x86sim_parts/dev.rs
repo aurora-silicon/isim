@@ -20,9 +20,10 @@ Toolchain (Swift, xtool, the iOS SDK; nothing needs root)
                        with the Apple Account sign-in, then the SDK from it: x86sim account download-xcode),
                        cocoapods (a pinned user-local Ruby and CocoaPods for React
                        Native / Expo apps and Flutter plugins with a Podfile, about 70 MB), swiftbuild (Apple's Swift
-                       Build for Xcode projects and xcodebuild, about 220 MB), metal [BUILD] (Apple's Metal shader
+                       Build for Xcode projects and xcodebuild, about 220 MB), metal [BUILD] [--native] (Apple's Metal shader
                        compiler and metallib linker for .metal shaders, run under Darling: about 840 MB from Apple, no
-                       Apple ID, resumed when interrupted; BUILD: an Apple build id, default 27B47), carthage (Carthage
+                       Apple ID, resumed when interrupted; BUILD: an Apple build id, default 27B47. Add --native
+                       for x86sim tool applegpu-nt), carthage (Carthage
                        built here from source, for apps with a Cartfile), xcodegen (XcodeGen, for a project.yml), tuist (Tuist's
                        ProjectDescription for Linux, for a Tuist Project.swift; needs xcodegen), rust (the iOS targets
                        for rustup), dotnet (.NET for iOS: its own SDK, the iOS workload, about 1.5 GB), flutter
@@ -163,6 +164,13 @@ struct Setup {
     step: String,
     /// xcode: the Xcode version; metal: the Metal toolchain's build
     version: Option<String>,
+    /// Also install the Metal native GPU translator (metal only).
+    #[arg(long)]
+    native: bool,
+    /// metal: the toolchain slice to keep (default: the one Darling runs on this host). Another host's slice goes to
+    /// metal/<arch>/ (an arm64 compiler for the Macs, made on an x86_64 build host).
+    #[arg(long, value_parser = ["arm64", "x86_64"])]
+    arch: Option<String>,
     #[arg(long, value_parser = ["full", "no-xcode"])]
     mode: Option<String>,
     #[arg(long)]
@@ -408,6 +416,8 @@ fn opts(r: Run) -> dev::RunOpts {
 
 fn setup(o: Setup, raw: &[String]) -> anyhow::Result<i32> {
     let kind = o.step.as_str();
+    anyhow::ensure!(!o.native || kind == "metal", "--native requires setup metal");
+    anyhow::ensure!(o.arch.is_none() || kind == "metal", "--arch requires setup metal");
     if o.bg {
         // the same command line in the background, without --bg and the step
         let rest: Vec<String> = raw[1..].iter().filter(|a| *a != "--bg" && *a != kind).cloned().collect();
@@ -478,7 +488,7 @@ fn setup(o: Setup, raw: &[String]) -> anyhow::Result<i32> {
         "lldb" => dev::setup_lldb(&mut say)?,
         "cocoapods" => setup::pods::install(&mut say)?,
         "swiftbuild" => setup::swiftbuild::install(&mut say)?,
-        "metal" => setup::metal::install(o.version.as_deref(), &mut say)?,
+        "metal" => setup::metal::install(o.version.as_deref(), o.native, o.arch.as_deref(), &mut say)?,
         "rust" => setup::rust::install(&mut say)?,
         "sdks" => {
             let s = setup::sdks::Opts { platform: o.platform, runtime: o.runtime, mac_sdk: o.mac_sdk, out: o.out, force: o.force, list: o.list, catalog: o.catalog };
@@ -511,6 +521,10 @@ mod tests {
             assert_eq!(x86sim_core::exit::code(&e), code, "{}", a.join(" "));
         }
         assert!(matches!(parse(&["setup"]), Ok(Cmd::Setup(Setup { ref step, .. })) if step == "all"));
+        assert!(matches!(parse(&["setup", "metal"]), Ok(Cmd::Setup(Setup { native: false, .. }))));
+        assert!(matches!(parse(&["setup", "metal", "--native", "27B47"]), Ok(Cmd::Setup(Setup { native: true, version: Some(ref b), .. })) if b == "27B47"));
+        assert!(matches!(parse(&["setup", "metal", "--native", "--arch", "arm64"]), Ok(Cmd::Setup(Setup { native: true, arch: Some(ref a), .. })) if a == "arm64"));
+        assert!(matches!(parse(&["setup", "metal", "--arch", "ppc"]), Err(e) if x86sim_core::exit::code(&e) == 2));
         assert!(matches!(parse(&["setup", "--ipsw", "--mode", "no-xcode"]), Ok(Cmd::Setup(Setup { ipsw: Some(ref i), .. })) if i == "auto"));
         assert!(matches!(parse(&["setup", "sdk", "--xcode-app", "/tmp/Xcode.app"]), Ok(Cmd::Setup(Setup { xcode_app: Some(ref a), xip: None, .. })) if a == Path::new("/tmp/Xcode.app")));
         assert!(matches!(parse(&["setup", "sdk", "--xip", "/tmp/Xcode.xip", "--xcode-app", "/tmp/Xcode.app"]), Err(e) if x86sim_core::exit::code(&e) == 2));

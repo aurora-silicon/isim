@@ -1,0 +1,16 @@
+Upstream mismatch fixed: the view made a Depth32Float_Stencil8 depth/stencil attachment while the mesh
+pipelines use Depth16Unorm and no stencil, which is invalid Metal. The view now uses Depth16Unorm.
+
+diff -ruN a/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp b/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp
+--- a/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp
++++ b/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp
+@@ -231,7 +231,8 @@
+ {
+     degree = 0.0f;
+     _pDevice = view.device()->retain();
+-    view.setDepthStencilPixelFormat(MTL::PixelFormatDepth32Float_Stencil8);
++    // The mesh pipelines use a Depth16Unorm depth attachment and no stencil: the view's must match.
++    view.setDepthStencilPixelFormat(MTL::PixelFormatDepth16Unorm);
+     if (_useMultisampleAntialiasing)
+         view.setSampleCount(4);
+ 

@@ -2,9 +2,11 @@
 # arm64 iOS-simulator builds of the shims loaded into simulator processes (they call
 # the guest's frameworks, so they must be guest code): simshim, SimFramebuffer (simfb), the host side of SimulatorHID (indigohid),
 # x86Sim's own SimulatorHID (simhid),
-# metalhostd (+vkmtl), iosurfaced, mtlprobe, openurl, simbridge, netconfig, fpsim2host, nisimhost, bluetoothsim, fseventsd, mmhost, pairsimhost. Output under host/<name>/arm64/ (mksimdevice picks
+# swiftmetal (Swift's Metal overlay, the part the runtime's lacks: libswiftMetal_x86sim.dylib), metalfx (MetalFX.framework,
+# which the runtime has none of),
+# metalhostd (+vkmtl), iosurfaced, mtlprobe, spawnprobe (tools/native/lean/arm64), openurl, simbridge, netconfig, fpsim2host, nisimhost, bluetoothsim, fseventsd, mmhost, pairsimhost. Output under host/<name>/arm64/ (mksimdevice picks
 # them up).
-# Usage: build/mac-build-arm64-shims.sh [simshim simax simnet simmotion simcam simbg simaudio simfb indigohid simhid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost bluetoothsim fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc simbridge]
+# Usage: build/mac-build-arm64-shims.sh [simshim swiftmetal metalfx simax simnet simmotion simcam simbg simaudio simfb indigohid simhid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost bluetoothsim fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc simbridge]
 # Platforms 1: X86SIM_PLATFORM=tvos|watchos builds the same for the tvOS / watchOS simulator (dyld_sim takes only
 # Mach-Os of its own platform) into host/<name>/arm64-tvos|arm64-watchos (default ios: host/<name>/arm64).
 set -e
@@ -18,8 +20,9 @@ xros) SIMSDK=xrsimulator; T="-target arm64-apple-xros1.0-simulator"; SUF=-xros ;
 *) echo "X86SIM_PLATFORM: ios, tvos, watchos or xros" >&2; exit 1 ;;
 esac
 W=$(mktemp -d "$X86SIM_SCRATCH/macbuild.XXXXXX"); trap 'rm -rf "$W"' EXIT
-# one run at a time: the build dirs below are fixed (#495)
-exec 9>"$X86SIM_SCRATCH/macbuild.lock"; flock 9
+# one run at a time: the build dirs below are fixed /tmp paths (#495), shared by every checkout and scratch dir on
+# this machine, so the lock is beside them (one under $X86SIM_SCRATCH let two checkouts build into one dir at once)
+exec 9>/tmp/x86sim-macbuild.lock; flock 9
 CC="xcrun -sdk $SIMSDK clang $T"
 # build <dir> <dest> <commands>: stdin (a tar of the sources) is unpacked into /tmp/<dir> by mac() (build/linux-env.sh:
 # here, in a fresh sh), <commands> make the file named like <dest> there, and it comes
@@ -40,11 +43,43 @@ build_exe() { build "$@" && chmod +x "$2"; }
 what=${*:-simshim simfb indigohid}
 for w in $what; do case $w in
 simshim)
-	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c simshim_haptics.c simshim_arkit.c simshim_ringtone.c simshim_nfc.c simshim_real.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h |
+	# MTLIO's LZFSE: Apple's open-source reference lzfse (BSD-3-Clause, its LICENSE beside it), the arm64jit copy
+	LZFSE="lzfse_decode lzfse_decode_base lzfse_encode lzfse_encode_base lzfse_fse lzvn_decode_base lzvn_encode_base"
+	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c simshim_haptics.c simshim_arkit.c simshim_ringtone.c simshim_nfc.c simshim_touchtrace.c simshim_residency.c simshim_respond.c simshim_respond.h simshim_sizes.c simshim_mtl4.m simshim_mtl4_types.m simshim_mtl4_archive.c simshim_mtl4_archive.h simshim_link.m simshim_carry.m simshim_blit.m simshim_present.m simshim_present.h simshim_coverage.m simshim_coverage.h simshim_tile.m simshim_tilestream.h simshim_mesh.m simshim_meshstream.h simshim_meshcc.h simshim_a64.h simshim_real.h simshim_userapp.h simshim_features.h simshim_etc.h simshim_icb.m simshim_icbwire.h simshim_mtlio.m simshim_mtlio_codec.c simshim_mtlio_codec.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h -C "$X/linux/arm64jit/third_party" lzfse -C "$X/host/metalhostd" vkmtl_ibcarry.h vkmtl_sparse_carrier.h vkmtl_sparse_shim.h |
 	build a64sh "$X/host/simshim/arm64$SUF/compat/libsimshim.dylib" "
+		$CC -O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations -fno-objc-arc -c -o tile.o simshim_tile.m &&
 		cc() { $CC -O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations \"\$@\"; } &&
-		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -o haptics.o simshim_haptics.c && cc -c -o arkit.o simshim_arkit.c && cc -c -o ringtone.o simshim_ringtone.c && cc -c -o nfc.o simshim_nfc.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
-		cc -dynamiclib -framework IOKit -framework CoreFoundation -lobjc -lsqlite3 -Wl,-U,_BSPathExistsOnSystemPartition -o libsimshim.dylib simshim.o simshim_net.o oslog.o abort.o xct.o haptics.o arkit.o ringtone.o nfc.o" ;;
+		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -o haptics.o simshim_haptics.c && cc -c -o arkit.o simshim_arkit.c && cc -c -o ringtone.o simshim_ringtone.c && cc -c -o nfc.o simshim_nfc.c && cc -c -o touchtrace.o simshim_touchtrace.c && cc -c -o residency.o simshim_residency.c && cc -c -o respond.o simshim_respond.c && cc -c -o sizes.o simshim_sizes.c && cc -c -o mtl4archive.o simshim_mtl4_archive.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
+		cc -fobjc-arc -c -o mtl4types.o simshim_mtl4_types.m && cc -fobjc-arc -Wno-objc-protocol-property-synthesis -c -o mtl4.o simshim_mtl4.m && cc -fobjc-arc -c -o present.o simshim_present.m && cc -fobjc-arc -c -o coverage.o simshim_coverage.m && cc -fno-objc-arc -c -o mesh.o simshim_mesh.m && cc -fno-objc-arc -c -o icb.o simshim_icb.m &&
+		cc -fobjc-arc -c -o mtlio.o simshim_mtlio.m && cc -fvisibility=hidden -c -o mtlio_codec.o simshim_mtlio_codec.c &&
+		cc -fobjc-arc -Wno-objc-protocol-property-synthesis -c -o link.o simshim_link.m &&
+		cc -fobjc-arc -c -o carry.o simshim_carry.m &&
+		cc -fno-objc-arc -c -o blit.o simshim_blit.m &&
+		$(for f in $LZFSE; do printf 'cc -fvisibility=hidden -DLZFSE_API= -w -c -o %s.o lzfse/%s.c && ' $f $f; done)
+		cc -dynamiclib -framework IOKit -framework CoreFoundation -lobjc -lsqlite3 -Wl,-U,_BSPathExistsOnSystemPartition \
+			tile.o \
+			-Wl,-U,'_OBJC_CLASS_\$_MTLAccelerationStructureDescriptor' -Wl,-U,'_OBJC_METACLASS_\$_MTLAccelerationStructureDescriptor' \
+			-Wl,-U,'_OBJC_CLASS_\$_MTLType' -Wl,-U,'_OBJC_METACLASS_\$_MTLType' \
+			-o libsimshim.dylib simshim.o simshim_net.o oslog.o abort.o xct.o haptics.o arkit.o ringtone.o nfc.o touchtrace.o residency.o respond.o sizes.o mtl4archive.o mtl4types.o mtl4.o present.o coverage.o mesh.o icb.o mtlio.o mtlio_codec.o link.o carry.o blit.o \
+			$(printf '%s.o ' $LZFSE)" ;;
+swiftmetal)
+	# the part of Swift's Metal overlay a device SDK's libswiftMetal has and the runtime's lacks (the MTL4 / MTLTensor
+	# functions and a few more), for apps the launcher converts: host/simshim/swiftmetal/build.sh, Swift built with the
+	# swift.org toolchain against Xcode's iPhoneOS.sdk (its MTL4 headers) and linked against its iPhoneSimulator.sdk
+	# (XCODE_DEVELOPER, default xtool's darwin.xtoolsdk; swiftc on PATH or ISIM_TC/env.sh). It re-exports the runtime's
+	# /usr/lib/swift/libswiftMetal.dylib; install name @rpath/libswiftMetal_x86sim.dylib (tests/metal/native/mtl4.md
+	# "Swift overlay"). iOS only; not committed (a build product)
+	[ -z "$SUF" ] || { echo "swiftmetal: iOS only" >&2; exit 1; }
+	"$X/host/simshim/swiftmetal/build.sh" "$W/libswiftMetal_x86sim.dylib"
+	mkdir -p "$X/host/simshim/arm64/compat" && mv "$W/libswiftMetal_x86sim.dylib" "$X/host/simshim/arm64/compat/" ;;
+metalfx)
+	# MetalFX.framework (the runtime has no MetalFX) for apps the launcher converts: host/metalfx/build.sh, our own
+	# Objective-C and MSL compiled against Xcode's iPhoneOS.sdk (its MetalFX headers) and linked against its
+	# iPhoneSimulator.sdk (XCODE_DEVELOPER, default xtool's darwin.xtoolsdk). Writes host/metalfx/arm64/MetalFX.framework
+	# (install name @rpath/MetalFX.framework/MetalFX) and MetalFX.tbd (host/metalfx/README.md). iOS only; not committed
+	# (a build product)
+	[ -z "$SUF" ] || { echo "metalfx: iOS only" >&2; exit 1; }
+	"$X/host/metalfx/build.sh" "$X/host/metalfx/arm64" ;;
 simnet)
 	# network capture for agents (net_capture / net_log / net_mock): libsimshim dlopens it only into third-party apps
 	# whose capture is on (docs/protocols/NET.md)
@@ -87,29 +122,52 @@ simaudio)
 		-O2 -Wall -Wno-unused-function -dynamiclib -framework CoreFoundation -Wl,-flat_namespace -Wl,-undefined,dynamic_lookup \
 		-o libsimaudio.dylib simaudio.c" ;;
 simfb)
-	tar cf - -C "$X/host/simfb" simfb.c | build a64fb "$X/host/simfb/arm64$SUF/SimFramebuffer.framework/SimFramebuffer" "$CC \
+	# Xcode's WatchSimulator.sdk has no IOSurface (private on watchOS): the iOS simulator SDK's headers and its .tbd with
+	# the targets changed, as for simhid's IOKit below
+	fw=
+	if [ "${X86SIM_PLATFORM:-ios}" = watchos ] && [ ! -d "$(xcrun -sdk $SIMSDK --show-sdk-path)/System/Library/Frameworks/IOSurface.framework" ]; then
+		mkdir -p "$W/fw/IOSurface.framework"
+		ios=${SDK_IOS:-$X/sdks/iPhoneSimulator.sdk}/System/Library/Frameworks/IOSurface.framework
+		cp -rL "$ios/Headers" "$W/fw/IOSurface.framework/"
+		sed 's/arm64-ios-simulator/arm64-watchos-simulator/g; s/x86_64-ios-simulator/x86_64-watchos-simulator/g' \
+			"$ios/IOSurface.tbd" > "$W/fw/IOSurface.framework/IOSurface.tbd"
+		fw="-F $W/fw"
+	fi
+	tar cf - -C "$X/host/simfb" simfb.c simfb_hold.h | build a64fb "$X/host/simfb/arm64$SUF/SimFramebuffer.framework/SimFramebuffer" "$CC $fw \
 		-DWIDTH0=1206 -DHEIGHT0=2622 -O1 -Wall -Wno-unused-parameter -fvisibility=hidden -dynamiclib \
 		-install_name /System/Library/PrivateFrameworks/SimFramebuffer.framework/SimFramebuffer -framework CoreFoundation \
 		-framework CoreGraphics -framework IOSurface -lobjc -o SimFramebuffer simfb.c" ;;
 metalhostd)
 	# arm64 sim target. Runs under the A64 JIT; talks to native mtlvk.
-	tar cf - -C "$X/host/metalhostd" vkmtl.m vkmtl_proto.h vkmtl_reach.h metalhostd.m | build_exe a64mtl "$X/host/metalhostd/arm64$SUF/metalhostd" "$CC \
-		-O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new \
-		-fno-objc-arc -framework Foundation -framework Metal -framework IOSurface -lobjc -o metalhostd metalhostd.m vkmtl.m" ;;
+	# Each object under a fixed name: one clang call for both sources names its objects at random, and their paths
+	# reach the debug map and the UUID, so no two builds were the same.
+	tar cf - -C "$X/host/metalhostd" vkmtl.m vkmtl_proto.h vkmtl_reach.h vkmtl_link.h vkmtl_ibcarry.h vkmtl_sparse_carrier.h vkmtl_sparse_shim.h metalhostd.m -C "$X/host/simshim/compat" simshim_icbwire.h simshim_meshstream.h simshim_tilestream.h simshim_features.h | build_exe a64mtl "$X/host/metalhostd/arm64$SUF/metalhostd" "\
+		$CC -O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new -fno-objc-arc -c -o metalhostd.o metalhostd.m && \
+		$CC -O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new -fno-objc-arc -c -o vkmtl.o vkmtl.m && \
+		$CC -framework Foundation -framework Metal -framework IOSurface -lobjc -o metalhostd metalhostd.o vkmtl.o" ;;
 iosurfaced)
 	# Foundation + IOKit (IOCFSerialize), not IOSurface.framework.
 	tar cf - -C "$X/host/iosurfaced" iosurfaced.m | build_exe a64ios "$X/host/iosurfaced/arm64$SUF/iosurfaced" "$CC \
 		-O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new \
 		-fno-objc-arc -framework Foundation -framework IOKit -lobjc -o iosurfaced iosurfaced.m" ;;
 mtlprobe)
-	tar cf - -C "$X/tests/metal" mtlprobe.m shaders/probe_metallib.h shaders/probe_source.h |
+	tar cf - -C "$X/tests/metal" mtlprobe.m shaders/probe_metallib.h shaders/probe_source.h -C "$X/host/simshim/compat" simshim_userapp.h simshim_features.h simshim_respond.h \
+		-C "$X/host/metalhostd" vkmtl_proto.h |
+	# compile, then link: a one-step clang -o names a random temporary object in the debug map, so no two builds matched
 	build_exe a64probe "$X/tests/metal/arm64$SUF/mtlprobe" "$CC -O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new \
-		-fobjc-arc -framework Foundation -framework Metal -framework IOSurface -o mtlprobe mtlprobe.m" ;;
+		-fobjc-arc -c -o mtlprobe.o mtlprobe.m && $CC -fobjc-arc -framework Foundation -framework Metal -framework IOSurface -o mtlprobe mtlprobe.o" ;;
+spawnprobe)
+	# tools/native/lean/spawnprof.py's probe: libSystem only, and with Foundation (-DPROBE_OBJC)
+	tar cf - -C "$X/tools/native/lean" spawnprobe.c | build_exe a64spawnprobe "$X/tools/native/lean/arm64$SUF/spawnprobe" \
+		"$CC -O1 -Wall -o spawnprobe spawnprobe.c"
+	tar cf - -C "$X/tools/native/lean" spawnprobe.c | build_exe a64spawnprobeo "$X/tools/native/lean/arm64$SUF/spawnprobe-objc" \
+		"cp spawnprobe.c spawnprobe.m && $CC -O1 -Wall -DPROBE_OBJC -fobjc-arc -framework Foundation -o spawnprobe-objc spawnprobe.m" ;;
 openurl)
 	# arm64 sim target. Linux inotify via svc #0xfffe.
-	tar cf - -C "$X/host/openurl" openurl.m devctl.m bridge.m own.m openurl.entitlements | build_exe a64openurl "$X/host/openurl/arm64$SUF/openurl" "$CC \
-		-O1 -g -Wall -Wno-deprecated-declarations \
-		-fobjc-arc -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,openurl.entitlements -o openurl openurl.m" ;;
+	# compile, then link, as indigohid
+	tar cf - -C "$X/host/openurl" openurl.m devctl.m bridge.m own.m openurl.entitlements | build_exe a64openurl "$X/host/openurl/arm64$SUF/openurl" "\
+		$CC -O1 -g -Wall -Wno-deprecated-declarations -fobjc-arc -c -o openurl.o openurl.m && \
+		$CC -fobjc-arc -framework Foundation -Wl,-sectcreate,__TEXT,__entitlements,openurl.entitlements -o openurl openurl.o" ;;
 simbridge)
 	# x86Sim's stand-in for Apple's CoreSimulatorBridge (X86SIM_BRIDGE=standin: the com.apple.CoreSimulator.bridge job,
 	# answering host_support; docs/protocols/BRIDGE.md). Frameworks by name at run time: one source for every platform.
@@ -142,8 +200,9 @@ bluetoothsim)
 		-O1 -g -Wall -Wno-deprecated-declarations -fobjc-arc -framework Foundation -o bluetoothsim bluetoothsim.m" ;;
 fseventsd)
 	# the Mac fseventsd stand-in (job com.x86sim.fseventsd, com.apple.FSEvents, started at the first lookup)
-	tar cf - -C "$X/host/fseventsd" fseventsd.c | build_exe a64fsed "$X/host/fseventsd/arm64$SUF/fseventsd" "$CC \
-		-O1 -g -Wall -o fseventsd fseventsd.c" ;;
+	# compile, then link, as indigohid
+	tar cf - -C "$X/host/fseventsd" fseventsd.c | build_exe a64fsed "$X/host/fseventsd/arm64$SUF/fseventsd" "\
+		$CC -O1 -g -Wall -c -o fseventsd.o fseventsd.c && $CC -o fseventsd fseventsd.o" ;;
 mmhost)
 	# the FoundationModels host-service stand-in (job com.x86sim.mmhost, com.apple.modelmanager.simulator, only with
 	# X86SIM_FM_RELAY; relays to a Mac through x86sim ctl fmrelay)
@@ -173,8 +232,10 @@ indigohid)
 	# the host side of backboardd's SimulatorHID, Apple's or x86Sim's own (job com.x86sim.indigohid, MachServices
 	# IndigoHIDRegistrationPort): x86Sim's input (simhid.sock) as the Indigo messages Xcode's SimulatorKit sends
 	# (docs/protocols/SIMHID.md)
-	tar cf - -C "$X/host/indigohid" indigohid.c indigo.h wheel.h indigohid.entitlements | build_exe a64ind "$X/host/indigohid/arm64$SUF/indigohid" "$CC \
-		-O1 -g -Wall -framework CoreFoundation -Wl,-sectcreate,__TEXT,__entitlements,indigohid.entitlements -o indigohid indigohid.c"
+	# compile, then link: a one-step clang -o names a random temporary object in the debug map, so no two builds matched
+	tar cf - -C "$X/host/indigohid" indigohid.c indigo.h wheel.h indigohid.entitlements | build_exe a64ind "$X/host/indigohid/arm64$SUF/indigohid" "\
+		$CC -O1 -g -Wall -c -o indigohid.o indigohid.c && \
+		$CC -framework CoreFoundation -Wl,-sectcreate,__TEXT,__entitlements,indigohid.entitlements -o indigohid indigohid.o"
 	# the iPhone Duo's hinge (iOS only): a bundle that runs Apple's SimulatorHID and adds the hinge services
 	if [ "${X86SIM_PLATFORM:-ios}" = ios ]; then
 		tar cf - -C "$X/host/indigohid" hinge.m hinge.h | build a64hinge "$X/host/indigohid/arm64/X86SimHinge.framework/X86SimHinge" "$CC \
@@ -222,6 +283,8 @@ coremlc)
 	mkdir -p "$D" && mv "$W/coremlc" "$W/coremlc.src" "$D/" ;;
 *) echo "unknown target: $w" >&2; exit 1 ;;
 esac; done
+# what they were built from, for CI (tests/ci/guest-binaries.lock: commit it with the binaries)
+python3 "$X/tests/ci/guest_binaries.py" --built mac-build-arm64-shims.sh "${X86SIM_PLATFORM:-ios}" $what
 file "$X"/host/sim*/arm64$SUF/*/* "$X"/host/sim*/arm64$SUF/*/*/* \
 	"$X"/host/metalhostd/arm64$SUF/metalhostd "$X"/host/iosurfaced/arm64$SUF/iosurfaced \
 	"$X"/tests/metal/arm64$SUF/mtlprobe "$X"/host/openurl/arm64$SUF/openurl "$X"/host/netconfig/arm64$SUF/netconfig "$X"/host/fpsim2host/arm64$SUF/fpsim2host 2>/dev/null | grep -i mach || true

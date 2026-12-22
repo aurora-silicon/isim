@@ -2,6 +2,7 @@
 """Device generator for native isim (a port of the launcher's mksimdevice.rs make()/prepare_data/runtime_job).
 
 usage: mkdev.py [--runtime RUNTIMEROOT] [--repo ISIM_ROOT] <devdir> [tiny|min|slim|sb|sbp|dev|lean|job,job,...]
+       mkdev.py --icons RENDER_ID <devdir>   (keep the icon store only if RENDER_ID drew it; build.sh boot)
 
 Writes <devdir>/{LaunchDaemons,capabilities.plist,sim.env,boot.sh,direct.sh} and <devdir>/data/:
   - LaunchDaemons: the runtime's plists for the chosen jobs (per-job logs in data/var/log), plus isim's own jobs
@@ -15,7 +16,7 @@ simhost from host/simhost/simhost-arm64. Every path handed to Darling is the hos
 Environment: ISIM_RT (default runtime root), ISIM_METAL=all|<proc,...> (Metal through metalhostd -> mtlvk;
 unset: software CoreAnimation), ISIM_MTLVK_SOCKET, ISIM_IOSURFACE=0 / ISIM_HID=0 / ISIM_INSERT=0 to leave those out,
 ISIM_SIMENV_<NAME>=<value> to add or override a sim env entry, LOGIPC=1 for launchd_sim IPC logging,
-ISIM_PARK=<substr,...> executables simshim parks before their initializers (default Spotlight.app; empty: none),
+ISIM_PARK=<substr,...> executables simshim parks before their initializers (default: none),
 ISIM_MTLC_IDLE=<s> seconds an idle MTLCompilerService lives before it exits (simshim; unset: 30, 0: never).
 
 Lean (docs/native/LEAN.md):
@@ -26,14 +27,15 @@ Lean (docs/native/LEAN.md):
     LaunchEvents (ISIM_LAUNCHEVENTS=lean, the lean set's default; ISIM_LAUNCHEVENTS_KEEP=job,... keeps them).
   ISIM_QUIET=1: no OS_ACTIVITY_DT_MODE (os_log stays in the firehose buffers instead of being formatted onto every
     job's stderr) and no launchd lifecycle/flat-file log; jobs in ISIM_LOGJOBS (default backboardd, whose "Dismissing
-    boot logo" line build.sh home waits for) keep DT mode.
+    boot logo" line build.sh home waits for) keep DT mode. ISIM_QUIET=2: also os_log off in every other process
+    (OS_ACTIVITY_MODE=disable: no firehose writes, so logd and diagnosticd have nothing to drain).
   ISIM_MALLOC=K=V,...: malloc env for every daemon but SpringBoard and backboardd (e.g. MallocSpaceEfficient=1,
     MallocNanoZone=0, MallocMaxMagazines=1: knobs of the 27.3 runtime's libmalloc). A/B with measure before keeping.
   ISIM_SCALE=2: an 804x1748 @2x main screen instead of 1206x2622 @3x (0.44x the pixels in every CA backing store,
     the simfb ring and the poster snapshot). Experimental.
   ISIM_A11Y_LEAN=1: Reduce Motion + Reduce Transparency (no blur backdrops or zoom animations; changes the look).
 """
-import argparse, json, os, plistlib, shutil, hashlib
+import argparse, glob, json, math, os, plistlib, shutil, hashlib
 
 HOSTPFX = "/Volumes/SystemRoot"
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -51,10 +53,12 @@ TINY = ["cfprefsd.xpc.daemon", "cfprefsd.xpc.daemon.system", "notifyd", "syslogd
 UI_SLIM = ["backboardd", "SpringBoard", "TextInput.kbd", "FileCoordination", "InputUI", "assistantd", "campo",
            "corespeechd", "sleepd", "eligibilityd"]
 SB = ["backboardd", "SpringBoard", "sleepd", "FileCoordination", "TextInput.kbd", "InputUI"]
-# On-demand app-backing daemons (MachServices, LaunchEvents stripped in lean): 0 boot/idle cost until opened
+# Keep Mach services available for apps and Today View. In lean, launchd starts them on request.
 APP_ONDEMAND = ["assetsd", "WebBookmarks.webbookmarksd", "accountsd", "financed", "passd", "calaccessd", "contactsd",
                 "healthd", "healthappd", "identityservicesd", "medialibraryd", "locationd", "geod", "Maps.mapssyncd",
-                "FileProvider", "DesktopServicesHelper", "nanoregistryd", "navd"]
+                "FileProvider", "DesktopServicesHelper", "nanoregistryd", "navd",
+                "chronod", "weatherd", "newsd", "biomed", "siriactionsd",
+                "searchd", "corespotlightservice", "assistant_cdmd"]
 # dev: sbp + app install (installcoordinationd, on demand) + app-backing on-demand daemons + isim openurl host job
 DEV = SB + ["PosterBoard", "installcoordinationd"] + APP_ONDEMAND + ["com.x86sim.openurl"]
 EAGER = ["SpringBoard", "backboardd", "runningboardd", "configd_sim", "syslogd", "UserEventAgent-System",
@@ -69,8 +73,27 @@ MALLOC = dict(kv.split("=", 1) for kv in os.environ.get("ISIM_MALLOC", "").split
 SCALE = int(os.environ.get("ISIM_SCALE", "3"))
 
 
+QUIET2 = os.environ.get("ISIM_QUIET", "") not in ("", "0", "1")
+
+
 def dt_env(label):
-    return {} if QUIET and label not in LOGJOBS else {"OS_ACTIVITY_DT_MODE": "1"}
+    if QUIET and label not in LOGJOBS:
+        return {}
+    # ISIM_QUIET=2 turns os_log off everywhere (OS_ACTIVITY_MODE=disable in every process's environment); the
+    # ISIM_LOGJOBS keep it, formatted onto their stderr
+    return {"OS_ACTIVITY_DT_MODE": "1", "OS_ACTIVITY_MODE": "info"} if QUIET2 else {"OS_ACTIVITY_DT_MODE": "1"}
+
+
+def bootstrap_env(sim, child):
+    """launchd_sim's Bootstrap Child (set on every child, over its job's own environment) and ChildDefaults (only
+    where the job sets none: an app's container HOME wins, as CoreSimulator). ISIM_QUIET=2's OS_ACTIVITY_MODE=disable
+    is a default, so the ISIM_LOGJOBS' own OS_ACTIVITY_MODE=info (dt_env) wins and backboardd still writes the
+    "Dismissing boot logo" line build.sh home waits for."""
+    forced = {k: v for k, v in sim.items() if k not in ("HOME", "CFFIXED_USER_HOME", "TMPDIR", "OS_ACTIVITY_MODE")}
+    defaults = dict(child)
+    if QUIET2:
+        defaults["OS_ACTIVITY_MODE"] = "disable"
+    return forced, defaults
 
 
 def has_snapshot(data, w, h):
@@ -117,6 +140,46 @@ STABLE_DEV = "/opt/isim/dev"
 # Must end in .simruntime/Contents/Resources/RuntimeRoot: dyld_sim strips the root only when it matches that shape,
 # which CFBundle needs to find cache-only bundles (WebKit.framework in WebContent/Networking, accessibility bundles).
 STABLE_RT = "/opt/isim/iOS.simruntime/Contents/Resources/RuntimeRoot"
+# The icon store: iconservicesagent draws every app icon on the GPU once (RenderBox; its pipelines go to the
+# __METAL_CACHE__ inside the store) and keeps the bitmaps in the lsd icons system group container. The store outlives
+# boots, goldens and kits, so a store drawn by an older render stack keeps that stack's pixels on every later Home:
+# Neo's agxtest device kept a Safari icon drawn as a plain blue circle by an older stack, and every later kit showed
+# it in both modes. ICONS_STAMP names the render stack that drew the store (build.sh boot: a hash of the binaries it
+# runs, plus the mode); a store drawn by another stack, or with no stamp, goes before the boot.
+ICONS_STAMP = "var/isim/icons.render"
+ICONS_GLOB = "Containers/Shared/SystemGroup/*/Library/Caches/com.apple.IconsCache"
+
+
+def icons_fresh(data, rid):
+    """Keep data/'s icon store only if the render stack rid drew it (ICONS_STAMP); otherwise drop every store and stamp
+    rid, so the next boot draws every icon with that stack. The device must be stopped. Returns (kept, files dropped,
+    the stack that drew the dropped store or None)."""
+    stamp = os.path.join(data, ICONS_STAMP)
+    try:
+        with open(stamp) as f:
+            old = f.read().strip() or None
+    except OSError:
+        old = None
+    if old == rid:
+        return True, 0, old
+    n = 0
+    for d in sorted(glob.glob(os.path.join(data, ICONS_GLOB))):
+        n += sum(len(fs) for _, _, fs in os.walk(d))
+        shutil.rmtree(d)
+    os.makedirs(os.path.dirname(stamp), exist_ok=True)
+    with open(stamp + ".isim-new", "w") as f:
+        f.write(rid + "\n")
+    os.replace(stamp + ".isim-new", stamp)
+    return False, n, old
+
+
+def icd_library(js):
+    """The library a Vulkan ICD json names: as the loader resolves it, relative to the json when it has a slash."""
+    with open(js) as f:
+        p = json.load(f)["ICD"]["library_path"]
+    return p if os.path.isabs(p) or "/" not in p else os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(js)), p))
+
+
 GOLDEN_STRIP = ["var/log", "tmp", "var/run", "Library/Logs", "var/db/diagnostics", "var/db/uuidtext"]
 
 
@@ -131,7 +194,7 @@ def golden_key(jobs, rt):
         dt = hashlib.sha1(f.read()).hexdigest()
     metal = os.environ.get("ISIM_METAL", "")
     s = "|".join(["v2", build, dt, ",".join(sorted(jobs)), "" if metal == "0" else metal,
-                  os.environ.get("ISIM_PARK", "Spotlight.app"), os.environ.get("ISIM_STABLE", "1")])
+                  os.environ.get("ISIM_PARK", ""), os.environ.get("ISIM_STABLE", "1")])
     if SCALE != 3:   # the poster snapshot and every backing store are per screen size
         s += "|scale%d" % SCALE
     return build + "-" + hashlib.sha1(s.encode()).hexdigest()[:12]
@@ -163,6 +226,41 @@ def seed_from_golden(gold, data, udid):
     return meta
 
 
+def update_refresh(dev, hz):
+    """Update only the display configuration of a stopped native device."""
+    from pathlib import Path
+    import shlex
+    dev = Path(dev)
+    caps = dev / "capabilities.plist"
+    launch = dev / "data/var/run/launchd_bootstrap.plist"
+    config = plistlib.loads(caps.read_bytes())
+    boot = plistlib.loads(launch.read_bytes())
+    config["capabilities"]["displays"][0]["refreshRate"] = round(float(hz)) or 60
+    for key in ("Self", "Child"):
+        boot["Bootstrap"][key]["SIMFB_HZ"] = hz
+    # The generated env and launch scripts must match launchd's child environment.
+    env = dev / "sim.env"
+    lines = [s for s in env.read_text().splitlines() if not s.startswith("SIMFB_HZ=")]
+    value = "SIMFB_HZ=" + hz
+    changes = {caps: plistlib.dumps(config), launch: plistlib.dumps(boot)}
+    for name in ("boot.sh", "direct.sh"):
+        path = dev / name
+        header, sep, args = path.read_text().rpartition("\nexec ")
+        if not sep:
+            raise ValueError(f"missing exec in {path}")
+        cmd = [s for s in shlex.split(args) if not s.startswith("SIMFB_HZ=")]
+        cmd.insert(cmd.index("/usr/bin/env") + 1, value)
+        changes[path] = (header + sep + shlex.join(cmd) + "\n").encode()
+    # Write sim.env last. An interrupted update will be retried at the next boot.
+    changes[env] = ("\n".join(lines + [value]) + "\n").encode()
+    for path, content in changes.items():
+        if path.read_bytes() != content:
+            tmp = path.with_name(path.name + ".isim-new")
+            tmp.write_bytes(content)
+            shutil.copymode(path, tmp)
+            tmp.replace(path)
+
+
 def main():
     global RT, HOST, SIMHOST
     ap = argparse.ArgumentParser(description="make a native isim device")
@@ -172,9 +270,36 @@ def main():
                     "build.sh golden) instead of starting empty")
     ap.add_argument("--golden-key", action="store_true", help="print the golden key of the job set (given in place "
                     "of devdir) and the current settings, and exit")
-    ap.add_argument("devdir")
+    ap.add_argument("--refresh", action="store_true", help="apply ISIM_HZ to a stopped device")
+    ap.add_argument("--icd-library", metavar="ICD_JSON", help="print the library a Vulkan ICD json names and exit")
+    ap.add_argument("--icons", metavar="RENDER_ID", help="keep the stopped device's icon store only if the render stack "
+                    "RENDER_ID drew it, else drop it so the next boot draws every icon (build.sh boot does this)")
+    ap.add_argument("devdir", nargs="?")
     ap.add_argument("jobs", nargs="?", default="min")
     a = ap.parse_args()
+    hz = os.environ.get("ISIM_HZ")
+    if hz or a.refresh:
+        try:
+            rate = float(hz or "")
+        except ValueError:
+            ap.error("ISIM_HZ must be a number")
+        if not math.isfinite(rate) or not (rate == 0 or 1 <= rate <= 1000):
+            ap.error("ISIM_HZ must be 1–1000 Hz or 0 for immediate presentation")
+        hz = str(int(rate)) if rate.is_integer() else str(rate)
+    if a.refresh:
+        update_refresh(a.devdir, hz)
+        return
+    if a.icd_library:
+        print(icd_library(a.icd_library))
+        return
+    if not a.devdir:
+        ap.error("the following arguments are required: devdir")
+    if a.icons:
+        kept, n, old = icons_fresh(os.path.join(a.devdir, "data"), a.icons)
+        print("   icons: store drawn by %s, kept" % a.icons if kept else
+              "   icons: store drawn by %s, not %s: dropped %d files; this boot draws every icon"
+              % (old or "an unknown stack (no stamp)", a.icons, n))
+        return
     if a.golden_key:
         js = SETS.get(a.devdir) or a.devdir.split(",")
         print(golden_key([j if j.startswith("com.") else "com.apple." + j for j in js], a.runtime))
@@ -346,7 +471,7 @@ def main():
     with open(audio_settings, "wb") as f:
         plistlib.dump(dict({"sim_ringer_state": 1, "sim_volume": 0}, **uids), f)
     os.makedirs(os.path.join(data, "Media"), exist_ok=True)
-    # a widget-free home screen (x86sim prep::icon_state): no chronod / WidgetRenderer needed
+    # Keep the initial Home Screen simple. Today View still loads its widgets via chronod.
     sbd = os.path.join(data, "Library/SpringBoard")
     os.makedirs(sbd, exist_ok=True)
     if ui and not os.path.exists(os.path.join(sbd, "IconState.plist")):
@@ -372,14 +497,8 @@ def main():
         sd = caps["capabilities"]["ScreenDimensionsCapability"]
         sd.update({"main-screen-scale": SCALE, "main-screen-width": W, "main-screen-height": H})
         caps["capabilities"]["displays"][0].update({"scale": SCALE, "width": W, "height": H})
-    hz_env = os.environ.get("ISIM_HZ", "")
-    if hz_env:
-        try:
-            hz_val = int(round(float(hz_env)))
-            if hz_val > 0:
-                caps["capabilities"]["displays"][0]["refreshRate"] = hz_val
-        except ValueError:
-            pass
+    if hz:
+        caps["capabilities"]["displays"][0]["refreshRate"] = round(rate) or 60
     if os.environ.get("ISIM_A11Y_LEAN", "") not in ("", "0"):
         axp = os.path.join(data, "Library/Preferences/com.apple.Accessibility.plist")
         ax = {}
@@ -393,7 +512,7 @@ def main():
         plistlib.dump(caps, f)
 
     fw = rt + "/System/Library/Frameworks"
-    child = {"CFFIXED_USER_HOME": home, "HOME": home, "TMPDIR": home + "/tmp/",
+    child = {"CFFIXED_USER_HOME": home, "HOME": home, "TMPDIR": os.path.join(home, "tmp", ""),
              "DYLD_FALLBACK_FRAMEWORK_PATH": fw, "DYLD_FALLBACK_LIBRARY_PATH": rt + "/usr/lib"}
     insert = [dv(p) for p in [hostp("simshim/compat/libsimshim.dylib"), hostp("simaudio/libsimaudio.dylib")]
               if p and os.environ.get("ISIM_INSERT", "1") != "0"]
@@ -451,11 +570,11 @@ def main():
             sim["SIMFB_RING"] = dv(dev) + "/simfb.ring"
         sim["SIMFB_DMABUF_SOCK"] = dv(dev) + "/simfb.dmabuf.sock"
         sim["SIMFB_OUT"] = (dv(dev) + "/framebuffer.bgra") if os.environ.get("ISIM_FB_FILE", "") not in ("", "0") else "none"
-        if os.environ.get("ISIM_HZ"):
-            sim["SIMFB_HZ"] = os.environ["ISIM_HZ"]
+        if hz:
+            sim["SIMFB_HZ"] = hz
     if hid:
         sim["SIMULATOR_HID_SYSTEM_MANAGER"] = dv(hid)
-    # lean: park Spotlight.app before its initializers (simshim SIMULATOR_ISIM_PARK; ~190 MB PSS). ISIM_PARK= parks nothing.
+    # Park the wallpaper extension only after a usable snapshot exists.
     park = os.environ.get("ISIM_PARK", "")
     poster = os.environ.get("ISIM_POSTER", "")
     if ui and poster == "static" and has_snapshot(data, W, H):
@@ -469,17 +588,19 @@ def main():
     # lean: simshim makes an MTLCompilerService (one per Metal client) exit after 30 s idle; ISIM_MTLC_IDLE=0: never
     if os.environ.get("ISIM_MTLC_IDLE"):
         sim["SIMULATOR_ISIM_MTLC_IDLE"] = os.environ["ISIM_MTLC_IDLE"]
+    if QUIET2:
+        sim["OS_ACTIVITY_MODE"] = "disable"
     for k, v in os.environ.items():
         if k.startswith("ISIM_SIMENV_"):
             sim[k[len("ISIM_SIMENV_"):]] = v
-    childenv = {k: v for k, v in sim.items() if k not in ("HOME", "CFFIXED_USER_HOME", "TMPDIR")}
+    childenv, childdef = bootstrap_env(sim, child)
     boot = {
         "AbortOnUnknownIPC": True, "CrashOnSIGTERMTimeout": False, "ExtensionWatchdog": 0,
         "LogServiceLifecycle": not QUIET, "LogToFlatFile": not QUIET, "RequireDomainBinding": True,
         "SIGTERMTimeout": 3, "UseGuardMalloc": False,
         "Bootstrap": {
             "BinaryOrderPreference": "arm64", "CheckedAllocationsPosixSpawnFlagsGlobal": False,
-            "Child": childenv, "ChildDefaults": dict(child), "Self": sim,
+            "Child": childenv, "ChildDefaults": childdef, "Self": sim,
             "Paths": [dv(daemons), dv(angels)],
             "SimulatorRuntimeRoot": rt,
         },

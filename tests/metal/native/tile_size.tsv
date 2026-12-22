@@ -1,0 +1,97 @@
+# The tile size of a render pass that a render encoder's tileWidth and tileHeight answer (host/simshim/compat/
+# simshim_tilestream.h xt_tile_size), and the side mtlvk begins a pass with tile dispatches at (linux/mtlvk/src/conn/
+# tile.rs tile_side). Both are tested with this list: test_tile_client.py, and cargo test conn::tile.
+#
+# format <MTLPixelFormat> <bytes a pixel in tile memory>: Borealis's agx_tilebuffer_format_size_B() for the Vulkan
+# format of each colour format that can be rendered to.
+# pass <colour formats, by attachment> <samples> <imageblockSampleLength> <descriptor's size> <answer>
+format	1	1
+format	10	1
+format	11	4
+format	12	1
+format	13	1
+format	14	1
+format	20	2
+format	22	2
+format	23	2
+format	24	2
+format	25	2
+format	30	2
+format	31	4
+format	32	2
+format	33	2
+format	34	2
+format	40	6
+format	41	8
+format	42	8
+format	43	8
+format	53	4
+format	54	4
+format	55	4
+format	60	4
+format	62	4
+format	63	4
+format	64	4
+format	65	4
+format	70	4
+format	71	4
+format	72	4
+format	73	4
+format	74	4
+format	80	4
+format	81	4
+format	90	4
+format	91	8
+format	92	4
+format	93	4
+format	94	4
+format	103	8
+format	104	8
+format	105	8
+format	110	8
+format	112	8
+format	113	8
+format	114	8
+format	115	8
+format	123	16
+format	124	16
+format	125	16
+format	552	8
+format	553	8
+format	554	4
+format	555	4
+pass	80	1	0	0x0	32x32
+pass	-	1	0	0x0	32x32
+pass	125,125	1	0	0x0	32x32
+pass	125,125,10	1	0	0x0	16x16
+pass	125,125,125	1	0	0x0	16x16
+pass	0,125,0,125,0,125	1	0	0x0	16x16
+pass	125,125,125,125,125,125,125,125	1	0	0x0	16x16
+pass	70,70,70,70,70,70,70,70	1	0	0x0	32x32
+pass	10,10,10,10,10,10,10,10	1	0	0x0	32x32
+pass	11,11,11,11,11,11,11,11	1	0	0x0	32x32
+pass	115,115,115,115	1	0	0x0	32x32
+pass	115,115,115,115,115	1	0	0x0	16x16
+pass	41,41,41,41	1	0	0x0	32x32
+pass	41,41,41,41,40	1	0	0x0	16x16
+pass	80	1	32	0x0	32x32
+pass	80	1	33	0x0	16x16
+pass	80	1	40	0x0	16x16
+pass	125,125,125	1	4	0x0	16x16
+pass	80	1	64	0x0	16x16
+pass	80	1	18446744073709551615	0x0	16x16
+pass	80	1	0	16x16	16x16
+pass	80	1	0	32x16	32x16
+pass	125,125,125	1	0	32x32	32x32
+pass	80	1	0	0x16	0x16
+pass	80	0	0	0x0	32x32
+pass	80	2	0	0x0	32x32
+pass	115,115	2	0	0x0	32x32
+pass	115,115,10	2	0	0x0	32x16
+pass	125,125	2	0	0x0	32x16
+pass	125,125,10	2	0	0x0	16x16
+pass	-	4	0	0x0	32x16
+pass	80	4	0	0x0	32x16
+pass	125	4	0	0x0	32x16
+pass	125,10	4	0	0x0	16x16
+pass	80	8	0	0x0	16x16

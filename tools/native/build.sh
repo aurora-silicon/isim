@@ -12,6 +12,7 @@
 #                isim (just what the simulator host loads; with -DDARLING_SWIFT=OFF). Builds in build[-cross]-LIST and
 #                installs into dinst-LIST, so it sits next to the full build
 #   fetch        external/darling (isim-darling, branch isim-native) and its submodules at the pinned commits
+#                external/metal2vulkan as well: mtlvk is built with it
 #   darling      configure (once) and build Darling in $ISIM_WORK/build (prefix /opt/isim/darling)
 #   install      DESTDIR install into $ISIM_WORK/dinst (the holder mounts dinst/opt at /opt)
 #   holder       $ISIM_WORK/bin/darling: rootless Darling (tools/native/darling-holder.sh)
@@ -63,10 +64,18 @@
 #   ISIM_SCOPE          1: `boot` runs the container and mtlvk in transient systemd --user scopes in the slice
 #                       isim-<device>.slice (and the holder in isim.slice), so the whole device can be frozen,
 #                       thawed and reclaimed as one cgroup (steps suspend/resume/scope; tools/native/check-freeze.sh)
+#   ISIM_DS_WEIGHT      ISIM_SCOPE=1: the CPU weight of darlingserver's own scope in the slice (default 1000, the
+#                       container's is 100; 0: darlingserver stays in the container's scope)
 #   ISIM_RECLAIM        at `suspend`: how much memory.reclaim to ask for (e.g. 512M, all)
+#   ISIM_KSM            1: at `boot`, the container's processes opt in to same-page merging (lean/ksm.py; merging
+#                       happens while the host's ksmd runs)
 #   ISIM_VIEW_BIN       at `view`: the isim-view to run (default tools/native/view/target/release/isim-view)
+#   ISIM_HZ             native guest display rate, e.g. 120. Saved at device creation or the next boot. Unset, with a
+#                       display in the environment (WAYLAND_DISPLAY / DISPLAY): the panel's rate (panelhz.py, 60-120);
+#                       headless, unknown or ISIM_HZ= (empty): the device keeps its rate (a new one: 60)
 #   ISIM_VIEW_ARGS      at `view`: more isim-view options (--bezel, --size pixels, --fullscreen, --stats)
-#   ISIM_MTLVK_BIN      at `boot`: the mtlvk to run (default linux/mtlvk/target/release/mtlvk)
+#   ISIM_MTLVK_BIN      at `boot`: the mtlvk to run (default linux/mtlvk/target/release/mtlvk). This and the native
+#                       compiler's ISIM_AGX_*, when none is set, come from $ISIM_WORK/native.env (native-env.sh)
 #   ISIM_MTLVK_CACHE    at `boot`: mtlvk's cache root (default <device>/data/var/isim/mtlvk, which goldens carry;
 #                       keyed inside by GPU driver and mtlvk build, plus Mesa's shader cache in mesa/); 0: no
 #                       mtlvk on-disk cache (Mesa then uses its default ~/.cache one)
@@ -88,6 +97,8 @@ mkdir -p "$W"
 t0=$(date +%s)
 step() { echo "== $1 ($(( $(date +%s) - t0 )) s)"; }
 die() { echo "build.sh: $*" >&2; exit 1; }
+. "$N/native-env.sh"
+native_env
 
 DSRC=${ISIM_DARLING_SRC:-$X/external/darling}
 CROSS=
@@ -116,6 +127,14 @@ else
 fi
 
 # --- fetch -----------------------------------------------------------------------------------------------------
+# mtlvk is built with this crate. A tree that has it already (another checkout, local work) is left as it is.
+do_fetch_m2v() {
+	[ -e "$X/external/metal2vulkan/Cargo.toml" ] && return
+	step "fetch: external/metal2vulkan"
+	git -C "$X" submodule sync external/metal2vulkan >/dev/null
+	git -C "$X" submodule update --init external/metal2vulkan
+}
+
 # The native fixes are on the forks' isim-native branches; this repo's external/darling gitlink pins an isim-darling
 # isim-native commit, which pins dyld, darlingserver and xnu (docs/REPOS.md lists the SHAs). A plain submodule update
 # is all it takes.
@@ -123,6 +142,7 @@ do_fetch() {
 	step "fetch: external/darling (isim-darling isim-native) and its submodules"
 	git -C "$X" submodule sync external/darling >/dev/null
 	"$X/build/submodules.sh" external/darling
+	do_fetch_m2v
 	local D=$X/external/darling s
 	for s in . src/external/dyld src/external/darlingserver src/external/xnu; do
 		echo "   ${s#src/external/}: $(git -C "$D/$s" log -1 --format='%h %s')"
@@ -303,6 +323,7 @@ do_shims() {
 
 # --- mtlvk / launcher -------------------------------------------------------------------------------------------
 do_mtlvk() {
+	do_fetch_m2v
 	step "mtlvk: cargo build --release"
 	(cd "$X/linux/mtlvk" && "${NICE[@]}" cargo build --release -j"$JOBS")
 	command -v vulkaninfo >/dev/null && vulkaninfo --summary 2>/dev/null | grep -m3 -E 'deviceName|driverName' || true
@@ -352,8 +373,19 @@ do_runtime() {
 }
 
 # --- device ----------------------------------------------------------------------------------------------------
+# ISIM_HZ unset in a session with a display (where a viewer opens): the guest runs at the panel's refresh rate
+# (panelhz.py: the compositor's current mode, clamped to the iPhone's 60-120 Hz), so a ProMotion panel gets the 120 Hz
+# guest (CADisplayLink, maximumFramesPerSecond, 8 ms touch moves) without a knob
+panel_hz() {
+	[ -z "${ISIM_HZ+x}" ] || return 0
+	[ -n "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ] || return 0
+	local hz
+	hz=$(python3 "$N/panelhz.py" 2>/dev/null) && [ -n "$hz" ] && export ISIM_HZ=$hz
+	return 0
+}
 do_device() {
 	[ -d "$W/rt" ] || die "no runtime (step runtime)"
+	panel_hz
 	local set=${ISIM_JOBSET:-lean} key gold=()
 	# a golden of this job set and these settings seeds the device (docs/native/GOLDEN.md); ISIM_GOLDEN=0: start empty
 	key=$(python3 "$N/mkdev.py" --runtime "$W/rt" --golden-key "$set")
@@ -368,10 +400,38 @@ SLICE=isim-$(systemd-escape "$(basename "$DEV")" 2>/dev/null || basename "$DEV")
 scoped() {
 	if [ "${ISIM_SCOPE:-0}" = 1 ]; then
 		command -v systemd-run >/dev/null || die "ISIM_SCOPE=1 needs systemd-run"
-		exec systemd-run --user --scope --quiet --collect --slice="$SLICE" \
+		# v254+ expands $VARIABLES in the command line (the boot's `sh -c` has $?): not here
+		local x=()
+		! systemd-run --help 2>/dev/null | grep -q -- --expand-environment || x=(--expand-environment=no)
+		exec systemd-run --user --scope --quiet --collect "${x[@]}" --slice="$SLICE" \
 			-p MemoryAccounting=yes -p CPUAccounting=yes -- "$@"
 	fi
 	exec "$@"
+}
+# darlingserver answers every Mach call and trap of the device's processes. Upstream it raises itself to nice -10 so a
+# call does not queue behind the work of the very processes waiting for it (willi/darlingserver#20); a rootless
+# holder cannot lower a nice value, so there it stays at 0 (the boot log's "failed to set darlingserver's nice
+# value"). ISIM_SCOPE=1 gets the same through the cgroup, which needs no privilege: darlingserver moves into a scope
+# of its own in the device's slice with CPU weight ISIM_DS_WEIGHT (default 1000 against the container's 100; nice -10
+# is 9.3 times nice 0). The slice still freezes, thaws and reclaims as one.
+ds_scope() {
+	[ "${ISIM_SCOPE:-0}" = 1 ] && [ "${ISIM_DS_WEIGHT:-1000}" != 0 ] && command -v busctl > /dev/null || return 0
+	local cg p c
+	for _ in $(seq 200); do   # darlingserver starts with the container
+		if cg=$(scope_cg); then
+			for p in $(cat "$cg"/*/cgroup.procs 2> /dev/null); do
+				read -r c 2> /dev/null < "/proc/$p/comm" || continue
+				[ "$c" = darlingserver ] || continue
+				if busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager \
+					StartTransientUnit 'ssa(sv)a(sa(sv))' "isim-ds-$p.scope" fail 5 PIDs au 1 "$p" Slice s "$SLICE" \
+					CPUWeight t "${ISIM_DS_WEIGHT:-1000}" CollectMode s inactive-or-failed CPUAccounting b true 0 > /dev/null; then
+					step "darlingserver $p: its own scope, CPU weight ${ISIM_DS_WEIGHT:-1000}"
+				fi
+				return 0
+			done
+		fi
+		sleep 0.05
+	done
 }
 # mtlvk, the Linux side of Metal, for a device made with ISIM_METAL set (mkdev.py adds metalhostd then); it runs
 # outside Darling and listens on the socket metalhostd's job names. Its pipeline cache and lowerings go into the
@@ -416,17 +476,53 @@ stop_mtlvk() {
 	rm -f "$W/run/mtlvk.pid"
 }
 
+# the render stack that draws this boot's pixels: a hash of the binaries `boot` runs (mtlvk, the Vulkan driver of
+# ISIM_AGX_ICD or VK_DRIVER_FILES / VK_ICD_FILENAMES, simshim, metalhostd) plus native/plain. The device's icon store
+# (drawn on the GPU by iconservicesagent) is kept only while the same stack boots it (mkdev.py --icons,
+# docs/native/GOLDEN.md "Icon store")
+render_id() {
+	local f=("$(mtlvk_bin)" "$X/host/simshim/arm64/compat/libsimshim.dylib" "$X/host/metalhostd/arm64/metalhostd") j
+	local icds=${VK_DRIVER_FILES:-}:${VK_ICD_FILENAMES:-}
+	[ -z "${ISIM_AGX_ICD:-}" ] || f+=("$ISIM_AGX_ICD")
+	for j in ${icds//:/ }; do
+		f+=("$j" "$(python3 "$N/mkdev.py" --icd-library "$j" 2>/dev/null)")
+	done
+	echo "$(for j in "${f[@]}"; do [ ! -f "$j" ] || sha256sum < "$j"; done | sha256sum | cut -c1-16)-$([ -n "${ISIM_AGX_ICD:-}" ] && echo native || echo plain)"
+}
+
 do_boot() {
 	[ -x "$W/bin/darling" ] || die "no holder (step holder)"
 	[ -f "$DEV/boot.sh" ] || die "no device in $DEV (step device)"
-	local T
+	local T b n=2
 	T=boot-$(date +%Y%m%d-%H%M%S)
+	# a second boot in the same second (the tests): a name of its own that still sorts after the first (isim's last_boot
+	# takes the last runs/boot-*.log), not a mv onto the first's prevlogs
+	b=$T
+	while [ -e "$W/runs/$T.log" ] || [ -e "$W/runs/$T-prevlogs" ]; do T=${b}x$n; n=$((n + 1)); done
 	mkdir -p "$W/runs" "$W/run"
+	# one container per holder: a parked (frozen) device of this work dir goes now, and a frozen darlingserver can't
+	# answer the shutdown, so thaw it first
+	thaw_prev
 	"$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
 	mkdir -p "$DEV/data/var/log"
-	local ring_t=
+	# a GPU-drawn icon store from another render stack goes, so this boot draws every icon itself (docs/native/GOLDEN.md)
+	python3 "$N/mkdev.py" --icons "$(render_id)" "$DEV"
+	panel_hz
+	if [ -n "${ISIM_HZ:-}" ] && ! grep -Fqx "SIMFB_HZ=$ISIM_HZ" "$DEV/sim.env"; then
+		step "display: $ISIM_HZ Hz (was $(sed -n 's/^SIMFB_HZ=//p' "$DEV/sim.env" | grep . || echo 60))"
+		python3 "$N/mkdev.py" --refresh "$DEV"
+	fi
+	local ring_t= rt fw
 	if [ -r "$DEV/sim.env" ]; then
+		# CoreSpotlight loads localized strings by absolute host path. Without them the
+		# first typed character in Spotlight creates a nil suggestion and aborts.
+		rt=$(sed -n 's|^SIMULATOR_ROOT=||p' "$DEV/sim.env")
+		fw=${DPREFIX:-$W/dprefix}/System/Library/Frameworks/CoreSpotlight.framework
+		if [ -n "$rt" ] && { [ -L "$fw" ] || [ ! -e "$fw" ]; }; then
+			mkdir -p "${fw%/*}"
+			ln -sfnT "$rt/System/Library/Frameworks/CoreSpotlight.framework" "$fw"
+		fi
 		ring_t=$(sed -n 's|^SIMFB_RING=||p' "$DEV/sim.env" | head -1)
 		ring_t=${ring_t#/Volumes/SystemRoot}
 	fi
@@ -447,7 +543,11 @@ do_boot() {
 	echo "$t0b" > "$W/runs/$T.t0"
 	# with ISIM_SCOPE=1 the container (darlingserver and every sim process descend from this darling shell) goes
 	# into $SLICE
-	(scoped setsid -f sh -c "timeout ${ISIM_BOOT_TIMEOUT:-0} '$W/bin/darling' shell '/Volumes/SystemRoot$DEV/boot.sh' > '$W/runs/$T.log' 2>&1; echo rc=\$? >> '$W/runs/$T.log'") < /dev/null > /dev/null 2>&1
+	# ISIM_KSM=1: every process of the container may have its identical pages merged (lean/ksm.py; host ksmd)
+	local ksm=
+	[ "${ISIM_KSM:-0}" != 1 ] || ksm="python3 '$N/lean/ksm.py' exec"
+	(scoped setsid -f sh -c "timeout ${ISIM_BOOT_TIMEOUT:-0} $ksm '$W/bin/darling' shell '/Volumes/SystemRoot$DEV/boot.sh' > '$W/runs/$T.log' 2>&1; echo rc=\$? >> '$W/runs/$T.log'") < /dev/null > /dev/null 2>&1
+	ds_scope
 	realpath "$DEV" > "$W/run/device"
 	rm -f "$W/run/frame.t" "$W/run/home.t"
 	for _ in $(seq 1200); do [ -e "$DEV/simfb.ring" ] && break; sleep 0.25; done
@@ -477,9 +577,17 @@ do_measure() {
 	p=$("$W/bin/darling" --pid)
 	nsenter --preserve-credentials -t "$p" -U -m -- python3 "$N/measure.py" "${ISIM_MEASURE_SECS:-10}"
 }
+# the slice of the device this work dir booted last ($W/run/device), thawed if it is frozen (parked)
+thaw_prev() {
+	local prev sl
+	[ -r "$W/run/device" ] && read -r prev < "$W/run/device" || return 0
+	sl=isim-$(systemd-escape "$(basename "$prev")" 2>/dev/null || basename "$prev").slice
+	[ "$(systemctl --user show -p FreezerState --value "$sl" 2>/dev/null)" != frozen ] || systemctl --user thaw "$sl" || true
+}
 do_shutdown() {
 	# a frozen darlingserver can't answer the shutdown: thaw first
 	if [ "$(scope_prop FreezerState)" = frozen ]; then systemctl --user thaw "$SLICE" || true; fi
+	thaw_prev
 	# nothing running is fine (run.sh starts with a shutdown)
 	"$W/bin/darling" shutdown || true
 	rm -f "$W/run/device" "$DEV/simfb.dmabuf.sock"
@@ -605,10 +713,10 @@ do_suspend() {
 	cg=$(scope_cg) || die "no $SLICE to suspend (boot with ISIM_SCOPE=1)"
 	step "suspend: $SLICE"
 	scope_mem "$cg"
-	a=$(date +%s.%N)
+	a=${EPOCHREALTIME/[.,]/}
 	systemctl --user freeze "$SLICE" || die "freeze failed (tools/native/check-freeze.sh)"
-	b=$(date +%s.%N)
-	echo "   frozen in $(python3 -c "print(round(($b - $a) * 1000))") ms"
+	b=${EPOCHREALTIME/[.,]/}
+	echo "   frozen in $(((b - a) / 1000)) ms"
 	if [ -n "${ISIM_RECLAIM:-}" ]; then
 		[ -w "$cg/memory.reclaim" ] || die "no writable $cg/memory.reclaim (kernel >= 5.19 and a delegated memory controller)"
 		want=$ISIM_RECLAIM
@@ -625,11 +733,11 @@ do_resume() {
 	local cg a b
 	cg=$(scope_cg) || die "no $SLICE to resume"
 	step "resume: $SLICE"
-	a=$(date +%s.%N)
+	a=${EPOCHREALTIME/[.,]/}
 	systemctl --user thaw "$SLICE" || die "thaw failed"
-	while grep -q '^frozen 1' "$cg/cgroup.events" 2>/dev/null; do sleep 0.005; done
-	b=$(date +%s.%N)
-	echo "   thawed in $(python3 -c "print(round(($b - $a) * 1000))") ms"
+	while grep -q '^frozen 1' "$cg/cgroup.events" 2>/dev/null; do sleep 0.002; done
+	b=${EPOCHREALTIME/[.,]/}
+	echo "   thawed in $(((b - a) / 1000)) ms"
 	scope_mem "$cg"
 }
 

@@ -19,7 +19,7 @@ use std::time::Duration;
 /// other phones still render through on the old one; phones share a helper only when they want the same GPU.
 pub fn key(device_id: Option<&str>, device_index: Option<&str>) -> String {
     match device_id.unwrap_or("auto") {
-        "auto" => device_index.filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map(|n| format!("-i{n}")).unwrap_or_default(),
+        "auto" => device_index.map(str::trim).filter(|n| !n.is_empty() && *n != "auto").map(|n| format!("-i{}", n.replace(|c: char| !c.is_ascii_alphanumeric(), "_"))).unwrap_or_default(),
         "cpu" => "-cpu".into(),
         w => {
             let id: String = w.split(',').next().unwrap_or("").chars().filter(|c| c.is_ascii_hexdigit() || *c == ':').map(|c| if c == ':' { '-' } else { c.to_ascii_lowercase() }).collect();
@@ -35,6 +35,13 @@ fn with(base: &Path, ext: &str) -> PathBuf {
 /// The helper of `base` (<state>/mtlvk<key>) runs and has its socket
 pub fn live(base: &Path) -> Option<u32> {
     proc::pidfile(&with(base, "pid")).filter(|p| proc::is(*p, "mtlvk") && with(base, "sock").exists())
+}
+
+/// Why the helper last started on `base` ended without serving, in its own words (its log: the GPU it was asked for is
+/// missing, or there is no usable one)
+pub fn refused(base: &Path) -> Option<String> {
+    let log = std::fs::read(with(base, "log")).ok()?;
+    String::from_utf8_lossy(&log).lines().rev().find_map(|l| l.strip_prefix("mtlvk: no Vulkan device: ").map(String::from))
 }
 
 /// How many phones render through `sock`, besides the one in `own_prefix`: their prefixes, from their darlingservers
@@ -137,8 +144,12 @@ fn spawn(bin: &Path, base: &Path, env: &[(String, String)], append_log: bool, in
         if with(base, "sock").exists() {
             break;
         }
-        // systemd-run that could not make the scope exits without running mtlvk
-        if in_scope && !id.is_some_and(proc::ProcId::alive) {
+        if !id.is_some_and(proc::ProcId::alive) {
+            // mtlvk ran and refused (`refused`), or ended here: another try would end the same way
+            if !in_scope || refused(base).is_some() {
+                break;
+            }
+            // systemd-run that could not make the scope exits without running mtlvk
             tracing::warn!("mtlvk: no scope of its own ({} did not start it): running it here", unit(base));
             return None;
         }
@@ -230,7 +241,9 @@ mod tests {
         use super::key;
         assert_eq!(key(None, None), "");
         assert_eq!(key(Some("auto"), Some("1")), "-i1");
-        assert_eq!(key(Some("auto"), Some("x")), "");
+        assert_eq!((key(Some("auto"), Some("auto")), key(Some("auto"), Some(""))), (String::new(), String::new()));
+        // not a number: mtlvk refuses it, so it is not auto's helper either
+        assert_eq!(key(Some("auto"), Some("x/1")), "-ix_1");
         assert_eq!(key(Some("cpu"), None), "-cpu");
         assert_eq!(key(Some("AB12:CD34-ef,1002:15bf"), None), "-ab12-cd3");
     }
@@ -262,6 +275,25 @@ mod tests {
         if crate::sim::user_systemd() {
             assert!(cgroup.contains("/x86sim.slice/x86sim-mtlvk-i0-"), "{cgroup}");
         }
+    }
+
+    /// A helper that refuses its GPU choice is started once, not waited for, and its reason is the boot's
+    #[test]
+    fn a_refusal_is_final() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = std::env::temp_dir().join(format!("x86sim-mtlvk-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&t).unwrap();
+        let bin = t.join("mtlvk");
+        std::fs::write(&bin, "#!/bin/sh\necho run >> \"$1.runs\"\necho 'mtlvk: no Vulkan device: cpu was asked for, and no driver' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let base = t.join("mtlvk-cpu");
+        assert_eq!(super::refused(&base), None);
+        let env = [("PATH".to_string(), "/usr/bin:/bin".to_string()), ("MTLVK_DEVICE_ID".into(), "cpu".into())];
+        super::start(&bin, &base, &env, false);
+        let (live, why) = (super::live(&base), super::refused(&base));
+        let runs = std::fs::read_to_string(t.join("mtlvk-cpu.sock.runs")).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!((live, why.as_deref(), runs.as_str()), (None, Some("cpu was asked for, and no driver"), "run\n"));
     }
 
     /// Issue #307: phones that find the helper gone together wait for one another's start

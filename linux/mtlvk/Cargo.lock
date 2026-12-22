@@ -126,6 +126,7 @@ dependencies = [
  "ash",
  "libc",
  "metal2vulkan",
+ "metal2vulkan-air",
  "metal2vulkan-runtime",
 ]
 

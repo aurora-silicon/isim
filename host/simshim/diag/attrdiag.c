@@ -8,6 +8,7 @@
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #define DYLD_INTERPOSE(_replacement, _replacee) \
 	__attribute__((used)) static struct { const void* replacement; const void* replacee; } _interpose_##_replacee \
 	__attribute__((section("__DATA,__interpose"))) = { (const void*) (unsigned long) &_replacement, (const void*) (unsigned long) &_replacee };
@@ -61,12 +62,17 @@ static ssize_t d_fsgetpath(char* buf, size_t sz, fsid_t* fsid, uint64_t objid)
 { ssize_t r = fsgetpath(buf, sz, fsid, objid); int e = errno; char l[1300];
 	snprintf(l, sizeof l, "fsgetpath fsid %d:%d id %llu -> %zd errno %d %s\n", fsid ? fsid->val[0] : -1, fsid ? fsid->val[1] : -1,
 		(unsigned long long) objid, r, r < 0 ? e : 0, r > 0 ? buf : ""); lg2(l); errno = e; return r; }
-static int d_open(const char* path, int flags, int mode)
-{ int r = open(path, flags, mode); int e = errno;
+// open and openat are variadic: on arm64 their mode arrives on the stack, so the replacements take it with va_arg
+// (only with O_CREAT, as libc reads it)
+static int d_mode(int flags, va_list ap) { return (flags & O_CREAT) ? va_arg(ap, int) : 0; }
+static int d_open(const char* path, int flags, ...)
+{ va_list ap; va_start(ap, flags); int mode = d_mode(flags, ap); va_end(ap);
+	int r = open(path, flags, mode); int e = errno;
 	if (on && path && !strncmp(path, "/.vol/", 6)) { char l[300]; snprintf(l, sizeof l, "open %s -> %d errno %d\n", path, r, r < 0 ? e : 0); lg2(l); }
 	errno = e; return r; }
-static int d_openat(int dfd, const char* path, int flags, int mode)
-{ int r = openat(dfd, path, flags, mode); int e = errno;
+static int d_openat(int dfd, const char* path, int flags, ...)
+{ va_list ap; va_start(ap, flags); int mode = d_mode(flags, ap); va_end(ap);
+	int r = openat(dfd, path, flags, mode); int e = errno;
 	if (on && path && !strncmp(path, "/.vol/", 6)) { char l[300]; snprintf(l, sizeof l, "openat %s -> %d errno %d\n", path, r, r < 0 ? e : 0); lg2(l); }
 	errno = e; return r; }
 DYLD_INTERPOSE(d_openbyid_np, openbyid_np)

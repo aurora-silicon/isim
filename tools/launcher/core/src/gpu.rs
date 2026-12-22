@@ -182,7 +182,7 @@ pub fn list() -> Result<Vec<Gpu>> {
 }
 
 /// The usable device a setting names, by mtlvk's own rule (gpus.rs `pick`): None for auto with no usable device, or a
-/// name that matches none (mtlvk then takes auto's)
+/// name that matches none (mtlvk then does not start)
 pub fn resolve<'a>(want: &str, l: &'a [Gpu]) -> Option<&'a Gpu> {
     let ok = || l.iter().filter(|g| g.usable);
     let auto = || ok().find(|g| g.auto);
@@ -191,9 +191,20 @@ pub fn resolve<'a>(want: &str, l: &'a [Gpu]) -> Option<&'a Gpu> {
         "cpu" => ok().find(|g| g.kind == "cpu"),
         w => {
             let norm = |s: &str| s.trim().to_ascii_lowercase().replace('-', "");
-            w.split(',').map(norm).filter(|w| !w.is_empty()).find_map(|w| ok().find(|g| if w.contains(':') { g.pci == w } else { norm(&g.uuid) == w })).or_else(auto)
+            w.split(',').map(norm).filter(|w| !w.is_empty()).find_map(|w| ok().find(|g| if w.contains(':') { g.pci == w } else { norm(&g.uuid) == w }))
         }
     }
+}
+
+/// What to tell whoever starts `name` when the GPU it is set to is not there: mtlvk will not start, so it draws in
+/// software. None when it is there, or for auto.
+pub fn missing(name: &str, want: &str, l: &[Gpu]) -> Option<String> {
+    let what = match want {
+        "" | "auto" => return None,
+        "cpu" => "there is no software Vulkan driver (lavapipe) for its GPU setting cpu".to_string(),
+        w => format!("the GPU it is set to ({w}) is not there or not usable"),
+    };
+    resolve(want, l).is_none().then(|| format!("Metal is off in {name}: {what}. To use another GPU: x86sim gpu {name:?} set auto, then restart it"))
 }
 
 /// Whether a running helper serves the GPU a setting wants: the same device (auto and a GPU that auto picks share);
@@ -434,6 +445,12 @@ mod tests {
         assert!(parse("cpu", &l[..2]).is_err());
         assert_eq!(resolve("auto", &l).unwrap().index, 0);
         assert_eq!(resolve("ffffffff-0000-0000-0000-000000000000,1002:13c0", &l).unwrap().index, 1);
+        // a GPU taken out: nothing, not auto's
+        assert!(resolve("ffffffff-0000-0000-0000-000000000000,8086:1234", &l).is_none() && resolve("cpu", &l[..2]).is_none());
+        let m = missing("iPhone 17", "ffffffff-0000-0000-0000-000000000000,8086:1234", &l).unwrap();
+        assert!(m.contains("(ffffffff-0000-0000-0000-000000000000,8086:1234) is not there") && m.contains("x86sim gpu \"iPhone 17\" set auto"), "{m}");
+        assert!(missing("a", "cpu", &l[..2]).unwrap().contains("lavapipe"));
+        assert!(missing("a", "cpu", &l).is_none() && missing("a", "auto", &[]).is_none() && missing("a", "", &[]).is_none() && missing("a", &l[1].id, &l).is_none());
         assert_eq!(l[1].label(), "AMD Radeon (RADV RAPHAEL_MENDOCINO) · integrated");
         assert_eq!(l[2].label(), "CPU (llvmpipe)");
         assert_eq!(setting_label(&l[1].id, &l), l[1].label());
@@ -452,6 +469,7 @@ mod tests {
         assert!(serves(Some(&amd), &l[1].id, Some(&l)));
         assert!(!serves(Some(&amd), "auto", Some(&l)));
         assert!(!serves(Some(&amd), "cpu", Some(&l)));
+        assert!(!serves(Some(&nv), "ffffffff-0000-0000-0000-000000000000,8086:1234", Some(&l)));
         assert!(serves(None, "auto", None));
         assert!(!serves(None, "cpu", None));
         assert!(serves(Some(&amd), &l[1].id, None));

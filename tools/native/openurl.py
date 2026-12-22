@@ -4,84 +4,32 @@
   openurl.py DATA ping [TIMEOUT]          does the job answer? (any request answers; an unknown one at once)
   openurl.py DATA install REL             install the .app at DATA/REL (installcoordinationd -> installd)
   openurl.py DATA uninstall BUNDLEID
-  openurl.py DATA launch BUNDLEID         launch it, terminating a running copy (FrontBoard)
+  openurl.py DATA launch BUNDLEID [--keep] [--suspended]   launch it (FrontBoard), terminating a running copy
+                                          (--keep: bring a running copy to the front; --suspended: in the background)
   openurl.py DATA pbpaste                 the device's general pasteboard string (UIPasteboard) on stdout
   openurl.py DATA pbcopy                  stdin into the device's pasteboard
   openurl.py DATA req JSON [TIMEOUT]      any devctl request (host/openurl/devctl.m), its answer as JSON
+  openurl.py DATA line LINE               a URL to open or "app BUNDLEID" as a bare line: no answer is waited for
 
-DATA is the device's data dir (<device>/data). The protocol is x86sim's (core openurl.rs; docs/protocols/BRIDGE.md),
-the same tools/native/devloop.sh speaks: a request is one line staged in a file of its own and renamed to
-DATA/tmp/x86sim-openurl under <queue>.lock once the queue is empty; the job answers in DATA/var/log/x86sim-openurl.log
-("result <id> {json}" for "req <id> {json}", "install <rel> (<bundle id>): ok" for "install <rel>").
+DATA is the device's data dir (<device>/data). The protocol is x86sim's (core openurl.rs; docs/protocols/BRIDGE.md);
+phonequeue.py speaks it, for tools/native/devloop.sh too. The job answers "result <id> {json}" for "req <id> {json}",
+"install <rel> (<bundle id>): ok" for "install <rel>".
 """
-import fcntl, json, os, secrets, sys, time
+import json, os, secrets, signal, sys
+
+import phonequeue
 
 if len(sys.argv) < 3:
     sys.exit(__doc__.strip())
 data, cmd, args = sys.argv[1], sys.argv[2], sys.argv[3:]
-q = os.path.join(data, "tmp/x86sim-openurl")
-logp = os.path.join(data, "var/log/x86sim-openurl.log")
+queue = phonequeue.Queue(data)
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))     # `timeout`: the request is withdrawn on the way out
 
 
-def put(line):
-    staging = "%s.new.isim.%d.%s" % (q, os.getpid(), secrets.token_hex(4))
-    with open(staging, "w") as f:
-        f.write(line + "\n")
-    with open(q + ".lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        for _ in range(100):                     # up to 10 s for an earlier request to be taken
-            if not os.path.exists(q):
-                break
-            time.sleep(0.1)
-        os.rename(staging, q)
-
-
-def unqueue(line):                               # nobody took it: don't leave it for the next boot
-    try:
-        if open(q).read() == line + "\n":
-            os.unlink(q)
-    except FileNotFoundError:
-        pass
-
-
-def end_of_log():
-    try:
-        return os.path.getsize(logp)
-    except FileNotFoundError:
-        return 0
-
-
-def wait(pos, match, timeout):
-    end, buf = time.time() + timeout, b""
-    while time.time() < end:
-        try:
-            with open(logp, "rb") as f:
-                f.seek(0, 2)
-                if f.tell() < pos:
-                    pos = 0
-                f.seek(pos)
-                b = f.read()
-        except FileNotFoundError:
-            b = b""
-        if b:
-            pos += len(b)
-            buf += b
-            *lines, buf = buf.split(b"\n")
-            for l in lines:
-                r = match(l.decode("utf-8", "replace").rstrip("\r"))
-                if r is not None:
-                    return r
-        time.sleep(0.02)
-    return None
-
-
-def line_request(line, match, timeout, what):
-    pos = end_of_log()
-    put(line)
-    r = wait(pos, match, timeout)
+def line_request(*a):
+    r = queue.ask(*a)
     if r is None:
-        unqueue(line)
-        sys.exit("%s: no answer in %g s (see %s)" % (what, timeout, logp))
+        sys.exit(1)                              # ask has said why
     return r
 
 
@@ -105,16 +53,20 @@ if cmd == "ping":
     print("openurl answers")
 elif cmd == "install":
     rel = args[0]
-    l = line_request("install " + rel, lambda l: l if l.startswith("install ") and rel in l else None, 150, "install")
+    l = line_request("install " + rel, lambda l: l if l.startswith("install ") and rel in l else None,
+                     phonequeue.INSTALL, "install", True)
     print(l)
     if not l.endswith(": ok"):
         sys.exit(1)
 elif cmd == "uninstall":
     bid = args[0]
-    print(line_request("uninstall " + bid, lambda l: l if l.startswith("uninstall %s:" % bid) else None, 60,
-                       "uninstall"))
+    print(line_request("uninstall " + bid, lambda l: l if l.startswith("uninstall %s:" % bid) else None,
+                       phonequeue.UNINSTALL, "uninstall", True))
 elif cmd == "launch":
-    print(json.dumps(ok(request({"cmd": "launch", "bundle": args[0], "terminate": True}, 130))))
+    # --keep: activate a running copy instead of terminating it first; --suspended: launch in the background
+    # (FrontBoard's ActivateSuspended), so a later launch only brings it to the front
+    print(json.dumps(ok(request({"cmd": "launch", "bundle": args[0], "terminate": "--keep" not in args[1:],
+                                 "suspended": "--suspended" in args[1:]}, 130))))
 elif cmd == "pbpaste":
     s = ok(request({"cmd": "pasteboard", "action": "get"})).get("string")
     sys.stdout.write(s or "")
@@ -123,5 +75,7 @@ elif cmd == "pbcopy":
     print("pasteboard set (changeCount %s)" % r.get("changeCount"))
 elif cmd == "req":
     print(json.dumps(request(json.loads(args[0]), float(args[1]) if len(args) > 1 else 30)))
+elif cmd == "line":
+    queue.put(args[0], phonequeue.INSTALL, "line", owned=False)
 else:
     sys.exit(__doc__.strip())

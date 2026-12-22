@@ -1,7 +1,7 @@
 # Metal Simulator transport ("com.apple.metal.simulator")
 
-Sources (all x86_64 slices of the iOS 26.5 runtime unless noted: the path removed in 32c0e84f; offsets may differ in
-iOS 27's arm64 slices; the disassembly files named below are not in the repository):
+Sources (the iOS 26.5 runtime unless noted; iOS 27 may differ). The interface was worked out by reading the binaries of
+both sides. This document describes it in our own words, with no address and no listing of Apple's code:
 - Client: RuntimeRoot `System/Library/PrivateFrameworks/MTLSimDriver.framework/MTLSimDriver`
   (+ `MetalSerializer.framework`, loaded by sim `Metal.framework` with dlopen).
 - Server: **the sim runtime ships the server code too.** `MTLSimImplementation.framework`
@@ -12,9 +12,8 @@ iOS 27's arm64 slices; the disassembly files named below are not in the reposito
   with `XPCServices/SimRenderServer.xpc` (registers `com.apple.metal.simulator` for the device, Swift class `MetalIsolate`)
   and `XPCServices/SimMetalHost.xpc` (one process per device, "metal isolate"; it dlopens `MTLSimImplementationPath` and calls
   `init_with_xpc_connection`).
-- Disassembly used: `/tmp/mtl/{impl,drv,metal}.s` (regenerate with `llvm-objdump --macho --arch=x86_64 -d --no-show-raw-insn`).
 
-Confidence: **[C]** = read from disassembly. **[I]** = inferred. **[?]** = open.
+Confidence: **[C]** = read in the client's or the server's binary. **[I]** = inferred. **[?]** = open.
 
 ---
 
@@ -39,13 +38,13 @@ alternative, a full clean-room server.
   `MTLSimBlitCommandEncoder`, `MTLSimRenderCommandEncoder`, `MTLSimOperation`, `MTLSimCommandStoragePool`,
   `MTLSimBufferStoragePool`. The encoders are thin: they subclass or wrap `MTLSerializer*CommandEncoder` from MetalSerializer,
   which writes the binary command stream.
-- `-[MTLSimDevice init]` (0x2cea) opens **three XPC connections** with `createNewConnection(type, &processRef, &deserializerVersion, &registryID, &featureProfile, handler)` **[C]**:
+- `-[MTLSimDevice init]` opens **three XPC connections** with `createNewConnection(type, &processRef, &deserializerVersion, &registryID, &featureProfile, handler)` **[C]**:
   | connectionType | ivar | notes |
   |---|---|---|
   | 0 | `_mainConnection` | processRef=0 on input; server allocates processRef; reply gives registryID + hostFeatureProfile; handler `handleMainConnectionReplies` |
   | 1 | `_resourceConnection` | same processRef; resource ops (buffers, getBytes) |
   | 2 | `_compilerConnection` | same processRef; functions/pipelines ("Compiler failed with XPC_ERROR_*") |
-- **Service lookup** (`createNewConnection`, 0x30a0) **[C]**:
+- **Service lookup** (`createNewConnection`) **[C]**:
   1. `name = "com.apple.metal.simulator." + getprogname()`; `bootstrap_look_up(bootstrap_port, name)`. If that succeeds, use it (port deallocated, name kept).
   2. Otherwise use `"com.apple.metal.simulator"`.
   3. `xpc_connection_create_mach_service(name, queue, 0)`, `xpc_connection_enable_sim2host_4sim(conn)` (packs messages in the host's macOS format, which the simulator's libxpc drops; libsimshim skips it for these names, as metalhostd runs inside the simulator), set event handler, activate.
@@ -62,13 +61,25 @@ alternative, a full clean-room server.
   (`X86SIM_METAL`, docs/METAL.md).
 - **Capabilities**: there is no big caps struct. The client gets one enum, `hostFeatureProfile` (`MTLDeviceFeatureProfile`).
   Server side, it comes from `[device featureProfile]` (private selector). Sim `Metal.framework` maps it with
-  `getSupportedFamilies(MTLDeviceFeatureProfile)` (0xc828f): valid values 0..12 and >10000. The highest case pushes
-  Apple9/Apple8/.../Mac2/Common3 families. Limits are then answered locally from tables keyed by the profile.
+  `getSupportedFamilies(MTLDeviceFeatureProfile)`: valid values 0..12 and >10000. The highest case pushes
+  Apple9/Apple8/.../Mac2/Common3 families. In the iOS 27.3 runtime
+  the iOS profiles are 0..13: 13 = Apple1-11, 12 = Apple1-10, 10 = Apple1-9, 9 = Apple1-8, 8 = Apple1-7, each with
+  Metal3 (for an app built with a fall 2024 or later SDK) and Common1-3; 10001 = Mac2 + Common1-3 (+ MacCatalyst),
+  10002 = that + Metal3. No profile has both Mac2 and an Apple family. The native AGX path reports the real GPU's
+  (10 or 12, from mtlvk's HELLO); `-[_MTLDevice supportsFamily:]` is an exact search of this list. Limits are then answered locally from tables keyed by the profile.
+  The client does not use the reply for any of it: `-[MTLSimDevice featureProfile]` always answers 1. The reply's value is
+  kept in `_hostFeatureProfile` before `-init` returns; `-simulatorHostFeatureProfile` alone answers it, for the
+  "connection lost" message. `-init` asks for `featureProfile` once, for its threadgroup-memory seed. Metal's
+  `MTLAddDevice` then calls `-initLimits` (which asks for `featureProfile` and `argumentBuffersSupport`) and
+  sets up its feature queries, and that calls `-initGPUFamilySupport`, which fills the device's list of families from
+  `getSupportedFamilies([self featureProfile])`, only while it is empty) **[C]**. libsimshim makes the client answer
+  the host's profile (docs/METAL.md "GPU families and limits"); a Mac profile only inside `-initGPUFamilySupport`,
+  as `-initLimits` has no limits for one (10001: assertion `_limits.maxColorAttachments > 0`, SIGABRT) **[C]**.
   Anything dynamic goes through `operationWithReply` (section 2, type 12) **[C/I]**. The serializer is created with
   `deserializerVersion` from the reply. The client must get the version it was built for. Use the value of
-  `_MTLDeserializerVersion` from the runtime's own MetalSerializer (`__TEXT,__const` 0x21ca0 in the x86_64 slice) **[I]**.
+  `_MTLDeserializerVersion` from the runtime's own MetalSerializer **[I]**.
 
-## 2. Wire protocol (server dispatch: `MTLSimulatorHandleEvent` block, MTLSimImplementation 0x2f70)
+## 2. Wire protocol (server dispatch: `MTLSimulatorHandleEvent` block of MTLSimImplementation)
 
 Every message is an XPC dictionary with `messageType` (u64). The server keeps per-connection context →
 `MTLSimApplicationContext` (shared by processRef across the 3 connections, registry `MTLSimGlobalContext`).
@@ -151,8 +162,7 @@ makeAliasiableResource, computeInfo, argumentEncoderSetValues, deleteObjectWithS
   - Blit: copy buffer↔buffer/texture, texture↔texture (incl. NumSliceLevel/Options), fillBuffer, generateMipmaps, optimize*,
     synchronizeResource/TextureImage, fences.
   - Event: signalEvent, waitForEvent, waitForEventTimeout.
-- The byte layout of each command is **not yet extracted**. It is only needed for option A. Get it by disassembling the
-  `MTLSerializer*Encoder` methods (writer side) next to the matching `decode*` (reader side) in MetalSerializer, or by
+- The byte layout of each command is **not yet extracted**. It is only needed for option A. Get it by
   recording blobs from a client on the Mac sim (an interposer on `xpc_connection_send_message` inside the sim app).
 
 ### Drawables / presentation

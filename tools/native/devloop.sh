@@ -60,7 +60,7 @@
 #   with tools/native/run.sh --keep: a warm boot (--no-device) when the device already has the dev jobs, otherwise
 #   a new device of ISIM_JOBSET=dev (sbp + installcoordinationd + com.x86sim.openurl, from its golden when one exists).
 #   run.sh shuts down whatever runs in the holder first.
-#   An x86sim device (ISIM_DEVICE=<x86sim data>/var/device-a64-<name>, e.g. on pc's x86_64 reference) works too: its
+#   An x86sim device (ISIM_DEVICE=<x86sim data>/var/device-a64-<name>, e.g. on an x86_64 host) works too: its
 #   stock job set has openurl, installcoordinationd and installd; it is booted with the x86sim CLI (ISIM_X86SIM,
 #   default <data>/x86sim.AppImage; `start` + `wait home`, with X86SIM_DATA defaulting to <data> and X86SIM_CACHE
 #   passed through) and its frame ring is the SIMFB_RING of its sim.env.
@@ -101,11 +101,11 @@ since() { python3 -c "import sys;print('%.1f' % (float(sys.argv[2]) - float(sys.
 
 # ------------------------------------------------------------------ device protocol (python, shared)
 proto() { # proto <cmd> <data> [args...]   (launch / tap watch the frame ring $DEVLOOP_RING, when set)
-	python3 - "$@" <<'PY'
-import fcntl, json, mmap, os, secrets, socket, struct, sys, threading, time, zlib
+	PYTHONPATH=$N python3 - "$@" <<'PY'
+import json, mmap, os, secrets, socket, struct, sys, threading, time, zlib
+import phonequeue
 cmd, data = sys.argv[1], sys.argv[2]
-q = os.path.join(data, "tmp/x86sim-openurl")
-logp = os.path.join(data, "var/log/x86sim-openurl.log")
+queue = phonequeue.Queue(data)
 
 class Watch(threading.Thread):
     """Samples every frame simfb publishes (layout: simfb2png.py, docs/protocols/SIMFB.md): a checksum of every 4th
@@ -208,87 +208,30 @@ def settled(w, base, since, content, timeout, after=0):
                                                   for f in w.frames))
     return "-" if r is None else "%.2f" % r
 
-def put(line):
-    staging = "%s.new.devloop.%d.%s" % (q, os.getpid(), secrets.token_hex(4))
-    with open(staging, "w") as f:
-        f.write(line + "\n")
-    with open(q + ".lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        for _ in range(100):                 # up to 10 s for an earlier request to be taken
-            if not os.path.exists(q):
-                break
-            time.sleep(0.1)
-        os.rename(staging, q)
-    return line
-
-def unqueue(line):                           # an unanswered request nobody took: don't leave it for the next boot
-    try:
-        if open(q).read() == line + "\n":
-            os.unlink(q)
-    except FileNotFoundError:
-        pass
-
-def wait(pos, match, timeout):
-    end, buf = time.time() + timeout, b""
-    while time.time() < end:
-        try:
-            with open(logp, "rb") as f:
-                f.seek(0, 2)
-                if f.tell() < pos:
-                    pos = 0
-                f.seek(pos)
-                b = f.read()
-        except FileNotFoundError:
-            b = b""
-        if b:
-            pos += len(b)
-            buf += b
-            *lines, buf = buf.split(b"\n")
-            for l in lines:
-                r = match(l.decode("utf-8", "replace").rstrip("\r"))
-                if r is not None:
-                    return r
-        time.sleep(0.05)
-    return None
-
-def end_of_log():
-    try:
-        return os.path.getsize(logp)
-    except FileNotFoundError:
-        return 0
-
 def request(obj, timeout):
     rid = secrets.token_hex(6)
-    pos = end_of_log()
-    put("req %s %s" % (rid, json.dumps(obj)))
     key = "result %s " % rid
-    r = wait(pos, lambda l: json.loads(l[len(key):]) if l.startswith(key) else None, timeout)
-    if r is None:
-        unqueue("req %s %s" % (rid, json.dumps(obj)))
-    return r
+    return queue.ask("req %s %s" % (rid, json.dumps(obj)),
+                     lambda l: json.loads(l[len(key):]) if l.startswith(key) else None, timeout, obj["cmd"])
 
 if cmd == "ping":                            # any request answers; an unknown one at once
-    r = request({"cmd": "devloop-ping"}, float(sys.argv[3]))
-    if r is None:
-        sys.exit("no answer from com.x86sim.openurl (see %s)" % logp)
+    if request({"cmd": "devloop-ping"}, float(sys.argv[3])) is None:
+        sys.exit("no answer from com.x86sim.openurl")
     print("openurl answers")
 elif cmd == "install":                       # path relative to data
     rel = sys.argv[3]
-    pos = end_of_log()
-    put("install " + rel)
-    l = wait(pos, lambda l: l if l.startswith("install ") and rel in l else None, 150)
+    l = queue.ask("install " + rel, lambda l: l if l.startswith("install ") and rel in l else None, phonequeue.INSTALL,
+                  "install", True)
     if l is None:
-        unqueue("install " + rel)
-        sys.exit("install: no answer in 150 s (see %s)" % logp)
+        sys.exit(1)
     print(l)
     if not l.endswith(": ok"):
         sys.exit(1)
 elif cmd == "uninstall":
     bid = sys.argv[3]
-    pos = end_of_log()
-    put("uninstall " + bid)
-    l = wait(pos, lambda l: l if l.startswith("uninstall %s:" % bid) else None, 60)
-    print(l or "uninstall: no answer in 60 s")
+    l = queue.ask("uninstall " + bid, lambda l: l if l.startswith("uninstall %s:" % bid) else None,
+                  phonequeue.UNINSTALL, "uninstall", True)
+    print(l or "uninstall: no answer")
 elif cmd == "delta":                         # delta <.app> <bundle id>: exit 3 when it takes a full install
     import filecmp, glob, plistlib, shutil
     app, bid = sys.argv[3].rstrip("/"), sys.argv[4]
@@ -339,7 +282,7 @@ elif cmd == "launch":                        # launch <bid> [calm]: prints the a
     t0 = time.time()
     r = request({"cmd": "launch", "bundle": sys.argv[3], "terminate": True}, 130)
     if r is None:
-        sys.exit("launch: no answer in 130 s (see %s)" % logp)
+        sys.exit(1)
     print(json.dumps(r))
     if not r.get("ok"):
         sys.exit(1)

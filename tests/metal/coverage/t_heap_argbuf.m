@@ -47,6 +47,55 @@ MC_TEST(heap, private_heap, "MTLDevice newHeapWithDescriptor:;MTLHeap newBufferW
 	return MC_PASS;
 }
 
+// What a streaming app reads to know whether a heap has room: the sizes the device gives for a heap's resources, and
+// the bytes a heap says are used, which come back as its resources are freed or made aliasable.
+MC_TEST(heap, sizes_and_reuse, "MTLDevice heapTextureSizeAndAlignWithDescriptor:;MTLDevice heapBufferSizeAndAlignWithLength:options:;"
+        "MTLHeap usedSize;MTLHeap currentAllocatedSize;MTLHeap maxAvailableSizeWithAlignment:;MTLResource makeAliasable") {
+	struct { const char* n; MTLTextureType type; MTLPixelFormat f; NSUInteger w, h, d, layers, mips, samples, bytes; } ts[] = {
+		{ "rgba8", MTLTextureType2D, MTLPixelFormatRGBA8Unorm, 256, 256, 1, 1, 1, 1, 256 * 256 * 4 },
+		{ "rgba16f mips", MTLTextureType2D, MTLPixelFormatRGBA16Float, 256, 256, 1, 1, 9, 1, (65536 + 16384 + 4096 + 1024 + 256 + 64 + 16 + 4 + 1) * 8 },
+		{ "r8 cube", MTLTextureTypeCube, MTLPixelFormatR8Unorm, 128, 128, 1, 1, 1, 1, 128 * 128 * 6 },
+		{ "rgba8 4x", MTLTextureType2DMultisample, MTLPixelFormatRGBA8Unorm, 256, 256, 1, 1, 1, 4, 256 * 256 * 4 * 4 },
+		{ "r32f 3d", MTLTextureType3D, MTLPixelFormatR32Float, 64, 64, 64, 1, 1, 1, 64 * 64 * 64 * 4 },
+		{ "rg16f array", MTLTextureType2DArray, MTLPixelFormatRG16Float, 128, 128, 1, 8, 1, 1, 128 * 128 * 4 * 8 },
+	};
+	for (size_t i = 0; i < sizeof ts / sizeof *ts; i++) {
+		MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+		d.textureType = ts[i].type; d.pixelFormat = ts[i].f; d.width = ts[i].w; d.height = ts[i].h; d.depth = ts[i].d;
+		d.arrayLength = ts[i].layers; d.mipmapLevelCount = ts[i].mips; d.sampleCount = ts[i].samples;
+		d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+		if (ts[i].type == MTLTextureType3D) d.usage = MTLTextureUsageShaderRead;
+		MTLSizeAndAlign s = [dev heapTextureSizeAndAlignWithDescriptor:d];
+		MC_CHECK(s.size >= ts[i].bytes && s.size <= ts[i].bytes * 2 && s.align && !(s.align & (s.align - 1)),
+			@"%s: size %lu align %lu for %lu bytes of texels", ts[i].n, (unsigned long)s.size, (unsigned long)s.align, (unsigned long)ts[i].bytes);
+		id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+		MC_CHECK(t.allocatedSize >= ts[i].bytes && t.allocatedSize <= ts[i].bytes * 2, @"%s: allocatedSize %lu for %lu bytes of texels",
+			ts[i].n, (unsigned long)t.allocatedSize, (unsigned long)ts[i].bytes);
+	}
+	MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
+	NSUInteger one = [dev heapBufferSizeAndAlignWithLength:1 << 20 options:MTLResourceStorageModePrivate].size;
+	hd.size = 4 * one; hd.storageMode = MTLStorageModePrivate;
+	id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+	MC_NOTNIL(h, nil);
+	MC_CHECK(h.usedSize == 0 && h.currentAllocatedSize >= hd.size, @"new heap: used %lu, allocated %lu", (unsigned long)h.usedSize, (unsigned long)h.currentAllocatedSize);
+	// 32 of them, one after another: more than the heap holds at once
+	for (int i = 0; i < 32; i++) @autoreleasepool {
+		MC_CHECK([h maxAvailableSizeWithAlignment:4096] >= one, @"buffer %d: only %lu available, %lu used", i,
+			(unsigned long)[h maxAvailableSizeWithAlignment:4096], (unsigned long)h.usedSize);
+		id<MTLBuffer> b = [h newBufferWithLength:1 << 20 options:MTLResourceStorageModePrivate];
+		MC_NOTNIL(b, nil);
+		MC_CHECK(h.usedSize >= 1 << 20, @"used %lu with a 1 MB buffer", (unsigned long)h.usedSize);
+		if (i & 1) {
+			[b makeAliasable];
+			MC_CHECK(b.isAliasable, @"isAliasable NO");
+			MC_CHECK(h.usedSize == 0, @"used %lu after makeAliasable", (unsigned long)h.usedSize);
+		}
+		b = nil;
+	}
+	MC_CHECK(h.usedSize == 0, @"used %lu with every buffer freed", (unsigned long)h.usedSize);
+	return MC_PASS;
+}
+
 MC_TEST(heap, shared_heap, "MTLDevice newHeapWithDescriptor:;MTLHeap newBufferWithLength:options:") {
 	MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
 	hd.size = 1 << 20; hd.storageMode = MTLStorageModeShared;

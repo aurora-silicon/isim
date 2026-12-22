@@ -1,6 +1,6 @@
 # Lean profile (native isim)
 
-Goal (Dj): "as thin, lean and native as possible". This lists what the native setup does to stay small (minimal RAM,
+The goal is a setup as thin, lean and native as possible. This lists what the native setup does to stay small (minimal RAM,
 few processes, near-zero idle CPU, fast boot, small install), what each change saves and how to turn it on or off.
 Tools: `tools/native/mkdev.py` (job set `lean` and the knobs), `tools/native/build.sh` / `run.sh`, and
 `tools/native/lean/`.
@@ -28,7 +28,7 @@ Native private dirty by process (MB, `lean/census.py`, 60 s; **D** = Darling's o
 | backboardd | 40.6 | 107 | 0.13 | keep (the 36 MB simfb ring is 3x1206x2622x4) |
 | MercuryPosterExtension | 35.1 | 113 | 0 | keep: SpringBoard hosts it and draws the wallpaper through it |
 | darlingserver | 32.9 | 38 | 1.67 | keep (stack leak, see #11) |
-| Spotlight | 29.6 | 187 | 0 | parked (ISIM_PARK, default) |
+| Spotlight | 29.6 | 187 | 0 | parked for this measurement |
 | PosterBoard | 22.9 | 118 | 0 | **not started** once the wallpaper snapshot exists (`lean`) |
 | InputUI | 17.3 | 59 | 0 | on demand; jetsam-lite reaps it |
 | lsd, iconservicesagent, launchd_sim, sleepd, runningboardd, appprotectiond, UserEventAgent, containermanagerd x2 | ~120 | ~290 | 0 | keep (boot, install, launch) |
@@ -46,10 +46,10 @@ Native private dirty by process (MB, `lean/census.py`, 60 s; **D** = Darling's o
 The home-screen wallpaper does not need PosterBoard. SpringBoard starts MercuryPosterExtension itself ("launch job
 demand") and draws the saved poster snapshot
 `data/.../PRBPosterExtensionDataStore/*/Extensions/*/configurations/*/versions/*/RuntimeSnapshot-<hw>-home.*`.
-Evidence on pc (x86 reference, iPhone 17 Pro 27.3):
+Evidence (x86 reference, iPhone 17 Pro 27.3):
 - The warm reference boot's launchd log has no PosterBoard job at all, and its home shot shows the full wallpaper.
-- A fresh device with no PosterBoard and no poster store has a **black** home. This is what Dj saw on the native
-  `sb` default.
+- A fresh device with no PosterBoard and no poster store has a **black** home. This is what the native
+  `sb` default showed.
 
 So mkdev checks for the snapshot (`has_snapshot`, a port of x86sim `boot/jobs.rs`; it checks the snapshot's
 AssetSize x Scale against the screen). In `lean`:
@@ -60,7 +60,7 @@ AssetSize x Scale against the screen). In `lean`:
 - The golden key is computed from the job set before this addition, so `--golden-key lean` matches.
 
 **Saving:** PosterBoard only: 22.9 MB private dirty, 118 MB PSS, one process and ~1 s of boot (sb 9.0 s vs sbp
-10.0 s). MercuryPosterExtension stays, because it is the wallpaper. **Not yet checked on m3:** the first home shot of
+10.0 s). MercuryPosterExtension stays, because it is the wallpaper. **Not yet checked on the M3 Pro:** the first home shot of
 a seeded lean device must show the wallpaper. If it is black, use `ISIM_JOBSET=sbp` and report it.
 
 What `lean` also changes (each overridable):
@@ -81,7 +81,7 @@ What `lean` also changes (each overridable):
 | `ISIM_MALLOC="MallocSpaceEfficient=1,MallocNanoZone=0"` | malloc env for every job except SpringBoard and backboardd | unset |
 | `ISIM_SCALE=2` | 804x1748 @2x screen instead of 1206x2622 @3x (caps, displays[0], `SIMULATOR_MAINSCREEN_*`); points stay 402x874 | 3 |
 | `ISIM_A11Y_LEAN=1` | Reduce Motion + Reduce Transparency (`com.apple.Accessibility`) | off (visible change) |
-| `ISIM_PARK` | UI apps that pause forever at start (simshim) | `Spotlight` (already default) |
+| `ISIM_PARK` | UI apps that pause forever at start (simshim) | none |
 | `ISIM_MTLC_IDLE=<s>` | an MTLCompilerService exits after it has been idle that long (simshim; `0`: never) | 30 |
 
 `ISIM_SCALE` != 3 is part of the golden key (the snapshot is per screen size). The other knobs are not, because they
@@ -93,10 +93,10 @@ do not change `data/`.
 |---|---|---|---|
 | 1 | `lean` set: no PosterBoard once the snapshot exists | 22.9 MB pd, 118 MB PSS, ~1 s boot | default |
 | 2 | golden devices (GOLDEN.md, `build.sh golden`, `run.sh --make-golden`) | first boot 43 s -> warm; carries the wallpaper snapshot and the shader caches | on `native` (e54c694f) |
-| 3 | park Spotlight | ~26 MB pd, ~180 MB PSS | default (ISIM_PARK) |
+| 3 | park Spotlight | ~26 MB pd, ~180 MB PSS | opt-in with `ISIM_PARK=Spotlight.app`, disables search |
 | 4 | Darling daemons on demand / off (`lean/darling-daemons-lean.sh`) | 62 MB pd, 9 processes, 0.15% CPU | opt-in, run once per prefix |
 | 5 | LaunchEvents trim, lazy syslogd | ~18 MB pd, 3 processes | default in `lean` |
-| 6 | `ISIM_QUIET=1` | CPU and boot time (no os_log formatting) | opt-in, A/B pending |
+| 6 | `ISIM_QUIET=1` | CPU and boot time (no os_log formatting) | opt-in, no clear drag latency gain on Neo |
 | 7 | `ISIM_SCALE=2` | est. 40-60 MB pd (simfb ring 36 -> 16 MB, CA backing stores) | opt-in, experimental |
 | 8 | `ISIM_MALLOC` | est. 0.5-1 MB per small daemon | opt-in, A/B pending |
 | 9 | `lean/jetsam-lite.py` | 10-30 MB at home; bounds growth in the xtool loop | opt-in |
@@ -185,7 +185,7 @@ self reference of suspended threads too; verify by counting stacks over 10 minut
    `thaw`. Frozen it uses 0 CPU; `memory.reclaim` pushes its pages to zram (the iOS compressor equivalent). CRIU-style
    snapshots are not worth it (darlingserver Mach state, memfds and the userns make restore fragile).
 
-## Apply order / A/B on m3
+## Apply order / A/B on an M3 Pro
 
 ```sh
 tools/native/build.sh shutdown && tools/native/lean/darling-daemons-lean.sh      # #4, once per prefix
@@ -222,13 +222,96 @@ which goes again 30 s later, and nothing draws blank or grey.
 Must keep working: boot to home, app install/launch (installd, lsd, containermanagerd), the xtool app run, screenshots
 (simfb) and input (indigohid).
 
+## Measuring (`lean/bench.sh`, `devprofile.py`, `workload.py`, `park.sh`)
+
+```sh
+ISIM_SCOPE=1 tools/native/lean/bench.sh OUT            # one measured warm boot of $ISIM_DEVICE; OUT/summary.txt
+python3 tools/native/lean/devprofile.py $ISIM_DEVICE --secs 30 --dedup --why   # read-only profile of a booted device
+python3 tools/native/lean/workload.py $ISIM_DEVICE --out OUT [--steps ...]     # scripted, timed use
+tools/native/lean/park.sh OUT                          # isim stop / parked / isim boot / checklist / prewarm
+```
+
+- **devprofile.py** finds the device's processes through its systemd slice (`isim-<device>.slice`; else the
+  darlingserver and mtlvk of $ISIM_WORK), samples them twice over `--secs` and prints per process USS, PSS, private
+  dirty, swap, CPU % and wakeups/s (voluntary + involuntary context switches of all threads); private dirty by kind
+  (`anon`, `cache-TEXT/DATA/RO` for the shared cache, `memfd:<name>`, `file:<name>`); the slice's memory.stat, split
+  per scope (container and mtlvk); and the hottest threads. `--dedup` hashes every present anonymous page of every
+  process and counts zero and duplicate pages (what same-page merging would free); `--why` samples
+  `/proc/<pid>/task/<tid>/syscall` of the 12 most-woken threads for 3 s (futex with or without timeout, epoll,
+  recvmsg, ...); `--starts T0` lists process start times from the boot's start.
+- **workload.py** drives the device through `simhid.sock` and openurl and times what the ring shows (it stamps
+  `want_ns` so simfb publishes every frame while it watches): input to first changed frame, settled time, frames.
+  Steps: `settle` (boot start to Home settled), `swipe1`, `home`, `swipes`, `today`, `spotlight`, `apps` (Settings,
+  Safari, Maps, Photos; cold launches), `warm-apps` (each launched in the background first), `front-apps` (only
+  the bring-to-front half, for apps `isim prewarm` launched). PNGs of each step at half size.
+- **bench.sh** = boot + settle + start times + bootline + 30 s idle profile (`--dedup --why`) + workload + idle
+  again + drag latency (`host/simfb/drag_latency.py`) + freeze/reclaim/thaw + `park.sh` + disk footprint, logs.
+- **Kits for the Macs** (`run-kit.sh` + `kit.env` in the lean scratch dir): reflink copies of an existing install
+  under `/var/tmp/isim-lean/<run>`, one `bench.sh` first boot and warm boot per configuration, nothing else written.
+
+## One copy of identical pages (KSM, `ISIM_KSM=1`)
+
+Every sim process has its own anonymous copy of data that is the same in all of them (libSystem, objc and CF
+state built at startup, zero-filled pages). `devprofile.py --dedup` counts it. Kernel same-page merging folds those
+pages into one copy-on-write page: `ISIM_KSM=1 build.sh boot` starts the container through `lean/ksm.py exec`, which
+sets `PR_SET_MEMORY_MERGE` (no privilege needed; it is inherited across fork and exec, so darlingserver, launchd_sim
+and every app get it). The merging itself runs only while the host's ksmd does:
+`echo 1 > /sys/kernel/mm/ksm/run` (root, the owner's decision; `use_zero_pages=1` also folds zero pages). ksmd
+costs CPU while it scans, so the lean way is to run it for a while after a boot and park, then stop it
+(`run=0` keeps what is merged). `python3 tools/native/lean/ksm.py status $ISIM_DEVICE` shows ksmd's state and what
+each process has merged.
+
+## Touch to photon: what isim adds
+
+The path of a drag on a native device:
+1. isim-view sends presses and releases to `simhid.sock` immediately. For motion it sends the latest
+   position at each Wayland pointer or touch frame. The interactive socket connects and writes
+   without blocking the display loop. A full socket queues commands in order and wakes the loop
+   when writable. A lost connection or a backlog over 64 KiB discards pending bytes with a warning.
+   Shutdown makes a final attempt to send releases with a 300 ms write timeout.
+2. indigohid hands it to SimulatorHID (backboardd). Downs and ups go at once. Moves follow SimulatorKit's rule
+   (`indigo.h` `ind_touch`).
+   - At 120 Hz the first displacement and changes in finger count go immediately. Later moves
+     within 8 ms of the last sample share one pending position. The newest position wins.
+   - At 60 Hz, such a move is dropped.
+3. CA renders and metalhostd sends the work to mtlvk, the GPU runs it, and mtlvk reports completion
+   (`gpu_completed` in simfb). This part, and isim-view's Wayland present, belong to the mtlvk/driver side.
+4. simfb holds the newest ready frame for the next `SIMFB_HZ` slot, including for dma-buf viewers.
+   It sends a 56-byte notice over `simfb.dmabuf.sock` without copying pixels. The viewer commits the
+   newest imported frame immediately, even when a previous frame callback is pending. The compositor
+   controls when it appears. During Wayland backpressure the viewer keeps the latest frame pending,
+   services input and retries its buffered commit on writability. It returns each surface after
+   compositor release. If the socket fills, the viewer retries queued releases as soon as the socket can accept them.
+
+The `submit_to_publish_ms` measurement in `drag_latency.py` includes both GPU completion and refresh
+pacing. Measure presentation separately with `isim-view --trace-present` on a controlled workload.
+
+Scheduling also affects latency.
+
+- **A login prewarm's priority.** `isim prewarm --at-login` ran with `Nice=10`. Every simulator process
+  inherited it and kept it after the thaw, because an unprivileged process cannot lower its nice value again.
+  The unit now lowers the slice's `CPUWeight` for the boot only.
+
+- **darlingserver's priority.** Every Mach call and trap of every simulator process waits on darlingserver.
+  Upstream raises it to nice -10 so a call does not queue behind the work of the very processes waiting for it.
+  A rootless holder cannot lower a nice value, so darlingserver ran at 0, and the boot log warned "failed to set
+  darlingserver's nice value". With `ISIM_SCOPE=1` a boot now moves darlingserver into a scope of its own in the
+  device's slice, with `CPUWeight` `ISIM_DS_WEIGHT` (default 1000 against the container's 100; nice -10 is 9.3
+  times nice 0). This needs no privilege, and the slice still freezes, thaws and reclaims as one.
+
+Nothing else in isim's boot, scopes or park/thaw changes nice values, weights or real-time priorities.
+
 ## Tools (`tools/native/lean/`)
 
 | file | what |
 |---|---|
+| `bench.sh`, `devprofile.py`, `workload.py`, `park.sh` | measured boot, profile, scripted use, park lifecycle ("Measuring") |
+| `ksm.py` | same-page merging: `exec` (opt a process tree in), `status` |
 | `census.py` | 60 s per-process PSS / private dirty / CPU sampler of the container |
 | `dirtymap.py` | per-mapping private-dirty breakdown of one process |
 | `bootline.py` | boot critical-path timeline from launchd's flat log |
+| `spawnprof.py`, `spawnprobe.c` (`arm64/`) | where one process spawn goes: a probe spawned through the openurl job, fork / exec-to-constructor / exit, the child's CPU vs run-queue vs blocked time, darlingserver's CPU, dyld's library and initializer lines (bench.sh `LEAN_SPAWNPROF=1`; `build/mac-build-arm64-shims.sh spawnprobe`) |
+| `touchtrace.py` | per-hop timeline of a drag's first changed frame (bench.sh `LEAN_TOUCHTRACE=1`) |
 | `jetsam-lite.py` | native jetsam (idle daemons, suspended apps) |
 | `mtlc.py` | the MTLCompilerService processes: PSS / private dirty table, or `--watch S` for their exits and relaunches |
 | `darling-daemons-lean.sh` | Darling daemon overrides (on demand / off), undo with `ISIM_DARLING_DAEMONS=restore` |

@@ -1,0 +1,96 @@
+GameKit harness touch marker: after its render pass the renderer blits a 64x64-point black or white square
+into the drawable; the adapter takes the marker from the Swift glue.
+
+diff -ruN a/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.h b/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.h
+--- a/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.h
++++ b/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.h
+@@ -20,5 +20,6 @@
+ - (void)setTranslation:(float)offsetZ offsetY:(float)offsetY;
+ - (void)setLODChoice:(int)lodChoice;
+ - (void)setTopologyChoice:(int)topologyChoice;
++- (void)setMarkerX:(int)x y:(int)y size:(int)size white:(BOOL)white;
+ 
+ @end
+diff -ruN a/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.mm b/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.mm
+--- a/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.mm
++++ b/MeshShadersMetalCPP/Adapter/AAPLRendererAdapter.mm
+@@ -83,4 +83,12 @@
+     _pRenderer->topologyChoice = topologyChoice;
+ }
+ 
++- (void)setMarkerX:(int)x y:(int)y size:(int)size white:(BOOL)white
++{
++    _pRenderer->markerX = x;
++    _pRenderer->markerY = y;
++    _pRenderer->markerSize = size;
++    _pRenderer->markerWhite = white;
++}
++
+ @end
+diff -ruN a/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp b/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp
+--- a/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp
++++ b/MeshShadersMetalCPP/Renderer/AAPLRenderer.cpp
+@@ -470,12 +470,40 @@
+                                          MTL::Size(AAPLMaxTotalThreadsPerMeshThreadgroup, 1, 1));
+ 
+     pRenderEncoder->endEncoding();
++    drawMarker(pCommandBuffer, pView->currentDrawable()->texture());
+     pCommandBuffer->presentDrawable(pView->currentDrawable());
+     pCommandBuffer->commit();
+ 
+     pPool->release();
+ }
+ 
++/// GameKit harness: copies the black or white touch marker into the drawable (the view's framebufferOnly is off).
++void AAPLRenderer::drawMarker(MTL::CommandBuffer* pCommandBuffer, MTL::Texture* pTarget)
++{
++    size_t w = std::min<size_t>(markerSize, pTarget->width() > (size_t)markerX ? pTarget->width() - markerX : 0);
++    size_t h = std::min<size_t>(markerSize, pTarget->height() > (size_t)markerY ? pTarget->height() - markerY : 0);
++    if (w == 0 || h == 0)
++        return;
++    size_t bytes = (size_t)markerSize * markerSize * 4;
++    if (_markerBytes != bytes)
++    {
++        for (int i = 0; i < 2; i++)
++        {
++            if (_pMarkerBuffer[i])
++                _pMarkerBuffer[i]->release();
++            _pMarkerBuffer[i] = _pDevice->newBuffer(bytes, MTL::ResourceStorageModeShared);
++            uint32_t* pixels = (uint32_t*)_pMarkerBuffer[i]->contents();
++            for (size_t p = 0; p < bytes / 4; p++)
++                pixels[p] = i ? 0xFFFFFFFFu : 0xFF000000u; // BGRA8: opaque white, opaque black
++        }
++        _markerBytes = bytes;
++    }
++    MTL::BlitCommandEncoder* pBlit = pCommandBuffer->blitCommandEncoder();
++    pBlit->copyFromBuffer(_pMarkerBuffer[markerWhite ? 1 : 0], 0, markerSize * 4, bytes, MTL::Size(w, h, 1),
++                          pTarget, 0, 0, MTL::Origin(markerX, markerY, 0));
++    pBlit->endEncoding();
++}
++
+ /// Responds to changes in the drawable's size or the device's orientation.
+ void AAPLRenderer::drawableSizeWillChange(CGSize size)
+ {
+diff -ruN a/MeshShadersMetalCPP/Renderer/AAPLRenderer.hpp b/MeshShadersMetalCPP/Renderer/AAPLRenderer.hpp
+--- a/MeshShadersMetalCPP/Renderer/AAPLRenderer.hpp
++++ b/MeshShadersMetalCPP/Renderer/AAPLRenderer.hpp
+@@ -29,6 +29,9 @@
+     float offsetZ{0};
+     int lodChoice{0};
+     int topologyChoice{2};
++    // GameKit harness: the touch marker, in drawable pixels (size 0: none).
++    int markerX{0}, markerY{0}, markerSize{0};
++    bool markerWhite{false};
+     
+ private:
+     static constexpr size_t AAPLMaxFramesInFlight = 3;
+@@ -52,6 +55,9 @@
+     std::vector<AAPLIndexType> meshIndices;
+     std::vector<AAPLMeshInfo> meshInfo;
+     
++    MTL::Buffer* _pMarkerBuffer[2]{nullptr, nullptr};
++    size_t _markerBytes{0};
++    void drawMarker(MTL::CommandBuffer* pCommandBuffer, MTL::Texture* pTarget);
+     void updateStage();
+     void makeMeshlets();
+     void makeMeshletColors();

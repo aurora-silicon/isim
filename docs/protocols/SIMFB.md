@@ -18,13 +18,36 @@ anyway).
   `SIMFB_DISPLAYS=1` forces one display.
 - **Apple TV.** Its screen is the device type's `tvOut` display; simfb reports it as an external display (SFB type 1)
   with an sRGB mode, as Apple's tvOS simulator does (`SIMFB_DISPLAY_TYPE` overrides).
-- **Backpressure.** `SFBSwapchainSwapBegin` returns only once fewer than `SIMFB_MAX_INFLIGHT` (default 1) of the
+- **Backpressure.** `SFBSwapchainSwapBegin` returns only once fewer than `SIMFB_MAX_INFLIGHT` of the
   display's presents still wait for the GPU, waiting at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns
   the wait off). Apple's render server cannot start a frame before a swapchain surface is free; without this the
-  render server queued more frames than a slow GPU could draw.
+  render server queued more frames than a slow GPU could draw. The default is 1. It rises to 2 for a display
+  while the release gate is enabled and every connected dma-buf viewer promises releases. A display with no
+  dma-buf viewers stays at 1. An explicit limit always wins.
 - **Pacing.** A present whose GPU work is done is published at the next refresh slot after the previous publish
   (`SIMFB_HZ`, default 60; 0 publishes at once); a newer ready present replaces one still waiting (counted as
-  superseded).
+  superseded). This applies to the ring and to dma-buf viewers alike, so a display never gets more frames a second
+  than its refresh rate, even when the render server renders more (it also renders transactions between its refresh
+  ticks). The slot grid follows the frames' phase: a present early by under a quarter period moves the grid by up to
+  an eighth of a period, so a steady stream at the refresh rate is published as it comes. Those moves come out of a
+  budget of a quarter period, refilled at a sixteenth of a period a second (whole again after a pause), so a stream a
+  little faster than the display is held to its slots too rather than published at its own rate.
+
+## Zero-copy dma-buf scanout
+
+The display socket carries 56-byte little-endian messages in both directions over an AF_UNIX stream.
+The first fields are `op` (u32), IOSurface ID `sid` (u32) and `f0` (u64). simfb sends SURFACE (1) with
+the memfd via SCM_RIGHTS, then FRAME (2) with a sequence number in `f0` whenever the surface is ready.
+
+A viewer can send HELLO (3) on connect with bit 0 of `f0` set. It then owes a RELEASE (4) with the FRAME's
+`sid` and sequence when Wayland releases the buffer, the viewer destroys it or it skips the frame.
+This includes the cached frame sent on connect. A release older than the latest FRAME for that surface
+on that connection has no effect. Disconnecting clears the viewer's holds.
+
+Before submitting GPU writes, simfb waits for all such readers of the command buffer's render targets.
+`SIMFB_RELEASE_WAIT_MS` limits the whole commit's wait to 25 ms by default. A timeout lets that commit
+proceed and leaves the holds in place. Set it to 0 to disable the gate. These are guest environment
+variables, so native device creation accepts e.g. `ISIM_SIMENV_SIMFB_RELEASE_WAIT_MS=0`.
 
 ## Frame ring
 

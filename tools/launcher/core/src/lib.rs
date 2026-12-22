@@ -48,6 +48,7 @@ pub mod devapp;
 pub mod devdelete;
 pub mod discover;
 pub mod dyldcache;
+pub mod flatmetal;
 /// a command's failure with its exit status (x86sim ctl)
 pub mod exit;
 pub mod features;

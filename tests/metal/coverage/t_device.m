@@ -14,7 +14,20 @@ MC_TEST(device, identity, "MTLDevice name;MTLDevice registryID;MTLDevice maxThre
 		(unsigned long)dev.argumentBuffersSupport + 1, (unsigned long)dev.readWriteTextureSupport,
 		(unsigned long)dev.maxThreadgroupMemoryLength];
 	MC_CHECK(dev.name.length > 0, @"no name");
+	MC_CHECK(dev.recommendedMaxWorkingSetSize >= 256ull << 20, @"workingSet %llu bytes", dev.recommendedMaxWorkingSetSize);
 	MC_CHECK(t.width >= 256, @"maxThreadsPerThreadgroup %lu", (unsigned long)t.width);
+	return MC_PASS;
+}
+
+// Counter sampling: with no counter set an app has nothing to make a sample buffer of, so it never attaches one that
+// nothing would write. Apple's simulator client still answers YES for the draw, dispatch and blit points.
+MC_TEST(device, counters, "MTLDevice counterSets;MTLDevice supportsCounterSampling:;MTLDevice newCounterSampleBufferWithDescriptor:error:") {
+	NSUInteger sets = dev.counterSets.count, points = 0;
+	for (MTLCounterSamplingPoint p = MTLCounterSamplingPointAtStageBoundary; p <= MTLCounterSamplingPointAtBlitBoundary; p++)
+		if ([dev supportsCounterSampling:p]) points |= 1u << p;
+	[detail appendFormat:@"%lu counter sets, sampling points %#lx", (unsigned long)sets, (unsigned long)points];
+	if (sets) return MC_PASS;  // Metal's own validation holds the rest
+	MC_CLIENT_CHECK(!points, @"sampling points offered with no counter set");
 	return MC_PASS;
 }
 

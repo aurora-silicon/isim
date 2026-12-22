@@ -19,9 +19,9 @@ Rebuild: `cd build-base && nice -n 19 ninja -j12 && DESTDIR=/var/tmp/isim/dinst 
 1. **"Library not loaded: /usr/lib/libSystem.B.dylib … incompatible platform"**
    - dyld_sim silently skipped the shared cache. Its F_ADDFILESIGS_RETURN / FOR_DYLD_SIM fcntl must report coverage up to the cache's code signature, and darlingserver cannot parse the cache's signature, so it returned an error.
    - Fix: xnu `47b8e6fa`. When the policy is not enforcing, cover the file up to its signature blob offset.
-2. **SIGSEGV in dyld_sim after `mrs Xt, TPIDRRO_EL0`**
+2. **SIGSEGV in dyld_sim after it reads the thread register TPIDRRO_EL0**
    - That register reads 0 on Linux.
-   - Fix: dyld `8e040a2`. dyld's sSysCalls mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Darwin TSD reads become `mrs tpidr_el0; ldr [native slot]`, lone reads become a UDF trap, and CPU-number reads become rseq loads.
+   - Fix: dyld `8e040a2`. dyld's sSysCalls mmap slot is wrapped by `simMmap`, and dyld_sim's own segments are rewritten. Reads of Darwin's thread-specific data go to a slot of the native thread, lone reads become a UDF trap, and CPU-number reads become rseq loads.
 3. **Swift/Foundation rc=133**
    - Cause: `brk` in libsystem_featureflags, "BUG IN CLIENT OF LIBFEATUREFLAGS: No SIMULATOR_ROOT".
    - Fix: env only (simenv.sh). No code change.
@@ -76,7 +76,7 @@ Before the fix, the whole 2.1 GB cache was resident in each process (as Private_
    Fix: darlingserver 0503cda (`DTAPE_USER_VA_END` on `__aarch64__`, also used for `map->max_offset`).
 9. **SpringBoard SIGTRAP every ~23 s**. Path: AppPredictionClient -> ProactiveSupport -> InternationalTextSearch
    ICU tokenizer -> sqlite `fts3TokenizerFunc`. sqlite checks every tokenizer pointer with `mincore(ptr, 8)` and runs
-   `brk #1` on failure. The fork aligned mincore to 4K, which gives EINVAL on 16K pages. Fix: xnu 17610576 aligns to
+   a trap on failure. The fork aligned mincore to 4K, which gives EINVAL on 16K pages. Fix: xnu 17610576 aligns to
    `vm_page_size` and retries at 16K/64K.
 10. **Boot overlay held ~2.5 min**. backboardd's "Accessibility ready in 52 s". The main thread sat in BackBoard.axbundle
     +initialize -> `_AXSInvertColorsSetEnabled` -> `__copyValuePreferenceApp` -> `[AXBackBoardServer

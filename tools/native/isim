@@ -5,17 +5,31 @@
 # usage: isim [-d DEVICE] COMMAND [ARGS]
 #   boot [DEVICE] [--jobset SET]   boot the device and wait for its home screen: a warm boot when the device exists, else
 #                   a new device of SET (default lean) first, seeded from that set's golden when there is one. Returns
-#                   at once when the device is up; resumes it when it is suspended
-#   view [ARGS]     the device in a window (isim-view: --bezel, --fullscreen, --size WxH, --stats)
-#   shot [OUT.png]  a screenshot (default $ISIM_WORK/shots/<device>-<time>.png); prints its path
+#                   at once when the device is up; thaws it when it is parked. The first boot by hand (from a terminal)
+#                   also makes it the --at-login device (isim prewarm), so after the next host boot it thaws too
+#                   (ISIM_AT_LOGIN=0: not)
+#   view [ARGS]     the device in a window (isim-view: --no-bezel, --fullscreen, --size points|pixels|F, --stats).
+#                   A parked device thaws when its window opens and parks again when its last window closes
+#                   (ISIM_PARK_ON_CLOSE=0: it stays up)
+#   shot [OUT.png]  a screenshot (default $ISIM_WORK/shots/<device>-<time>.png); prints its path. A parked device
+#                   thaws for it and parks again
 #   install APP     install an app: an xtool/SwiftPM app dir (built first, as `devloop.sh build`) or a built .app
-#   launch APP|BUNDLEID   launch it, terminating a running copy
+#   launch APP|BUNDLEID [--keep]   launch it, terminating a running copy (--keep: bring a running one to the front)
 #   dev [watch|build|check] [APP] [OPTIONS]   the dev loop (devloop.sh): build, install, launch, tap, screenshots;
 #                   watch: on every save (devloop.sh watch). Boots the device first (isim boot) unless --no-boot
 #   pbpaste [--host]   the device's pasteboard on stdout (--host: into the host clipboard instead)
 #   pbcopy [--host | TEXT]   TEXT, stdin, or (--host) the host clipboard into the device's pasteboard
 #   suspend [--reclaim[=SIZE]] | resume   freeze / thaw the whole device (docs/native/RESUME.md)
-#   stop            shut the device down (the namespace holder stays)
+#   stop [--kill]   park the device: freeze it at Home and reclaim its memory (anonymous pages to zram/swap, clean
+#                   cache pages dropped), so the next `isim boot` thaws it in milliseconds instead of booting it.
+#                   --kill (or ISIM_PARK_ON_STOP=0, or a device not booted in a systemd slice) shuts it down instead.
+#                   Booting another device of the same work dir shuts a parked one down (one container per holder)
+#   prewarm [--apps BUNDLEID,...] [--at-login | --no-login]   boot the device and park it at Home once it is quiet, so
+#                   the next `isim boot` is a thaw; the apps (default: the last 4 that isim launch started on this
+#                   device; --apps "" for none) are launched in the background first, so they come to the front without
+#                   starting (isim launch --keep); --at-login installs a systemd --user unit that does this at every
+#                   login (and starts it now when nothing runs), --no-login removes it for good. A device asked for
+#                   meanwhile (isim boot, view, resume) is left up
 #   status [--cpu]  up or down, processes, PSS, CPU (--cpu: a 1 s sample too), frames, boot times
 #   doctor [--fix] [--du]   what this host has and lacks: Darling install and holder, user namespaces, runtime, golden,
 #                   Vulkan (ICD and device), mtlvk, isim-view and Wayland, audio (every sink 0 % and muted; --fix mutes
@@ -25,7 +39,8 @@
 # DEVICE: a name under $ISIM_WORK/devices (default iphone, or $ISIM_DEVICE) or a path. An x86sim device
 # (<x86sim data>/var/device-a64-<name>, as on the x86_64 reference) works too: boot / stop / suspend / resume go
 # through its x86sim CLI (ISIM_X86SIM, default <data>/x86sim.AppImage); the rest is the same.
-# Environment: ISIM_WORK (default ~/isim-native), ISIM_DEVICE, ISIM_JOBSET, ISIM_VIEW_BIN, and build.sh's.
+# Environment: ISIM_WORK (default ~/isim-native), ISIM_DEVICE, ISIM_JOBSET, ISIM_VIEW_BIN, and build.sh's. The native
+# compiler's settings come from $ISIM_WORK/native.env (native-env.sh).
 # Boots through isim have no time limit (ISIM_BOOT_TIMEOUT=0) and run in a systemd --user slice when the user
 # manager runs (ISIM_SCOPE=1, so suspend works; ISIM_SCOPE=0: not).
 set -eu
@@ -38,6 +53,8 @@ export ISIM_WORK=$W
 TREE=${ISIM_DARLING_TREE:-$W/dinst/opt}
 
 die() { echo "isim: $*" >&2; exit 1; }
+. "$N/native-env.sh"
+native_env
 setdev() {
 	case $1 in */*) DEV=${1%/} ;; *) DEV=$W/devices/$1 ;; esac
 	case $DEV in /*) ;; *) DEV=$PWD/$DEV ;; esac
@@ -95,7 +112,7 @@ now_ns() { ns "${EPOCHREALTIME/,/.}"; }
 holder() { # HP: the namespace holder's pid (tools/native/darling-holder.sh), if it lives
 	HP=
 	local p
-	[ -r "$W/run/userns.pid" ] && read -r p < "$W/run/userns.pid" || return 1
+	[ -r "${ISIM_RUN:-$W/run}/userns.pid" ] && read -r p < "${ISIM_RUN:-$W/run}/userns.pid" || return 1
 	[ -n "$p" ] && [ -e "/proc/$p/root/opt/isim/darling/bin/darling" ] && HP=$p
 }
 last_boot() { # BL: the latest boot's log (build.sh boot)
@@ -109,6 +126,16 @@ slice_cg() { # the device's systemd slice cgroup (build.sh ISIM_SCOPE=1 boots)
 	*[!A-Za-z0-9_]*) SLICE_CG=/sys/fs/cgroup$(systemctl --user show -p ControlGroup --value "isim-$(systemd-escape "$NAME").slice" 2>/dev/null) ;;
 	*) SLICE_CG=/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/isim.slice/isim-$NAME.slice ;;
 	esac
+}
+scope_default() { # ISIM_SCOPE=1 unless set: when the user's systemd manager runs
+	if [ -z "${ISIM_SCOPE+x}" ] && command -v systemd-run > /dev/null &&
+		[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/systemd/private" ]; then
+		export ISIM_SCOPE=1
+	fi
+}
+SL=
+slice_unit() { # SL: the device's systemd slice unit
+	case $NAME in *[!A-Za-z0-9_]*) SL=isim-$(systemd-escape "$NAME").slice ;; *) SL=isim-$NAME.slice ;; esac
 }
 frozen() {
 	slice_cg
@@ -160,6 +187,133 @@ state() {
 	if [ -e "$W/run/home.t" ] || grep -qs "Dismissing boot logo" "$DATA/var/log/com.apple.backboardd.log"; then ST=up; fi
 }
 
+# --- thaw by default: a prewarm boots the device in the background and parks it at Home
+# want: the device is asked for (isim boot, view, resume), so a prewarm that is booting or settling it leaves it up
+want() {
+	[ -z "${ISIM_PREWARMING:-}" ] && [ -z "$XDEV" ] && [ -d "$DEV" ] || return 0
+	echo "${EPOCHREALTIME/,/.}" > "$DEV/.isim-wanted" 2> /dev/null || true
+}
+wanted_since() { # wanted_since NS: asked for after NS, or a window shows it
+	local t
+	viewers
+	[ "$VIEWERS" = 0 ] || return 0
+	[ -r "$DEV/.isim-wanted" ] && read -r t < "$DEV/.isim-wanted" || return 1
+	ns "$t"
+	[ "$NS" -gt "$1" ]
+}
+# settle NS: wait until the device is quiet before it is parked. After Home it still works for 20-60 s (widget and
+# poster extensions, icon caches: 1.3-1.6 cores on Neo), and a device parked in the middle of that finishes it after
+# the thaw, under the first swipe. At least ISIM_PREWARM_SETTLE s (default 5), then until the slice used under
+# ISIM_PREWARM_QUIET % of one core (default 10) over 3 s, at most ISIM_PREWARM_SETTLE_MAX s (default 180).
+# Sets SETTLED (a line for the log); returns 1 when the device was asked for since NS.
+settle() {
+	local t0=$1 min=${ISIM_PREWARM_SETTLE:-5} max=${ISIM_PREWARM_SETTLE_MAX:-180} q=${ISIM_PREWARM_QUIET:-10}
+	local i u k v us=()
+	SETTLED=
+	slice_cg
+	for ((i = 0; ; i++)); do
+		wanted_since "$t0" && return 1
+		u=
+		if [ -r "$SLICE_CG/cpu.stat" ]; then
+			while read -r k v; do [ "$k" != usage_usec ] || u=$v; done < "$SLICE_CG/cpu.stat"
+		fi
+		us+=("$u")
+		if [ "$i" -ge "$min" ]; then
+			# no slice (ISIM_SCOPE=0): the minimum only
+			[ -n "$u" ] || { SETTLED="settled ${i} s (no slice to measure)"; return 0; }
+			# usec over 3 s / 30000 = % of one core
+			if [ "$i" -ge 3 ] && [ -n "${us[i - 3]}" ] && [ $(((u - us[i - 3]) / 30000)) -lt "$q" ]; then
+				SETTLED="quiet after ${i} s ($(((u - us[i - 3]) / 30000)) % of a core)"
+				return 0
+			fi
+			if [ "$i" -ge "$max" ]; then
+				SETTLED="still busy after ${i} s; parked anyway"
+				[ "$i" -lt 3 ] || [ -z "${us[i - 3]}" ] || SETTLED="still busy after ${i} s ($(((u - us[i - 3]) / 30000)) % of a core); parked anyway"
+				return 0
+			fi
+		fi
+		sleep 1
+	done
+}
+# prepare_shaders SINCE_NS: walk the phone once through its system apps and screens (prepare.py), so their shaders compile
+# before someone waits for them. Only in a prewarm, where nobody does, and with the native compiler server, which names its
+# cache in SOCKET.cache. It ends when the device is asked for after SINCE_NS, or on Ctrl-C (3); the next prewarm goes on.
+prepare_shaders() {
+	local cache rc=0
+	[ -z "$XDEV" ] && [ -n "${ISIM_AGX_SOCKET:-}" ] || return 0
+	cache=$(readlink "$ISIM_AGX_SOCKET.cache") ||
+		{ echo "isim: prewarm: the compiler server on $ISIM_AGX_SOCKET keeps no cache (oncc.py --cache)" >&2; return 1; }
+	trap : INT
+	python3 "$N/prepare.py" "$DEV" "$cache" --wanted "$DEV/.isim-wanted" --since "$1" || rc=$?
+	trap - INT
+	[ "$rc" = 0 ] || [ "$rc" = 3 ]
+}
+# native_answers SECONDS: the native compiler's server takes connections, or does within that time
+native_answers() {
+	python3 - "$ISIM_AGX_SOCKET" "$1" << 'PY'
+import socket, sys, time
+end, said = time.monotonic() + float(sys.argv[2]), False
+while True:
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(sys.argv[1])
+        break
+    except OSError as e:
+        why = e.strerror or e
+    finally:
+        s.close()
+    if time.monotonic() >= end:
+        sys.exit(f"isim: no compiler server on {sys.argv[1]} ({why})")
+    if not said:
+        print(f"isim: prewarm: waiting for the compiler server on {sys.argv[1]}", flush=True)
+        said = True
+    time.sleep(.25)
+PY
+}
+# native_known: a phone that ran with the native compiler last (build.sh's render stamp) has settings for it
+native_known() {
+	local r
+	[ -z "$XDEV" ] && [ -z "${ISIM_AGX_SOCKET:-}" ] || return 0
+	[ -r "$DEV/data/var/isim/icons.render" ] && read -r r < "$DEV/data/var/isim/icons.render" && [ "${r%-native}" != "$r" ] || return 0
+	die "$NAME ran with the native compiler last, and nothing names its server now (ISIM_AGX_SOCKET): put the settings in $NATIVE_FILE (docs/NATIVE.md, Native AGX), or boot $NAME by hand once to go on without it"
+}
+# native_ready: what a prewarm needs before it boots a phone that has the native compiler. At login the server starts at the
+# same time, so it gets a while. A phone booted without it would draw nothing and prepare nothing.
+native_ready() {
+	native_known
+	[ -z "$XDEV" ] && [ -n "${ISIM_AGX_SOCKET:-}" ] || return 0
+	local k
+	for k in ISIM_AGX_ICD ISIM_AGX_COMPILER ISIM_MTLVK_BIN; do
+		[ -z "${!k:-}" ] || [ -e "${!k}" ] || die "$k: there is no ${!k}"
+	done
+	native_answers 120 || die "$NAME is not prewarmed"
+}
+# login_ready: a login sees no shell's variables, only the file. So the unit is not written when they differ.
+login_ready() {
+	native_known
+	[ -z "$XDEV" ] || return 0
+	local now
+	now=$(native_settings)
+	if [ -n "$NATIVE_OWN" ] && [ "$now" != "$(unset "${!ISIM_AGX_@}" ISIM_MTLVK_BIN MESA_SHADER_CACHE_DISABLE VK_DRIVER_FILES VK_LOADER_LAYERS_DISABLE; native_env; native_settings)" ]; then
+		die "this shell has native settings that a login does not see. Make them the lines of $NATIVE_FILE, then run this again:
+$now"
+	fi
+	[ -z "${ISIM_AGX_SOCKET:-}" ] || systemctl --user is-enabled --quiet isim-oncc.service 2> /dev/null ||
+		echo "isim: the login prewarm needs the compiler server on $ISIM_AGX_SOCKET, and no isim-oncc.service starts it at login (docs/NATIVE.md, Native AGX)" >&2
+}
+# login_default: the first boot of a device by hand makes it the --at-login device, so after every host boot it is
+# booted and parked in the background and `isim boot` is a thaw. Only from a terminal (never scripts or kits), with
+# the user manager, when no device of this user has the unit yet and `isim prewarm --no-login` was not run for it.
+# ISIM_AT_LOGIN=0: never; 1: also without a terminal.
+login_default() {
+	[ -z "${ISIM_PREWARMING:-}" ] && [ -z "$XDEV" ] && [ "${ISIM_SCOPE:-0}" = 1 ] || return 0
+	case ${ISIM_AT_LOGIN:-} in 0) return 0 ;; 1) ;; *) [ -t 0 ] && [ -t 2 ] || return 0 ;; esac
+	[ ! -e "$DEV/.isim-no-login" ] || return 0
+	local f
+	for f in "${XDG_CONFIG_HOME:-$HOME/.config}"/systemd/user/isim-prewarm-*.service; do [ ! -e "$f" ] || return 0; done
+	(cmd_prewarm --at-login) || echo "isim: no login prewarm unit (isim prewarm --at-login)" >&2
+}
+
 # ------------------------------------------------------------------ commands
 cmd_boot() {
 	local set=
@@ -172,10 +326,11 @@ cmd_boot() {
 		esac
 		shift
 	done
+	want
 	state
 	case $ST in
 	up) echo "isim: $NAME is up"; return 0 ;;
-	suspended) cmd_resume; return 0 ;;
+	suspended) cmd_resume; echo "isim: $NAME is up (thawed at Home)"; return 0 ;;
 	esac
 	if [ -n "$XDEV" ]; then
 		[ "$ST" = booting ] || xsim start "$XDEV" > /dev/null || die "x86sim start $XDEV failed"
@@ -184,19 +339,19 @@ cmd_boot() {
 		return 0
 	fi
 	export ISIM_BOOT_TIMEOUT=${ISIM_BOOT_TIMEOUT:-0}
-	if [ -z "${ISIM_SCOPE+x}" ] && command -v systemd-run > /dev/null &&
-		[ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/systemd/private" ]; then
-		export ISIM_SCOPE=1
-	fi
+	scope_default
 	[ -z "$set" ] || export ISIM_JOBSET=$set
 	if [ "$ST" = booting ]; then
 		echo "isim: $NAME is booting; waiting for its home screen"
 		build home
 	elif [ -f "$DEV/boot.sh" ]; then
 		build boot home
+		login_default
 	else
 		echo "isim: no device $DEV yet: making one (${ISIM_JOBSET:-lean})"
 		build device boot home
+		want
+		login_default
 	fi
 }
 # the device is up (booting it if needed) and its openurl job answers
@@ -208,7 +363,25 @@ ensure_up() {
 }
 need_up() {
 	state
+	[ "$ST" != suspended ] || { cmd_resume > /dev/null; state; }
 	[ "$ST" = up ] || die "$NAME is $ST (isim boot)"
+}
+# viewers: the isim-view processes showing this device, other than the shell's own child
+viewers() {
+	VIEWERS=0
+	local d a
+	for d in /proc/[0-9]*; do
+		mapfile -d '' -t a 2>/dev/null < "$d/cmdline" || continue
+		[ "${a[0]-}" != "" ] && [ "${a[0]##*/}" = isim-view ] && [ "${a[1]-}" = "$DEV" ] && VIEWERS=$((VIEWERS + 1))
+	done
+	return 0
+}
+hz_hint() { # a running device at another rate than the panel it is shown on: the rate changes only at a boot
+	[ -z "${ISIM_HZ+x}" ] || return 0
+	local p d
+	p=$(WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-wayland-0} python3 "$N/panelhz.py" 2> /dev/null) || return 0
+	d=$(sed -n 's/^SIMFB_HZ=//p' "$DEV/sim.env" 2> /dev/null)
+	[ "$p" = "${d:-60}" ] || echo "isim: $NAME runs at ${d:-60} Hz and the panel at $p Hz; isim stop --kill, then isim boot, switches it" >&2
 }
 cmd_view() {
 	local bin=${ISIM_VIEW_BIN:-}
@@ -220,7 +393,18 @@ cmd_view() {
 	[ -x "$bin" ] || die "no isim-view (tools/native/build.sh viewer, or ISIM_VIEW_BIN)"
 	[ -n "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/wayland-0" ] || die "no Wayland session"
 	[ -d "$DEV" ] || die "no device $DEV (isim boot)"
-	exec "$bin" "$DEV" "$@"
+	[ -z "$XDEV" ] && [ "${ISIM_PARK_ON_CLOSE:-1}" != 0 ] || exec "$bin" "$DEV" "$@"
+	# a parked device thaws when its window opens, and parks again when its last window closes: no window, no wakeups
+	want
+	state
+	case $ST in up | suspended) hz_hint ;; esac
+	[ "$ST" != suspended ] || cmd_resume > /dev/null
+	local rc=0
+	"$bin" "$DEV" "$@" || rc=$?
+	viewers
+	state
+	if [ "$VIEWERS" = 0 ] && [ "$ST" = up ]; then cmd_stop --park; fi
+	return "$rc"
 }
 cmd_shot() {
 	local out=${1:-}
@@ -230,7 +414,10 @@ cmd_shot() {
 		mkdir -p "$W/shots"
 		out=$W/shots/$NAME-$(printf '%(%Y%m%d-%H%M%S)T').png
 	fi
+	local park=
+	[ -n "$XDEV" ] || { state; [ "$ST" != suspended ] || { park=1; cmd_resume > /dev/null; }; }
 	python3 "$N/simfb2png.py" "$RING" "$out" --wait "${ISIM_SHOT_WAIT:-10}" > /dev/null || die "no frame in $RING"
+	[ -z "$park" ] || build suspend > /dev/null
 	echo "$out"
 }
 plist_bid() { python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$1/Info.plist"; }
@@ -262,10 +449,17 @@ cmd_install() {
 	[ $rc = 0 ] || die "install failed (see $DATA/var/log/x86sim-openurl.log, com.apple.mobile.installd.log)"
 }
 cmd_launch() {
-	local t=${1:?usage: isim launch BUNDLEID|APP} bid
+	local t=${1:?usage: isim launch BUNDLEID|APP [--keep]} bid
+	shift
 	if [ -e "$t" ]; then app_of "$t"; bid=$(plist_bid "$APP"); else bid=$t; fi
 	ensure_up
-	python3 "$N/openurl.py" "$DATA" launch "$bid"
+	python3 "$N/openurl.py" "$DATA" launch "$bid" "$@" || return
+	# the device's recent apps, most recent first: isim prewarm without --apps prewarms them
+	local h=$DEV/.isim-recent-apps r
+	{
+		echo "$bid"
+		[ ! -r "$h" ] || while read -r r; do [ "$r" = "$bid" ] || echo "$r"; done < "$h"
+	} | head -n "${ISIM_RECENT_APPS:-4}" > "$h.new" && mv "$h.new" "$h"
 }
 cmd_dev() {
 	export ISIM_DEVICE=$DEV ISIM_BOOT_TIMEOUT=${ISIM_BOOT_TIMEOUT:-0}
@@ -322,16 +516,143 @@ cmd_suspend() {
 }
 cmd_resume() {
 	if [ -n "$XDEV" ]; then exec xsim resume "$XDEV"; fi
+	want
 	frozen || { echo "isim: $NAME is not suspended"; return 0; }
-	build resume
+	# the thaw itself, without build.sh's memory report: this is the latency of `isim boot` on a parked device
+	local t0=$EPOCHREALTIME t1
+	slice_unit
+	systemctl --user thaw "$SL" || die "thaw of $SL failed"
+	while frozen; do sleep 0.002; done
+	t1=$EPOCHREALTIME
+	ns "${t0/,/.}"; t0=$NS
+	ns "${t1/,/.}"
+	echo "isim: $NAME thawed in $(((NS - t0) / 1000000)) ms"
 }
 cmd_stop() {
 	if [ -n "$XDEV" ]; then exec xsim stop "$XDEV"; fi
+	local kill=0 a
+	[ "${ISIM_PARK_ON_STOP:-1}" != 0 ] || kill=1
+	for a in "$@"; do
+		case $a in
+		--kill) kill=1 ;;
+		--park) kill=0 ;;
+		*) die "usage: isim stop [--kill]" ;;
+		esac
+	done
 	state
 	case $ST in
 	down | none) echo "isim: $NAME is not running"; return 0 ;;
 	esac
+	slice_cg
+	if [ "$kill" = 0 ] && [ -d "$SLICE_CG" ]; then
+		case $ST in
+		suspended) echo "isim: $NAME is parked (isim boot thaws it; isim stop --kill shuts it down)"; return 0 ;;
+		up)
+			ISIM_RECLAIM=${ISIM_PARK_RECLAIM:-all} build suspend
+			echo "isim: $NAME parked at Home: isim boot thaws it in milliseconds (isim stop --kill shuts it down)"
+			return 0 ;;
+		esac
+	fi
 	build shutdown
+}
+# prewarm: a parked device at Home, so the next boot is a thaw
+cmd_prewarm() {
+	local unit= a apps=${ISIM_PREWARM_APPS-} apps_given=
+	while [ $# -gt 0 ]; do
+		case $1 in
+		--at-login) unit=1 ;;
+		--no-login) unit=0 ;;
+		--apps) apps=${2?--apps BUNDLEID,...}; apps_given=1; shift ;;
+		--apps=*) apps=${1#--apps=}; apps_given=1 ;;
+		*) die "usage: isim prewarm [--apps BUNDLEID,...] [--at-login | --no-login]" ;;
+		esac
+		shift
+	done
+	local u=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/isim-prewarm-$NAME.service
+	if [ "$unit" = 0 ]; then
+		systemctl --user disable "${u##*/}" 2> /dev/null || true
+		rm -f "$u"
+		systemctl --user daemon-reload
+		# for good: the next boot by hand does not add it again (login_default)
+		[ ! -d "$DEV" ] || : > "$DEV/.isim-no-login"
+		echo "isim: removed ${u##*/}"
+		return 0
+	fi
+	if [ "$unit" = 1 ]; then
+		login_ready
+		rm -f "$DEV/.isim-no-login"
+		mkdir -p "${u%/*}"
+		{
+			echo "# isim prewarm --at-login: boot $NAME at login and park it at Home, so isim boot is a thaw"
+			echo "[Unit]"
+			echo "Description=isim: boot and park the native iOS simulator $NAME"
+			# the native compiler's server, when it is a unit (docs/NATIVE.md, Native AGX)
+			echo "Wants=isim-oncc.service"
+			echo "After=isim-oncc.service"
+			echo
+			echo "[Service]"
+			echo "Type=oneshot"
+			echo "Environment=ISIM_WORK=$W"
+			[ -z "$apps" ] || echo "Environment=ISIM_PREWARM_APPS=$apps"
+			# not Nice=: every simulator process would inherit it and keep it after the thaw (an unprivileged process
+			# cannot lower its nice again), which delays input and frames for the whole session. The slice's CPU
+			# weight is lowered for the boot instead and given back when the device is parked.
+			echo "Environment=ISIM_PREWARM_WEIGHT=${ISIM_PREWARM_WEIGHT:-20}"
+			echo "ExecStart=$S -d $DEV prewarm"
+			echo
+			echo "[Install]"
+			echo "WantedBy=default.target"
+		} > "$u.new"
+		mv "$u.new" "$u"
+		systemctl --user daemon-reload
+		systemctl --user enable "${u##*/}"
+		echo "isim: $NAME boots and parks at every login ($u; isim prewarm --no-login removes it)"
+		# and now, when this work dir runs no device: the first `isim boot` after the install is a thaw too
+		if [ -z "$XDEV" ] && ! find_ds; then
+			systemctl --user start --no-block "${u##*/}" && echo "isim: prewarming $NAME now (systemctl --user status ${u##*/})"
+		fi
+		return 0
+	fi
+	export ISIM_PREWARMING=1
+	local t0
+	now_ns
+	t0=$NS
+	state
+	case $ST in
+	suspended) echo "isim: $NAME is parked"; return 0 ;;
+	up) native_ready ;;
+	*)
+		native_ready
+		# ISIM_PREWARM_WEIGHT (the --at-login unit: 20): the boot yields the CPU to the login's own work, by the
+		# slice's cgroup weight (default 100) rather than nice, so nothing keeps a low priority after this
+		local weighted=
+		scope_default
+		if [ -n "${ISIM_PREWARM_WEIGHT:-}" ] && [ "${ISIM_SCOPE:-0}" = 1 ]; then
+			slice_unit
+			systemctl --user set-property --runtime "$SL" CPUWeight="$ISIM_PREWARM_WEIGHT" 2> /dev/null && weighted=1
+			# shellcheck disable=SC2064 # SL now
+			[ -z "$weighted" ] || trap "systemctl --user set-property --runtime '$SL' CPUWeight= 2> /dev/null || true" EXIT
+		fi
+		(cmd_boot) || exit 1 ;;
+	esac
+	# apps launched in the background now come to the front later without starting (FrontBoard ActivateSuspended);
+	# default: the device's recent apps (isim launch keeps the last ISIM_RECENT_APPS, 4); --apps "" for none
+	if [ -z "$apps_given" ] && [ -z "${ISIM_PREWARM_APPS+x}" ] && [ -r "$DEV/.isim-recent-apps" ]; then
+		apps=$(paste -sd, "$DEV/.isim-recent-apps")
+	fi
+	local bid unprepared=
+	wanted_since "$t0" || for bid in ${apps//,/ }; do
+		python3 "$N/openurl.py" "$DATA" launch "$bid" --keep --suspended > /dev/null || echo "isim: prewarm: $bid did not launch"
+	done
+	wanted_since "$t0" || prepare_shaders "$t0" || unprepared=1
+	# park once the post-Home work (extensions, icons, the wallpaper snapshot, shader caches) is done
+	if ! settle "$t0"; then
+		echo "isim: prewarm: $NAME was asked for while it prewarmed; left up"
+	else
+		echo "isim: prewarm: $SETTLED"
+		cmd_stop --park
+	fi
+	[ -z "$unprepared" ] || die "prewarm: the shaders of $NAME's system apps were not prepared"
 }
 
 # --- status
@@ -413,7 +734,7 @@ cmd_status() {
 		echo "  mtlvk: pid $pid, PSS $((PSS / 1024)) MB, CPU $((TICKS / 100)) s"
 	fi
 	if ring_info; then echo "  frames: ${RW}x$RH, seq $RSEQ, last published $RAGE s ago ($RING)"; fi
-	[ "$ST" != suspended ] || echo "  suspended: isim resume"
+	[ "$ST" != suspended ] || echo "  parked (frozen): isim boot thaws it"
 	[ -n "$XDEV" ] || { holder && echo "  holder: pid $HP" || true; }
 }
 
@@ -469,6 +790,7 @@ cmd_doctor() {
 	ls /dev/dri/renderD* > /dev/null 2>&1 && ok "render nodes: $(cd /dev/dri && echo renderD*)" || warn "render nodes: none in /dev/dri"
 	f=${ISIM_MTLVK_BIN:-$N/../../linux/mtlvk/target/release/mtlvk}
 	[ -x "$f" ] && ok "mtlvk: $f" || warn "mtlvk: not built (tools/native/build.sh mtlvk; needed by ISIM_METAL devices)"
+	[ -z "${ISIM_AGX_SOCKET:-}" ] || { native_answers 0 && ok "native compiler: a server on $ISIM_AGX_SOCKET" || fail "native compiler: no server (docs/NATIVE.md, Native AGX)"; }
 	f=${ISIM_VIEW_BIN:-$N/view/target/release/isim-view}
 	[ -x "$f" ] || f=$(command -v isim-view || echo "$W/bin/isim-view")
 	[ -x "$f" ] && ok "isim-view: $f" || warn "isim-view: not built (tools/native/build.sh viewer)"
@@ -481,6 +803,8 @@ cmd_doctor() {
 			v=$(pactl get-sink-volume "$s" | sed -n '1s/.* \([0-9]*\)%.*/\1/p')
 			case "$(pactl get-sink-mute "$s")" in *yes) mute=yes ;; *) mute=no ;; esac
 			if [ "$mute" = yes ] && [ "${v:-1}" = 0 ]; then continue; fi
+			case $s in raop_sink*|tunnel*) # another machine's speakers (AirPlay, a network sink): never set from here
+				fail "audio: $s is at ${v}% (mute $mute) and belongs to another machine: unload it"; bad=1; continue ;; esac
 			if [ -n "$fix" ]; then
 				pactl set-sink-volume "$s" 0% && pactl set-sink-mute "$s" 1 && warn "audio: muted $s (was ${v}%, mute $mute)" && continue
 			fi
@@ -516,6 +840,6 @@ cmd_doctor() {
 }
 
 case $CMD in
-boot | view | shot | install | launch | dev | pbpaste | pbcopy | suspend | resume | stop | status | doctor) "cmd_$CMD" "$@" ;;
+boot | view | shot | install | launch | dev | pbpaste | pbcopy | suspend | resume | stop | prewarm | status | doctor) "cmd_$CMD" "$@" ;;
 *) die "unknown command $CMD (isim help)" ;;
 esac

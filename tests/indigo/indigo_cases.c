@@ -2,6 +2,7 @@
 // SimulatorKit on a Mac), printed the same way: "<case> <hex of bytes 0x18..size>", timestamps zeroed. test_indigo.py
 // builds this with the host compiler and compares its output with goldens.txt (indigodump's).
 #include <stdio.h>
+#include <assert.h>
 #include "../../host/indigohid/indigo.h"
 
 static void dump(const char* name, uint8_t* m) {
@@ -20,6 +21,36 @@ static void touch(const char* name, double x, double y, const double* p2, int ty
 	double p[2] = { x, y };
 	dump(name, ind_touch(&st, p, p2, IND_TGT_TOUCH, type, 1, 1, edge, clk));
 	clk += 20000000ull;
+}
+
+// A burst ending before the next frame must deliver its newest position once,
+// even with no subsequent input. Exercise the same stored samples as the timer.
+static void burst(int pinch) {
+	struct ind_touch_state drag = {0};
+	const double a[] = {0.5, 0.5}, b[] = {0.4, 0.6}, c[] = {0.3, 0.7};
+	const unsigned edge = pinch ? 0 : 2;
+	const double* q = pinch ? b : NULL;
+	uint8_t* m = ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LDOWN, 1, 1, edge, clk);
+	assert(m);
+	free(m);
+	m = ind_touch(&drag, b, q, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 1000000);
+	assert(m && !drag.due_ns);
+	free(m);
+	assert(!ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 2000000));
+	assert(!ind_touch(&drag, c, pinch ? a : NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 3000000));
+	assert(drag.due_ns == clk + 9000000);
+	m = ind_touch(&drag, drag.pending, drag.had_second ? drag.pending + 2 : NULL, IND_TGT_TOUCH,
+	              IND_NS_LDRAGGED, 1, 1, edge, drag.due_ns);
+	assert(m && !drag.due_ns && m[0x1c] == (pinch ? 3 : 2));
+	assert(!memcmp(m + 0x3c, c, sizeof c));
+	assert(ind_get32(m, 0x38) == (pinch ? 4 : 0x08040004));
+	if (pinch) assert(!memcmp(m + 0x17c, a, sizeof a));
+	free(m);
+	assert(!ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, edge, clk + 10000000));
+	assert(drag.due_ns);
+	m = ind_touch(&drag, a, q, IND_TGT_TOUCH, IND_NS_LUP, 1, 1, edge, clk + 11000000);
+	assert(m && !drag.due_ns);
+	free(m);
 }
 
 int main(void) {
@@ -82,6 +113,42 @@ int main(void) {
 		dump("pointer_event", ind_pointer_event(3, -4, 0, 1, ch, 3, 0x36, t));
 		dump("scroll_event", ind_scroll_event(0.5, -6, 0, 0x2000000, 2, 0, 0x36, t));
 	}
+	// 60 Hz: moves inside the 16 ms are held back, the first one too, and the newest goes out when they are over.
+	{
+		struct ind_touch_state drag = {0};
+		const double a[] = {0.5, 0.5}, b[] = {0.4, 0.6}, c[] = {0.3, 0.7};
+		free(ind_touch(&drag, a, NULL, IND_TGT_TOUCH, IND_NS_LDOWN, 1, 1, 0, clk));
+		assert(!ind_touch(&drag, b, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 8000000));
+		assert(!ind_touch(&drag, c, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 15900000));
+		assert(drag.due_ns == clk + 16000000);
+		uint8_t* m = ind_touch(&drag, drag.pending, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, drag.due_ns);
+		assert(m && !drag.due_ns && !memcmp(m + 0x3c, c, sizeof c));
+		free(m);
+		// back where the last message left it: nothing to send
+		assert(!ind_touch(&drag, b, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 17000000) && drag.due_ns);
+		assert(!ind_touch(&drag, c, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 18000000) && !drag.due_ns);
+		// a second finger inside them waits for a later move, as before; a lift goes out at once
+		assert(!ind_touch(&drag, b, a, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 19000000) && !drag.due_ns);
+		assert(!ind_touch(&drag, b, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 20000000) && drag.due_ns);
+		m = ind_touch(&drag, b, NULL, IND_TGT_TOUCH, IND_NS_LUP, 1, 1, 0, clk + 21000000);
+		assert(m && !drag.due_ns);
+		free(m);
+	}
+	// 120 Hz must accept consecutive samples. Reject sub-frame noise and always deliver the lift.
+	ind_touch_period(120);
+	burst(0);
+	burst(1);
+	const double xy[] = {0.5, 0.5};
+	for (unsigned i = 0; i <= 120; ++i) {
+		uint8_t* m = ind_touch(&st, xy, NULL, IND_TGT_TOUCH, i ? IND_NS_LDRAGGED : IND_NS_LDOWN, 1, 1, 0, clk);
+		assert(m);
+		free(m);
+		assert(!ind_touch(&st, xy, NULL, IND_TGT_TOUCH, IND_NS_LDRAGGED, 1, 1, 0, clk + 1000000));
+		clk += 8333333;
+	}
+	uint8_t* up = ind_touch(&st, xy, NULL, IND_TGT_TOUCH, IND_NS_LUP, 1, 1, 0, clk - 8000000);
+	assert(up);
+	free(up);
 	printf("keyboard_type %u\n", kbtype);
 	return 0;
 }

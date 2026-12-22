@@ -2,6 +2,7 @@
 # (whole-line comments are skipped); files and exclude are globs (* crosses directories; "shell" = any shell script,
 # extensionless ones included); allow lists the files that may match, each with why. A new site is a review question:
 # use the helper the rule's fix names, or add the file here with its reason and let the reviewer decide.
+# lookup (optional): a command that finds processes, a match only where what it found is signalled (arch_lint.py).
 
 [[rule]]
 name = "cgroup-membership"
@@ -16,8 +17,11 @@ allow = [
   "tools/launcher/core/src/cachefw.rs",         # its own cgroup's memory.max (room, not membership)
   "tools/launcher/core/src/boot/mtlvk.rs",      # a test: mtlvk starts outside the phone's scope
   "linux/mtlvk/src/conn.rs",                    # mtlvk (its own crate): the client's scope for its memory budget
+  "linux/mtlvk/src/limits.rs",                  # the same crate: the memory limits of the client's scope and of those around it
   "tools/debug/zeropages.py",                   # a debugging tool
   "tests/arm64/gate/simcost.sh",                # a measurement script
+  "tools/native/build.sh",                      # ds_scope: the native boot (shell, no Rust helper) moves darlingserver to its own scope
+  "tools/native/lean/devprofile.py",            # cgroup_pids(): the native measuring tools' one reader (workload.py imports it)
 ]
 
 [[rule]]
@@ -29,6 +33,7 @@ allow = [
   "tools/launcher/core/src/dev/mod.rs", # darwin_bundle() / sdk_bundle() themselves
   "build/mac-build-arm64-shims.sh",     # simswt: shell has no darwin_bundle(); X86SIM_XCTEST_PLATFORMS overrides it
   "tests/apps/build-ipa.sh",            # same, X86SIM_DARWIN_SDK overrides it
+  "tools/native/toolchain.sh",          # makes a bundle, in its own XDG_CONFIG_HOME ($ISIM_TC); it looks none up
   "tests/dev/device_e2e.py",            # the e2e rigs lay out a fake HOME where the product looks
   "tests/dev/flutter_e2e.py",
   "tests/dev/setup_rig.py",
@@ -38,6 +43,8 @@ allow = [
 [[rule]]
 name = "kill-by-pattern"
 pattern = '\b(?:pkill|killall)\b|\bpgrep\s+(?:-\w+\s+)*-\w*f'
+# pgrep -f (--full) however its options are written (-u "$(id -u)" -f, a list of arguments)
+lookup = '''\bpgrep\b["',\s]+(?:[^|;&]*?["'\s])?(?:-[a-zA-Z]*f[a-zA-Z]*|--full)\b'''
 files = ["*.rs", "*.c", "*.m", "*.py", "*.mjs", "*.js", "shell"]
 fix = "stop a process by its PID (the one you started: $!, a pidfile, the pid a tool returns), never by pattern: pkill/killall/pgrep -f also match your own shell and other people's processes (AGENTS.md: Stopping processes)"
 allow = [
@@ -46,6 +53,7 @@ allow = [
   "tests/dev/fixtures/device/stubs/pymobiledevice3",       # the device e2e's stand-ins for that command
   "tests/dev/fixtures/device/stubs/sudo",                  # (stops the stub tunnel by its pidfile)
   "tests/dev/device_e2e.py",                               # a regex over the stubs' call log
+  "tests/ci/test_arch_lint.py",                            # this rule's test: the scripts it must find, as text
   "tools/debug/xpcproxy_error.sh",                         # debt: finds (does not kill) launchd_sim with pgrep -f
 ]
 
@@ -76,12 +84,15 @@ allow = [
   "tests/lldb/build-app.sh",
   "tests/lldb/build-swift-app.sh",
   "tests/web/webcov/run.sh",
+  # a stitched module names its source with the full path, so the case needs the same path on every machine to have the same bytes
+  "tests/metal/native/suite/cases/function_tables.py",
   "tests/xcresult/check.py",
   # not a file this makes: a path it matches, refuses or names
   "tests/ax/tools_e2e.py",             # a path the tool must refuse (never written)
   "tests/dev/device_e2e.py",           # normalizes the stubs' /tmp paths in a call log
   "tests/dev/devrig.py",               # docstring: why it is not in /tmp
   "tests/xctest-parity/parity.py",     # a prefix test on paths
+  "tools/native/x86loop/x86loop.sh",   # names the machine-wide lock of build/mac-build-arm64-shims.sh, to take it for older trees
   # debt: small, short-lived, or a CI runner's
   "build/release/deps-ubuntu.sh",      # llvm.sh on a CI runner / container
   "tests/apps/sdkcov/build.sh",        # generated sources (mktemp -d /tmp/...); should take $TMPDIR

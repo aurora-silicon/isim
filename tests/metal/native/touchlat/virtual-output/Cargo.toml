@@ -1,0 +1,19 @@
+[package]
+name = "virtual-output"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "A Wayland compositor with one virtual output, for touchlat.py where there is no desktop"
+
+[workspace]
+
+[dependencies]
+# the pure Rust protocol backend, as tools/native/view: no libwayland to link or ship
+wayland-server = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "staging", "unstable"] }
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+strip = true

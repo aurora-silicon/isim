@@ -45,11 +45,13 @@
 #define WHEEL_CROWN 40.0        // crown delta a notch
 #define WHEEL_SLOP_PT 20.0
 #define WHEEL_STEP_PT 12.0      // the finger's step a frame (at least; or a third of the way left)
-#define WHEEL_FRAME_MS 16
+#define WHEEL_HOLD_MS 16
 #define WHEEL_IDLE_MS 140
 #define WHEEL_HOLD_FRAMES 6
 #define WHEEL_JITTER_PT 1.0
 #define WHEEL_MS 1000000ull
+
+static uint64_t wheel_frame_ns = 16 * WHEEL_MS;
 
 enum { WK_NONE, WK_FINGER, WK_POINTER, WK_CROWN, WK_TV };
 enum { WM_NONE, WM_FINGER, WM_POINTER, WM_CROWN };
@@ -102,7 +104,7 @@ static void wheel_tick(void) {
 		if (wh.hold >= WHEEL_HOLD_FRAMES) { wheel_lift(); return; }
 		wheel_out_touch("move", wh.at[0], wh.at[1] + (wh.hold % 2 == 0 ? WHEEL_JITTER_PT / sh : 0));
 		wh.hold++;
-		wh.next_ns = t + WHEEL_FRAME_MS * WHEEL_MS;
+		wh.next_ns = t + WHEEL_HOLD_MS * WHEEL_MS;
 		return;
 	}
 	wh.hold = -1;
@@ -120,7 +122,7 @@ static void wheel_tick(void) {
 		wheel_out_touch("down", wh.at[0], wh.at[1]);
 		wheel_slop(-rx, -ry);
 	}
-	wh.next_ns = t + WHEEL_FRAME_MS * WHEEL_MS;
+	wh.next_ns = t + wheel_frame_ns;
 }
 
 // a "wheel ..." command; true: the timer may have something to do sooner (wake it)
@@ -182,9 +184,9 @@ static bool wheel_command(const char* line) {
 			wh.at[0] = wh.to[0] = wh.start[0]; wh.at[1] = wh.to[1] = wh.start[1];
 			wheel_out_touch("down", wh.at[0], wh.at[1]);
 			wheel_slop(pdx, pdy);
-			wh.next_ns = t + WHEEL_FRAME_MS * WHEEL_MS;
-		} else if (wh.hold >= 0 || wh.next_ns > t + WHEEL_FRAME_MS * WHEEL_MS) {
-			wh.next_ns = t + WHEEL_FRAME_MS * WHEEL_MS;   // moving again (from the pause or the hold)
+			wh.next_ns = t + wheel_frame_ns;
+		} else if (wh.hold >= 0 || wh.next_ns > t + wheel_frame_ns) {
+			wh.next_ns = t + wheel_frame_ns;   // moving again (from the pause or the hold)
 		}
 		wh.hold = -1;
 		// content follows the scroll: scrolling down moves the finger up

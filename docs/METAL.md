@@ -21,6 +21,10 @@ Metal" and "Robustness" below.
 
 Cross-process IOSurfaces (`com.apple.IOSurface.Remote`, host/iosurfaced/iosurfaced) are **on by default**.
 
+The separate [native-only renderer](../tests/metal/native/README.md) imports Apple-compiled GPU programs
+and refuses unsupported requests. Its [session audit](../tests/metal/native/README.md#audit-a-native-session)
+checks native imports, pipeline reuse, translation counters and command buffer completions.
+
 ## Architecture as built
 
 ```
@@ -143,16 +147,27 @@ More mtlvk diagnostics (all in mtlvk's environment, i.e. the launcher's; off whe
   file-backed memory grew that much since the last trim.
 - `MTLVK_IDLE_EXIT=<s>`: mtlvk ends after this long with no client and no running phone naming its socket
   (default 30; `0`: never).
+- Where mtlvk's time goes (`linux/mtlvk/src/prof.rs`): `MTLVK_PROF=1` prints, per connection every `MTLVK_PROF_SECS`
+  (default 10) seconds of activity, its messages by opcode, command buffers, screen frames, draws and the time to
+  record, finish, commit and run them, and the process's CPU time. `MTLVK_REPEATS=1` with it counts the command buffers
+  that repeat one of the connection's last 256; it hashes each one, so take times in a run without it.
+- `MTLVK_SAMPLE=<file>` (aarch64 only): samples mtlvk's CPU time, `MTLVK_SAMPLE_HZ` times a second (default 997, 10 to
+  10000), into that file; `tests/metal/native/sample_report.py` names the functions.
+- `MTLVK_SAVE_VFX=<dir>`: writes the metallibs of the first Core Animation pipeline `Vfx/Xc` an app makes to that
+  directory, as `Vfx.metallib` and `Xc.metallib` (never over a file that is there): the inputs of `MTLVK_TEST_VFX`
+  (docs/DEVELOPMENT.md, Internal variables).
 
 Optional: `X86SIM_VKMTL_LOG=1` (metalhostd trace), `X86SIM_VKMTL_DUMP=1` (metalhostd saves every metallib it
 receives as `lib-<pid>-<n>.metallib` in its `$HOME/tmp`, the device's `data/tmp`), `X86SIM_METAL_PROFILE=<n>`
-(hostFeatureProfile, default 10001 =
-Mac2 + Common3, no tile shaders), `MTLVK_LOG=1` (mtlvk trace). The `MTLVK_*` variables reach mtlvk from the
+(hostFeatureProfile; default 10001 = Mac2 + Common3, no tile shaders, except on the native AGX path, where mtlvk's HELLO
+names the iOS profile of a real device with that GPU: 10 = Apple1-9 + Metal3 + Common1-3 on G15/G16/G17P, 12 = with
+Apple10 on the M5's G17; docs/protocols/METAL.md section 1), `MTLVK_LOG=1` (mtlvk trace). The `MTLVK_*` variables reach mtlvk from the
 environment of the boot that starts it (`MTLVK_LOG=1 x86sim aot --device PHONE sim start`), not from x86sim.env; an mtlvk already
 running for other phones on that GPU keeps the environment it started with.
 In the guest (libsimshim): every render or compute pipeline `MTLSimDevice` refuses is logged with its functions and the
-compiler's message (the first 30 per process, on the app's stderr: `x86sim launch --console`, `x86sim logs`;
-`X86SIM_METAL_ERRLOG=0` off); `X86SIM_METAL_RETARGET=0|log` and `X86SIM_METAL_FBFETCH=0` switch the device-build
+compiler's message, and every library from source it refuses with the compiler's error lines ("simshim: Metal library
+from source refused", where Metal itself says only "Compiler failed to build request") (the first 30 per process, on
+the app's stderr: `x86sim launch --console`, `x86sim logs`; `X86SIM_METAL_ERRLOG=0` off); `X86SIM_METAL_RETARGET=0|log` and `X86SIM_METAL_FBFETCH=0` switch the device-build
 workarounds (WORKAROUNDS.md). These three are read at boot (the environment or x86sim.env) and reach every process of
 the phone through sim.env, MTLCompilerService included.
 Metal's shader cache hides a change of `X86SIM_METAL_RETARGET`: a function MTLCompilerService compiled once (with the
@@ -193,8 +208,14 @@ and the one a running device renders on.
   card moved to another slot gets a new one). The loader's index is never stored: its order can change between boots.
 - **Passing it on**: the launcher keeps the setting per device (`BootSettings::gpu`, `core/src/gpu.rs`) and passes it
   to the boot as `MTLVK_DEVICE_ID`. By hand, `MTLVK_DEVICE_ID=<id>|cpu|auto` or `MTLVK_DEVICE=<n>` (the n-th device
-  in the loader's order) do the same. A choice that is not there (`cpu` on a host without lavapipe, a GPU taken out)
-  falls back to mtlvk's own pick; the boot's log names the device used and warns when `cpu` got a GPU.
+  in the loader's order) do the same.
+- **A choice that is not there** (`cpu` on a host without lavapipe, a GPU taken out, an index past the list, a device
+  below the floor): mtlvk does not start. It ends with exit code 1 and `mtlvk: no Vulkan device: …`, which names the
+  choice and what is missing: for `cpu`, where it looked for a software driver and how to get one; for a GPU, the
+  devices that are there. Only `auto`, or no choice at all, picks a device by itself, so work asked for on the CPU never
+  lands on a GPU. A device whose GPU is missing still starts: `x86sim start` says so with the command that
+  fixes it, its boot log says `Metal off in this phone` with mtlvk's reason, and it draws in software until
+  `x86sim gpu PHONE set auto` (or another GPU) and a restart.
 - **One mtlvk per GPU choice**: the boot derives a key from the choice (`boot::mtlvk::key`: none for auto, `-cpu`,
   `-i<n>` for an index, else `-` and the first 8 hex digits of the UUID) and runs that choice's mtlvk at
   `<socket dir>/mtlvk<key>.{sock,pid,log}`. Devices that want the same GPU share one mtlvk (it keeps an object table per
@@ -342,9 +363,186 @@ PASS 100 command buffers in order (96.6 ms total)
 SUMMARY 23 passed 0 failed
 ```
 
-The device name, families and limits the app sees are the client's own (MTLSimDriver's `MTLSimDevice` hard-codes
-`featureProfile` 1 -> Common1, maxBufferLength 256 MB, "Apple iOS simulator GPU"), as on a Mac; the server's
-`registryID` (the Vulkan device's) and `hostFeatureProfile` come from us.
+The device name the app sees is the client's own (MTLSimDriver's `MTLSimDevice`: "Apple iOS
+simulator GPU"), as on a Mac. So was `maxBufferLength` (256 MB): it is now the GPU's longest, at most metal2vulkan's 2 GiB,
+through the carry handshake (`linux/mtlvk/src/limits.rs`; coverage `buffer/largest`). The server's `registryID` (the Vulkan device's) and `hostFeatureProfile` come from
+us, and the GPU families and the limits that follow from them are the host's profile's ([GPU families and
+limits](#gpu-families-and-limits); the output above predates it).
+
+### GPU families and limits
+
+MTLSimDriver's `-[MTLSimDevice featureProfile]` always answers 1 in the iOS 27.3 runtime: on a Mac too, a
+simulator app sees Apple1, Apple2 and Common1 only, whatever its host. Godot refused to start on every chip ("Your
+Apple GPU does not support ... image cube arrays"). The connect reply's `hostFeatureProfile` is kept in the ivar
+`_hostFeatureProfile` (`-simulatorHostFeatureProfile`) inside `-[MTLSimDevice init]`; Metal's `MTLAddDevice` then runs
+`-initLimits` and its feature queries, and `-initGPUFamilySupport` fills the list `-[_MTLDevice supportsFamily:]`
+searches, once, from `getSupportedFamilies([self featureProfile])`. libsimshim answers `featureProfile` with the
+host's profile (host/simshim/compat/simshim.c, `shim_fam_*`), so Metal's own tables answer the families, the limits
+and the feature queries, as on a real device with that profile. A Mac profile (10000 and up) is answered only inside
+`-initGPUFamilySupport`: the iOS runtime's Metal has no limits for one (`-[_MTLDevice initLimits]` asserts
+`_limits.maxColorAttachments > 0` on 10001 and the app aborts), so there the limits and every other lookup keep
+MTLSimDriver's profile 1.
+
+A Mac list alone breaks Flutter. In iOS 27.3, `-[_MTLDevice supportsFeatureSet:]` first asks
+the device about the set itself. When the device says NO (as it does here),
+Metal maps the set to a family with `MTLGetGPUFamilyFromFeatureSet` and calls `-supportsFamily:`. Flutter checks
+`iOS_GPUFamily1_v3` (5), which maps to Apple1. The iOS runtime maps macOS and tvOS sets to family 0, so even a
+device with Mac2 answers NO for those sets.
+
+libsimshim adds Apple1-2 to `MTLSimDevice`'s `supportsFamily:` answers on profiles 10000–10002. For translation
+(10001), it adds Apple3-7 too. [Apple silicon Macs support both Apple and Mac2 families](https://developer.apple.com/documentation/apple-silicon/porting-your-metal-code-to-apple-silicon).
+The translation profile has no chip generation, so it uses the [M1 baseline of Apple7](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf#page=2).
+It adds Metal3 there too: every Apple7 GPU and every Apple silicon Mac supports Metal 3, and Metal's list for
+10001 has none (Mac1, Mac2, Common1-3). Metal still supplies the Mac and Common answers from its original list.
+
+| hostFeatureProfile | families | argumentBuffersSupport | maxThreadsPerThreadgroup / threadgroup memory |
+|---|---|---|---|
+| 10 (G15, G16, G17P) | Apple1-9, Metal3, Common1-3 | tier 2 | 1024x1024x64 / 32 KiB |
+| 12 (G17S) | Apple1-10, Metal3, Common1-3 | tier 2 | 1024x1024x64 / 32 KiB |
+| 10001 (translation) | Apple1-7, Metal3, Mac1, Mac2, Common1-3 (profile 1 limits) | tier 2 | 1024x1024x64 / 32 KiB |
+
+On iOS profiles, Metal3 needs Apple7 for an app built with a fall 2024 or later SDK (Apple6 before); MacCatalyst1-2 only in a Mac
+Catalyst app. Metal4 is simshim's Metal 4 layer's (YES unless `X86SIM_METAL4=0`, whatever the profile). Besides the
+profile:
+- argument buffers: tier 2 from Apple6 (profiles 10, 12 and 10001), as a real A13 or later GPU. `-[_MTLDevice
+  argumentBuffersSupport]` is tier 2 when `-indirectArgumentBufferCapabilities` has its three low bits set, and
+  MTLSimDevice inherits `_MTLDevice`'s 0, so libsimshim answers 7 there; `-initLimits` sizes the argument buffer limits
+  (`maxArgumentBufferSamplerCount`, ...) from the tier before the family list exists, so libsimshim fills it first. A
+  tier 2 app writes resource IDs into its argument buffers itself (Godot's Metal driver uses argument buffers only
+  with Metal3 and tier 2; with tier 1 it binds directly and its 3D scene shaders name `[[sampler(16)]]` and
+  `[[sampler(17)]]`, which the MSL compiler refuses: "'sampler' attribute parameter is out of bounds"), and Apple's
+  client has none: `-[MTLSimTexture gpuResourceID]` always answers 0 and MTLSimSamplerState has
+  no `-gpuResourceID`. libsimshim answers both with the object's `-uniqueIdentifier`, which
+  MTLSimDriver asks of the host once per object and keeps (an operation with reply that
+  `_MTLDeserializer uniqueIdentifier:serializedDataSize:allocator:` answers with the host object's
+  `-uniqueIdentifier`), and metalhostd's textures and sampler states answer their `gpuResourceID` there: the ID mtlvk
+  replied when it made them, which its shaders read (translated, and Apple-compiled on the native AGX path). A
+  buffer's `gpuAddress` was real already. Where MTLSimDriver's classes are not the ones this was written for,
+  argument buffers stay tier 1. A tier 1 process (a system process: profile 1, Apple1-2) keeps MTLSim's IDs (0 for a
+  texture), as its argument buffers resolve none. Real IDs and tier 2 go together, as on a real device: a user app
+  gets both (its Metal 4 argument tables name the same IDs), no other process either.
+  The simulator's compiler held a function to tier 1's argument buffer limits (16 samplers, 31 textures); it takes a
+  tier 2 device's (WORKAROUNDS.md, "argument buffer limits"). Its MTLCompilerService says which in the boot rows' hook
+  log (`SIMULATOR_ISIM_HOOKLOG`): "ablimits patch applied" or "ablimits patch not applied", and `mtlprobe argbuf` fails
+  on the latter or on no line. ab_many's source carries a per-run constant, so the compiler checks it in every run.
+  `mtlprobe argbuf` (stage 7, after stage 1b) writes the IDs and a GPU address into an argument buffer from the CPU and
+  from a kernel, and a dispatch and a draw read them.
+- compute limits: `-[MTLSimDevice init]` seeds maxThreadsPerThreadgroup 512x512x512 and maxThreadgroupMemoryLength
+  from its own table (16 KiB for profiles 0, 1 and 4, 64 KiB for 5-13, 0 for any other), then lowers both to the
+  host's (the compute-info reply; metalhostd's VKMTLDevice: 1024x1024x64, 32 KiB). Just before that request the
+  seeds become a real device's: 1024 per dimension for Apple4 and later and for Macs, 64 KiB where the table has 0
+  and for Macs (the table sees profile 1 there: 16 KiB).
+- readWriteTextureSupport (tier 2 from Apple4) is `_MTLDevice`'s, from the families: 10001 gets tier 2 too.
+- feature queries: `_MTLDevice`'s own (`-supportsNonUniformThreadgroupSize`, `-supportsLayeredRendering`, ...) mostly
+  end in `supportsFamily:0`, NO whatever the family, and Metal's validation stops the process on some of them (a cube
+  array texture, a swizzle, a tessellation pipeline, a 64-bit atomic texture). libsimshim answers the ones in
+  `host/simshim/compat/simshim_features.h` itself: YES when the process claims the row's family and the stack
+  implements the feature in its mode, with the reason in each row. Native profiles answer YES to cube arrays, swizzle,
+  tessellation, non-uniform threadgroups, raster order groups, MSAA depth resolve (every filter) and stencil resolve,
+  layered rendering, viewport and scissor arrays, stencil feedback, float atomics, SIMD-group matrices, lossy
+  compression (Apple8) and 64-bit atomic min/max (Apple9). 10001 answers the same except Apple8-9's; it answers raster
+  order groups YES (metal2vulkan orders memory groups in Borealis' sample interlock in a pipeline of one sample, where
+  it orders every fragment of the pixel, and refuses a multisampled pipeline with one by name, since the sample
+  interlock orders only fragments that share a covered sample), and tessellation YES so that the host refuses a
+  tessellated pipeline by name instead of Metal stopping the process.
+  `rasterOrderGroupsSupported`, the public query, answers as Metal's own. System processes (profile 1) answer NO to
+  every row, as before. `tests/metal/coverage/apicov-features.txt` says why each other claimed feature answers NO.
+- features that vary with the GPU (`supportsBCTextureCompression`, `supports32BitFloatFiltering`, `supports32BitMSAA`,
+  `supportsShaderBarycentricCoordinates`, `supportsQueryTextureLOD`, `supportsPullModelInterpolation`): mtlvk reads each
+  from Vulkan's queries of the device (`linux/mtlvk/src/offers.rs`: format features, sample counts, device features) and
+  HELLO ends with that word, `VKMTL_OFFERS_*`. metalhostd's device answers by it and hands it to libsimshim in the carry
+  handshake, and a row of `simshim_features.h` that names an offer answers YES only where the GPU has it. No chip or
+  driver name decides: llvmpipe, which has no `VK_KHR_fragment_shader_barycentric`, answers NO to that one alone, and so
+  does a build for native AGX: its import refuses the coefficient Apple's compiler reads the coordinates from. Which
+  of the six an app is told is in the table's rows; the coverage app's `answers/` tests use each one, pixel for pixel.
+  An mtlvk built with `--features offers-test` (a device session's kit, never a shipping build: test_rt_switch.py) leaves
+  out the ones `MTLVK_TEST_OFFERS_OFF` names, apart by commas: `bc`, `float32-filter`, `barycentric`, `query-lod`,
+  `pull-model`, `msaa32`.
+
+The client's profile is whatever metalhostd answered (`X86SIM_METAL_PROFILE` or mtlvk's HELLO), per process.
+`X86SIM_METAL_FAMILIES=0` (in the process's environment) keeps MTLSimDriver's profile 1; `=log` prints one line per
+device (profile, compute limits). `mtlprobe` stage 1b (`mtlprobe families` alone, nonzero exit on a mismatch) checks
+the families and limits against the table for the host's profile. On iOS it also checks all public iOS (0–16),
+macOS (10000–10005) and tvOS (30000–30005) feature sets. It checks that the client's `featureProfile`
+is the host's (1 with a Mac profile); `MTLPROBE_PROFILE=<n>`: and that the host answered n.
+
+### Sampler LOD bias and reduction
+
+`MTLSamplerDescriptor.lodBias` and `reductionMode` (iOS 26) are "Sampler LOD bias" and "Sampler minimum and maximum
+reduction" in Apple's Metal Feature Set Tables, both from Apple10 on. Apple does not say what an older GPU does with
+them. Measured on macOS 27.0.1, without Metal's validation layer: an M3 Max makes the sampler and ignores any bias, an M4
+makes it and ignores a reduction (metal2vulkan 2b0b5906 and `sampler-reduction-modes`). With the validation layer the
+reduction is refused.
+
+| GPU | `lodBias` | `reductionMode` |
+|---|---|---|
+| translating build | applied | applied, or the sampler is refused by name on a device without `samplerFilterMinmax` |
+| native G17 of the M5 | applied | applied |
+| native G16, G17P | applied: the hardware's sampler has the field. What Metal does with it there is not measured | ignored: no field |
+| native G13 to G15 | ignored: no field | ignored: no field |
+
+An ignored property is logged once per run ("sampler ... has no lodBias"). As in Metal's header, a reduction counts only
+where the min, mag and mip filters are all linear. Neither property is in the descriptor Apple's simulator client sends, so
+libsimshim carries them beside it (`VKMTL_CARRY_SAMPLER`). `suite/cases/sampler_modes.py` passes on an M5 Pro; on an M4 and an
+A18 Pro the bias passes and the reduction is ignored, and an M3 Pro ignores both, as the table says.
+
+### Compressed textures
+
+MTLSimDriver never sends a compressed format to the host. `+[MTLSimTexture getDecompressedFormat:]`, a fixed table
+asked with no device or host in it, gives the format each texture gets there: PVRTC and ASTC LDR to RGBA8Unorm
+(_sRGB), ETC2 RGB8, ETC2 RGB8A1 and EAC RGBA8 to RGBA8Unorm (_sRGB), EAC R11/RG11 to R16/RG16 (Unorm, Snorm), the
+BGR10_XR formats to RGBA16Float; BC is not in it. Device and heap texture creation, the heap size query and the view
+methods all ask it. When the answer differs, the host texture gets the answer and ShaderWrite and PixelFormatView
+usage, `copyFromBuffer:toTexture:` copies the blocks into a buffer and runs one of the framework's decode kernels
+(`DecodeETC2_RGB8`, `DecodeETC2_RGB8A1`, `DecodeEAC_RGBA8`, `DecodeEAC_R11Unorm`, ...), and `replaceRegion:` decodes
+on the CPU.
+
+libsimshim answers each of the ten ETC2 and EAC formats (EAC R11/RG11 Unorm/Snorm 170-176, EAC RGBA8, ETC2 RGB8 and
+ETC2 RGB8A1 and their sRGB forms 178-183) with itself wherever the host holds a texture of the descriptor directly
+(host/simshim/compat/simshim_etc.h), in native and translating builds alike. It asks metalhostd once per format, usage,
+texture type and storage mode, with a dictionary holding `x86simFormatHolds` on a connection of its own to
+`com.apple.metal.simulator.<process>` (then `com.apple.metal.simulator`); metalhostd's connection guard answers it
+before MTLSimImplementation sees it, from mtlvk's FMT_HOLDS (request 130, offered by the HELLO feature bit 0x10).
+mtlvk answers from metal2vulkan's `Device::holds_texture_directly`: the plan `new_texture` makes for the descriptor
+(the Vulkan device's format and image format queries), with nothing made, held in the format's own Vulkan format, its
+sRGB sibling among its views, and a storage view where its usage writes. A view takes its texture's answer.
+Where the answer is no (lavapipe holds none of them; no Vulkan device stores into block formats, so a ShaderWrite
+texture is decoded), and where nothing answers (an older metalhostd cancels the connection, an older mtlvk is not
+asked, no reply within 5 s), MTLSimDriver decodes as before. Kept, the app's descriptor reaches the host unchanged,
+uploads and read-backs (`getBytes:`, blits) copy blocks, and the texture unit reads them: for ETC2 and EAC RGBA8 bit
+for bit what the decoded RGBA8 texture reads, and for EAC R11/RG11 c/2047 (c/1023 signed) exactly as floats, as an
+Apple M3 Max under macOS 27.0.1 reads them in metal2vulkan's etc-textures recordings, where the decode path's R16
+reads k/65535. The process logs `simshim: MTLPixelFormat <n> (usage ..., type ..., storage mode ...) keeps its blocks`
+or `is decoded to <m>`, with the host's answer, once per key. PVRTC, ASTC and the XR formats keep the table's answer;
+ASTC LDR is the next candidate (same table, same mechanism).
+
+MTLSimDriver copies such blocks, and those of BC1 to BC7, with bytesPerRow for every row of texels, four times the
+app's bytes, so libsimshim's `getBytes:` and `replaceRegion:` give it a scratch and copy the region's blocks between that
+and the app's memory (simshim.c `shim_etc_scratch`; docs/WORKAROUNDS.md).
+
+Only the iOS simulator build of libsimshim asks (`TARGET_OS_IOS`, set when it is compiled: a gate on where the
+question can go, not on which device answers). metalhostd's guard, which answers it, goes in through
+MTLSimImplementation's GOT; on iOS 27.3 it is installed (`metalhostd: 1 connection handler guards`) and has been since
+4ef28caf. On tvOS and watchOS MTLSimImplementation is in the dyld shared cache, where that rebind finds nothing, so the
+question would reach MTLSimImplementation itself; tvOS, watchOS and visionOS builds keep the table's answers and log
+`simshim: format holds: not asked on this platform` once a process. Measured on an x86_64 PC (an iOS 27.3 x86loop device, mtlvk
+on RADV, which holds none of the ten): with the guarded metalhostd of the kits, the question's connection is
+cancelled (`messageType 0 on a connection without an application context: cancelled`), and libsimshim decodes within
+6 ms, results identical to the old libsimshim's; with a metalhostd whose guard was not installed (a scratch build,
+since deleted), MTLSimImplementation takes the dictionary for a connection's init and replies with its connect reply
+(`hostFeatureProfile processRef registryID version`, no answer key) within 24-65 ms, no crash, and libsimshim decodes,
+again identical. Should tvOS or watchOS matter, the fix to revisit is a mach service name of the question's own in
+metalhostd's MachServices (tools/launcher mksimdevice.rs, tools/native/mkdev.py): Apple's code would never see it on
+any platform, and a launcher without it fails the lookup at once, which decodes; it needs the new launcher wherever
+passthrough is wanted.
+
+Checks: `tests/metal/native/test_etc2.py` (the suite's Khronos decoder, suite/etc2.py, against the M3 Max
+recordings; the format rule, the hook and the ask, the request number at both ends), metal2vulkan's
+`holds_directly` and `held_textures` tests (every answer of "held" made by `new_texture` in its own format),
+`MTLVK_TEST_FMT_HOLDS=1 mtlvk selftest` (every descriptor answering 1 made by TEX_NEW), the suite's
+`textures_etc2_<format>_sample` and `_copy` cases (cases/textures_etc2.py) and the app tests/apps/x86etc2 (`ETC2 PASS`;
+`ETC2 PATH` lines say which textures kept their blocks; with `MTLVK_CAPTURE_PIPELINES` set, the pipeline captures name
+every `Decode*` kernel MTLSimDriver ran, none for a format whose textures all kept their blocks).
 
 ## Files
 
@@ -363,6 +561,12 @@ The device name, families and limits the app sees are the client's own (MTLSimDr
 - [protocols/METAL.md](protocols/METAL.md): Metal's XPC protocol and the VKMTL socket's wire format
 
 ## Shader path (stage 4)
+
+The on-device compiler reports `applegpu-nt peak` and `applegpu-nt overlap ns` at shutdown.
+They count simultaneous calls to Apple's backend and wall time with at least two such calls
+in flight. The measurement starts after a worker owns its shell or parked process. It excludes
+queue waits, startup, cache hits and linker calls. A worker count alone cannot establish overlap.
+
 
 - The client compiles everything to AIR itself: `newLibraryWithData` keeps the app's metallib on the client, and
   `newLibraryWithSource` runs the runtime's own MTLCompilerService (it works under Darling, ~0.5 s cold). Each
@@ -397,6 +601,11 @@ The device name, families and limits the app sees are the client's own (MTLSimDr
   last one, `fluidity::fragmentShader`, needs framebuffer-fetch formats, which a pipeline supplies.
 
 ## Render path (stage 5)
+
+On the native AGX path, a render stage that needs a shader call stack for direct calls into a
+Metal dynamic library can use Apple's linker at pipeline creation. The worker checks the bound
+library's identity and exports and verifies that the resulting stages are self-contained.
+[ISR2](../tests/metal/native/ISR2.md) describes the accepted layout and refusal conditions.
 
 - Pipelines: the server borrows `_MTLDevice`'s `newRenderPipelineDescriptorWithSerializedData:` and calls
   `newRenderPipelineStateWithDescriptor:options:reflection:error:`. VKMTLDevice sends `RPS_NEW`: the vertex and
@@ -444,14 +653,16 @@ unimplemented.
   backboardd's own commit until the completion reaches it, since backboardd answers a screenshot request
   (`CARenderServerRenderDisplay`, which XCUIScreen's screenshots and UIKit's snapshots use) without waiting for the
   GPU and the reader's lock could otherwise beat the commit to metalhostd.
-- **Backpressure.** `SFBSwapchainSwapBegin` waits until fewer than `SIMFB_MAX_INFLIGHT` (default 1) of the display's
+- **Backpressure.** `SFBSwapchainSwapBegin` waits until fewer than `SIMFB_MAX_INFLIGHT` of the display's
   presents still wait for the GPU, at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off). On Apple's
   simulator the render server cannot start a frame before a swapchain surface is free; without the wait backboardd
   encoded frames as fast as the CPU went, and on a slow GPU (an AMD iGPU drawing an iPad's 1640x2360 frames) the
   queue grew to about 0.5 s of work, which was the lag. Measured there: submit-to-shown worst case 371-578 ms before,
   27 ms after.
-- CA renders only damaged regions into each of the 3 swapchain buffers (per-buffer damage shapes at
-  `SimDisplay+0x6490`). That only works because our textures alias the surfaces' pages: what the GPU wrote last time
+  The limit defaults to 1. It rises to 2 when the display has dma-buf viewers and all participate in the
+  [release gate](protocols/SIMFB.md#zero-copy-dma-buf-scanout).
+- CA renders only damaged regions into each of the 3 swapchain buffers (its display object
+  keeps one damage shape per buffer). That only works because our textures alias the surfaces' pages: what the GPU wrote last time
   is still there.
 - Checked with interaction through x86Sim's touch input: app launches, scrolling, page swipes, home button, typing,
   repeated launch/scroll/swipe cycles.
@@ -535,14 +746,88 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   triangles over 256x256 took 2.9 ms and 20 ms against 0.2 ms and 5.7 ms drawn whole. Rive's raster-ordering fills
   (Duolingo) are list draws of a few thousand triangles, so they are expected to draw as on Apple's GPUs (not yet run
   in x86Sim with this runtime).
-- Not implemented: tessellation, tile and mesh pipelines (featureProfile 10001 has no tile shaders),
+- Mesh pipelines from simulator clients: libsimshim carries them and the encoder's object and mesh calls
+  (tests/metal/native/mesh_tess.md, "The simulator client"); what it cannot carry fails the command buffer by name. A mesh
+  pipeline mtlvk refuses is nil with the reason. On native AGX Apple's compiler sees it only at its first draw: what is
+  refused there fails the command buffer, and the app gets no NSError from the pipeline.
+- Vertex amplification: the simulator's device answers NO to `supportsVertexAmplificationCount:2`, as Apple's does; Metal
+  ends an app that makes a pipeline for 2 views, and Apple's client never passes an encoder's count on. libsimshim carries
+  it (`VKMTL_CARRY_AMPLIFY`): 2 views on an ordinary pipeline draw 2, and more fail the command buffer by name. A mesh or
+  patch draw for 2 views fails it too, and so does one in a pass with a rasterization rate map.
+- A texture around another process's surface (`newSharedTextureWithHandle:`) takes the format of the surface's pixels, and
+  a format metalhostd does not know is refused by name. Untested: the simulator's device does not have the method, so no
+  app reaches it.
+- Tessellation and tile pipelines run only on the native AGX build; the translation build refuses tile pipelines by name. On
+  the translation build's profile Metal ends an app that makes a tessellated pipeline ("maxTessellationFactor(16) must be <= 0").
+- Not implemented:
   `setVertexBuffer:...attributeStride:` (stride ignored), render pipeline reflection (nil).
-- Partly: heaps hand out ordinary buffers and textures (their sizes are bookkeeping; `useHeap` is only logged);
-  visibility results always answer "visible" (samples passed), which culls nothing. Indirect draws, viewport and
+- Partly: heaps hand out ordinary buffers and textures (their sizes are bookkeeping; `useHeap` is only logged).
+  Indirect draws, viewport and
   scissor arrays (up to 16) and `newSharedEventHandle` are implemented.
+- Assumed: `encodeWaitForEvent:value:timeout:` is not in Apple's headers. The simulator's command buffer has it, with a
+  32-bit number for the timeout: that is what the Objective-C runtime answers for the method in a running app
+  (`method_getTypeEncoding`: `v36@0:8@16Q24I32`; `sync/event_wait_gives_up` prints it). metalhostd takes the number as
+  milliseconds, as Metal's other timeouts are, and never waits longer than 5 minutes, 0 and 0xffffffff included, so a
+  wrong unit cannot hang. Past the limit the command buffer ends with `MTLCommandBufferErrorTimeout`: what came before
+  the wait has run, nothing after it runs, its later signals never land, and its queue goes on. Another queue that waits
+  for one of those signals keeps waiting, unless it has a limit too. metalhostd logs the first number it is given ("first
+  timeout") and every wait that gives up, with the limit used. No app on the test phone has used it so far.
+- A shared event handle whose event is unknown (its owner is gone, or the port is no event's) gives nil and a log line,
+  where it once gave a new event that nobody signals. A command buffer that signals nil still runs, and the signal is
+  dropped with a log line, as nobody can hear it. One that waits for nil fails, as its value never comes.
 - Private-storage buffers are host memory (shared) for now; Private textures are real device-local images.
 - One mtlvk thread per connection executes requests in order; replies to sync calls wait behind earlier async work.
+- Known issue (translation build): a shader that stores a texture handle into an argument buffer (`a.t = t`) gets no
+  pipeline. metal2vulkan does not translate the store; the app gets nil and an NSError that names the function and
+  "HandleUse", not a wrong result. Textures set through an argument encoder and buffer addresses the app writes itself
+  (`gpuAddress`) work. mtlprobe run as an app fails "argument buffers tier 2: pipelines" for it
+  (`ab_write`) and does not run the checks after it; as a system process it sees tier 1 and skips the test.
 - Compute gaps: `setStageInRegionWithIndirectBuffer` (the encoder keeps its region), pipeline
   reflection (answered nil), binary archives, function pointers / visible function tables, private buffers live in
   host memory. Argument encoders write the shader's struct layout (GPU addresses, resource IDs); indirect dispatch
   and `setStageInRegion` work. (A texture's `gpuResourceID` is the runtime's resource ID.)
+- On the CPU renderer (lavapipe, Mesa 26.2.5 with LLVM 20.1.2) a mesh shader that culls can end mtlvk: LLVM aborts the process
+  as it compiles the shader ("LLVM ERROR: Cannot emit physreg copy instruction"; suite cases modern_mesh_cull_all,
+  modern_mesh_cull_odd_multi_tg, modern_mesh_fragment_attrs, modern_mesh_primitive_cull and modern_object_cull). They pass on
+  native AGX (M5).
+- visionOS is **untested, on every build**: no visionOS runtime was at hand.
+- The translation build on a GPU without `VK_EXT_shader_stencil_export` (NVIDIA) draws a fragment function that writes
+  `[[stencil]]` once per stencil bit. The runtime refuses three cases of it:
+  1. the function writes a colour beside the stencil: the pipeline is nil with the reason;
+  2. the stencil compare is not Always or Never: the draw fails its command buffer with the reason;
+  3. the draw is inside a counting visibility query: mtlvk ends the query, answers "visible" and makes the draw (row 1 below).
+
+  The known symptom is from November 2026: visionOS's backboardd makes such a draw in every frame, its command buffers
+  failed, and the Home View's icons went black. The runtime did not draw by bits then; whether that pipeline is one of
+  the first two cases is not known. Native AGX has the stencil output itself (suite case modern_stencil_feedback, M5).
+
+### Known gaps in what an app is told
+
+Places where a call succeeds, or answers, without the effect or the value a device gives, from the audit of
+2026-12-22. "Logged" ones say `known gap: ...` once a process, or name the call they refuse.
+
+| # | What an app sees | State |
+|---|---|---|
+| 1 | Occlusion queries (`setVisibilityResultMode:offset:`) read 65536 everywhere | Fixed: real counts, in counting and boolean mode (Metal's boolean answer is any non-zero value). **Still not a real count**: 65536 ("visible"), in both modes and with one log line for each reason in mtlvk's life, so code that tests for zero draws too much and code that uses the number gets a wrong one: an offset used twice in one pass, an offset that two encoders of one `MTLParallelRenderCommandEncoder` use (they arrive as separate passes, so any two passes in a row with the same result buffer and attachments, the second clearing none, count as such), a tile function while the query counts (native AGX; the translation build refuses tile pipelines), a draw that writes `[[stencil]]` on a GPU without `VK_EXT_shader_stencil_export` (NVIDIA, translation build), `MTLVisibilityResultTypeAccumulate`, and every query with an older mtlvk (HELLO without `FEATURE_VISIBILITY`) |
+| 2 | `recommendedMaxWorkingSetSize` was 0 | Fixed: mtlvk's value, through the carry handshake: the GPU's largest local memory heap, and at most three quarters of the phone's memory limit (`linux/mtlvk/src/limits.rs`) |
+| 3 | `allocatedSize` of buffers, textures and heaps and the device's `currentAllocatedSize` were 0 | Fixed for user apps: `simshim_sizes.c` |
+| 4 | A refused render or compute pipeline was a state whose draws and dispatches did nothing (translation build) | Fixed: nil with the reason; a refused draw fails its command buffer with the reason, as on native AGX. An app that draws or dispatches with nil all the same fails that command buffer; it no longer ends metalhostd, and Metal for every app (`vk_segments`, vkmtl.m) |
+| 5 | A sampler's `reductionMode` and `lodBias` were dropped | Fixed where the GPU has them ("Sampler LOD bias and reduction") |
+| 6 | A refused mesh pipeline quit mtlvk on native AGX, and was a state whose draws failed the command buffer on the translation build | Fixed: nil with the reason. On native AGX a refusal by Apple's compiler comes at the first draw, which fails its command buffer |
+| 7 | A shared event from a port metalhostd does not know was a new event nobody signals | Fixed: nil, logged |
+| 8 | A wait for an event with a timeout never timed out | Fixed: the command buffer ends with `MTLCommandBufferErrorTimeout` |
+| 9 | Vertex amplification past 2 views dropped the rest | Fixed: the command buffer fails by name |
+| 10 | A shared texture over another process's surface was always BGRA8 | Fixed: the surface's format, or refused by name |
+| 11 | `setPurgeableState:` answers NonVolatile and purges nothing | **Open**, logged |
+| 12 | A command buffer's `errorOptions` give no per-encoder status, and its `logs` are empty | **Open**, logged |
+| 13 | Counter sample buffers attached to a pass | The device lists no counter set, so an app has nothing to make a sample buffer of. `supportsCounterSampling:` still answers YES for the draw, dispatch and blit points: that is Apple's simulator client, nothing of ours answers it, and an app that asks only that is misled (coverage: device/counters, CLIENT). Metal 4 timestamp heaps work |
+| 14 | A function's `vertexAttributes` and `stageInputAttributes` are nil, `functionConstantsDictionary` empty | **Open**, logged |
+| 15 | Heap sizes were a guess (no mip levels, samples or cube faces) and `usedSize` only grew | Fixed: the texels' size in whole pages, given back when a resource is freed or made aliasable. A full heap still hands out resources, each with memory of its own |
+| 16 | A Metal 4 command allocator's `allocatedSize` is 0 | **Open**, logged |
+| 17 | Viewports and scissor rectangles past 16 are dropped | **Open** (16 is Metal's limit, which its validation holds an app to) |
+| 18 | A render encoder's `tileWidth` and `tileHeight` are 0, and so is a tile pipeline's `maxTotalThreadsPerThreadgroup` | Fixed for the encoders of Metal 3 and Metal 4: the descriptor's size, or 32x32 where a pixel holds at most 32 bytes and 16x16 above that, and the pass has that tile (tests/metal/native/tile_client.md; coverage: unbound/tile_nil_after_one, render/tile_size). `maxTotalThreadsPerThreadgroup` is **open** |
+| 19 | On native AGX, a pipeline that Apple's compiler or our import of its code refuses | **Open**, refused by name, as nil or at the first draw. Known: a kernel with two or more linked functions that never calls through its table, more than three tables in a kernel, a table beside textures in a fragment (tests/metal/native/function_tables.md), a fragment that Apple's compiler makes for two runs (a long one that discards or writes a sample mask) with an instruction the driver's join does not know, and a mesh pipeline without a colour output: with no fragment function it is refused when it is made, with one that writes no colour at its first draw, where the message names the pipeline and the driver's mesh import but not the reason. Fixed, and not yet run on an M5: render/fragment_function_table, render/fragment_add_binary_functions, compute/stitched_library, mtl4/independent_binary_function, which needs a driver that accepts `CP`, and mesh pipelines whose object threadgroup has one or two threads (mtlprobe's `feat_mesh` and `probe_ms`), which need a driver that accepts `OT1` |
+
+Without an effect by design, and right as they are: fences (mtlvk orders by what commands touch),
+`optimizeContentsFor...` and `synchronizeResource:` (one memory), debug groups, and the stages of `useResource:` and
+`useHeap:` (every stage).

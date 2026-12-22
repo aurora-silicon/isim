@@ -9,4 +9,5 @@ x86_64) out=simhost; min=10.15 ;;
 arm64) out=simhost-arm64; min=11.0 ;;
 *) echo "SIMHOST_ARCH: x86_64 or arm64" >&2; exit 1 ;;
 esac
-mac "mkdir -p /tmp/simhost && cat > /tmp/simhost/simhost.c && cd /tmp/simhost && xcrun clang -arch ${SIMHOST_ARCH:-x86_64} -mmacosx-version-min=$min -O1 -Wall -o simhost simhost.c >&2 && cat simhost" < simhost.c > "$out.new" && mv "$out.new" "$out" && chmod +x "$out"
+mac "mkdir -p /tmp/simhost && cat > /tmp/simhost/simhost.c && cd /tmp/simhost && xcrun clang -arch ${SIMHOST_ARCH:-x86_64} -mmacosx-version-min=$min -O1 -Wall -o simhost simhost.c >&2 && cat simhost" < simhost.c > "$out.new" && mv "$out.new" "$out" && chmod +x "$out" &&
+	python3 "$X/tests/ci/guest_binaries.py" --record "$out"

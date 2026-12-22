@@ -5,15 +5,68 @@
 //! aligned to the host page size — 16 KiB on Apple Silicon, 4 KiB on x86_64) and imported into the Wayland compositor
 //! through `zwp_linux_dmabuf_v1` as `DRM_FORMAT_XRGB8888` linear. Zero CPU pixel copies in simfb and zero shm texture
 //! uploads in the compositor.
+//!
+//! Where the user cannot open `/dev/udmabuf`, or the compositor takes no dma-bufs, the same memfds go to it as `wl_shm`
+//! pools ([`shareable`]): the same frames and releases, still no copy in simfb, and one in the compositor for each frame.
+//!
+//! The viewer says HELLO with [`HELLO_RELEASES`] once connected and then RELEASEs every surface it was shown once
+//! the compositor is done with it, so simfb never lets CoreAnimation render into a buffer still on screen (udmabuf
+//! has no implicit fences).
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::OnceLock;
 
 pub const MSG_LEN: usize = 56;
 pub const OP_SURFACE: u32 = 1;
 pub const OP_FRAME: u32 = 2;
+/// Viewer to simfb, once after connect: `f0` [`HELLO_RELEASES`] says this viewer sends RELEASEs, so simfb holds
+/// each surface it names in a FRAME until the viewer releases it.
+pub const OP_HELLO: u32 = 3;
+/// Viewer to simfb: surface `sid` is free as of FRAME seq `f0`. The compositor released its wl_buffer, the viewer
+/// skipped that FRAME without attaching it, or the viewer destroyed the buffer.
+pub const OP_RELEASE: u32 = 4;
+pub const HELLO_RELEASES: u64 = 1;
+/// Bytes simfb has not read yet past which the viewer gives up on the connection.
+const MAX_UNSENT: usize = 256 * MSG_LEN;
+
+/// A viewer to simfb message in the `dmabuf_msg` layout: op, sid and f0, the rest zero.
+pub fn encode(op: u32, sid: u32, f0: u64) -> [u8; MSG_LEN] {
+    let mut b = [0u8; MSG_LEN];
+    b[0..4].copy_from_slice(&op.to_le_bytes());
+    b[4..8].copy_from_slice(&sid.to_le_bytes());
+    b[8..16].copy_from_slice(&f0.to_le_bytes());
+    b
+}
+
+/// What the viewer owes simfb for one surface's wl_buffer: the newest FRAME seq it attached, or skipped while the
+/// compositor held the buffer, until the compositor releases it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hold(Option<u64>);
+
+impl Hold {
+    /// The buffer was attached for FRAME `seq`: the compositor holds it until `wl_buffer.release`.
+    pub fn attach(&mut self, seq: u64) {
+        self.0 = Some(self.0.map_or(seq, |s| s.max(seq)));
+    }
+
+    /// FRAME `seq` of this surface was skipped without being attached: the seq to RELEASE now, or none while the
+    /// compositor still holds the buffer, whose release then carries `seq`.
+    pub fn skip(&mut self, seq: u64) -> Option<u64> {
+        match &mut self.0 {
+            Some(s) => {
+                *s = (*s).max(seq);
+                None
+            }
+            None => Some(seq),
+        }
+    }
+
+    /// The compositor released the buffer, or the viewer destroys it: the seq to RELEASE, if it was held.
+    pub fn end(&mut self) -> Option<u64> {
+        self.0.take()
+    }
+}
 
 #[repr(C)]
 struct UdmabufCreate {
@@ -37,29 +90,52 @@ fn host_page_size() -> u64 {
     })
 }
 
-fn udmabuf_device() -> Option<&'static OwnedFd> {
-    static DEV: OnceLock<Option<OwnedFd>> = OnceLock::new();
+fn udmabuf_device() -> Result<&'static OwnedFd, &'static str> {
+    static DEV: OnceLock<Result<OwnedFd, String>> = OnceLock::new();
     DEV.get_or_init(|| {
         let path = std::ffi::CString::new("/dev/udmabuf").unwrap();
         // SAFETY: opening device node; owned fd stored for process lifetime
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
-            None
+            Err(io::Error::last_os_error().to_string())
         } else {
             // SAFETY: valid fd just opened
-            Some(unsafe { OwnedFd::from_raw_fd(fd) })
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         }
     })
     .as_ref()
+    .map_err(String::as_str)
 }
 
-pub fn available() -> bool {
-    udmabuf_device().is_some()
+/// Err: why `/dev/udmabuf` cannot be used.
+pub fn available() -> Result<(), &'static str> {
+    udmabuf_device().map(|_| ())
+}
+
+/// The size of a `wl_shm` pool over `memfd` that holds the surface. A pool the compositor cannot map ends the
+/// connection, so it is mapped here first, as it will be.
+pub fn shareable(memfd: RawFd, offset: u64, stride: u32, height: u32) -> Result<i32, String> {
+    let end = offset.saturating_add(u64::from(stride) * u64::from(height));
+    let size = i32::try_from(end).map_err(|_| format!("the surface ends at {end}, past a wl_shm pool"))?;
+    // SAFETY: fstat on valid memfd
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(memfd, &mut st) } != 0 || (st.st_size.max(0) as u64) < end {
+        return Err(format!("memfd too small: file_len={}, need={end}", st.st_size));
+    }
+    // SAFETY: a new mapping, never read, unmapped at once
+    unsafe {
+        let p = libc::mmap(std::ptr::null_mut(), size as usize, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, memfd, 0);
+        if p == libc::MAP_FAILED {
+            return Err(format!("mmap: {}", io::Error::last_os_error()));
+        }
+        libc::munmap(p, size as usize);
+    }
+    Ok(size)
 }
 
 /// Converts a sealed memfd region into a dma-buf, returning `(dmabuf_fd, plane_offset)`.
 pub fn export_dmabuf(memfd: RawFd, offset: u64, alloc_size: u64, stride: u32, height: u32) -> Result<(OwnedFd, u32), String> {
-    let dev = udmabuf_device().ok_or_else(|| "no /dev/udmabuf".to_string())?;
+    let dev = udmabuf_device().map_err(|e| format!("/dev/udmabuf: {e}"))?;
     let ps = host_page_size();
     let aligned_off = offset & !(ps - 1);
     let plane_off = (offset - aligned_off) as u32;
@@ -119,7 +195,6 @@ pub struct FrameMsg {
     pub w: u32,
     pub h: u32,
     pub stride: u32,
-    #[allow(dead_code)]
     pub age_us: u32,
     pub dmg: Option<(i32, i32, i32, i32)>,
 }
@@ -135,45 +210,44 @@ pub struct Client {
     buf: [u8; MSG_LEN],
     have: usize,
     pending_fd: Option<OwnedFd>,
+    unsent: Vec<u8>,
 }
 
 impl Client {
     pub fn connect(path: &Path) -> io::Result<Self> {
-        let bytes = path.as_os_str().as_bytes();
-        let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-        if bytes.len() >= addr.sun_path.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "dmabuf socket path too long"));
+        let fd = crate::connect_nonblocking(path)?;
+        Ok(Client { fd, buf: [0u8; MSG_LEN], have: 0, pending_fd: None, unsent: Vec::new() })
+    }
+
+    /// Sends a message to simfb, after any the socket did not take yet.
+    pub fn send(&mut self, op: u32, sid: u32, f0: u64) -> io::Result<()> {
+        if self.unsent.len() >= MAX_UNSENT {
+            return Err(io::Error::other("simfb stopped reading the dma-buf socket"));
         }
-        // SAFETY: creating nonblocking AF_UNIX socket
-        let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC, 0) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
+        self.unsent.extend_from_slice(&encode(op, sid, f0));
+        self.flush()
+    }
+
+    /// Sends what the socket takes now; the rest goes with the next send or flush.
+    pub fn flush(&mut self) -> io::Result<()> {
+        match crate::flush_pending(&self.fd, &mut self.unsent) {
+            Err(e) if e.raw_os_error() == Some(libc::ENOTCONN) => Ok(()), // still connecting
+            result => result,
         }
-        // SAFETY: fd is newly opened
-        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
-        for (i, &b) in bytes.iter().enumerate() {
-            addr.sun_path[i] = b as libc::c_char;
-        }
-        let len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + bytes.len() + 1) as libc::socklen_t;
-        // SAFETY: connecting Unix socket
-        let r = unsafe { libc::connect(fd.as_raw_fd(), &addr as *const _ as *const libc::sockaddr, len) };
-        if r < 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::EINPROGRESS) {
-                return Err(e);
-            }
-        }
-        Ok(Client { fd, buf: [0u8; MSG_LEN], have: 0, pending_fd: None })
+    }
+
+    /// A queued RELEASE can be the only thing keeping simfb from sending
+    /// another frame. Stop polling for writes as soon as the queue drains.
+    pub fn poll_events(&self) -> libc::c_short {
+        if self.unsent.is_empty() { libc::POLLIN } else { libc::POLLIN | libc::POLLOUT }
     }
 
     pub fn raw_fd(&self) -> RawFd {
         self.fd.as_raw_fd()
     }
 
-    /// Reads all currently queued messages without blocking.
-    pub fn drain(&mut self) -> io::Result<Vec<Event>> {
-        let mut out = Vec::new();
+    /// Keep partial messages and their fds across wakeups. No per-frame event list.
+    pub fn next_event(&mut self) -> io::Result<Option<Event>> {
         loop {
             let mut iov = libc::iovec {
                 iov_base: self.buf[self.have..].as_mut_ptr() as *mut libc::c_void,
@@ -191,7 +265,7 @@ impl Client {
             if n < 0 {
                 let e = io::Error::last_os_error();
                 if e.kind() == io::ErrorKind::WouldBlock {
-                    break;
+                    return Ok(None);
                 }
                 if e.kind() == io::ErrorKind::Interrupted {
                     continue;
@@ -246,7 +320,7 @@ impl Client {
             match op {
                 OP_SURFACE => {
                     if let Some(memfd) = fd {
-                        out.push(Event::Surface(SurfaceMsg {
+                        return Ok(Some(Event::Surface(SurfaceMsg {
                             sid,
                             memfd,
                             offset: f0,
@@ -255,7 +329,7 @@ impl Client {
                             h,
                             stride,
                             fourcc: f2,
-                        }));
+                        })));
                     }
                 }
                 OP_FRAME => {
@@ -264,7 +338,7 @@ impl Client {
                     } else {
                         None
                     };
-                    out.push(Event::Frame(FrameMsg {
+                    return Ok(Some(Event::Frame(FrameMsg {
                         sid,
                         seq: f0,
                         time_ns: f1,
@@ -273,11 +347,115 @@ impl Client {
                         stride,
                         age_us: f2,
                         dmg,
-                    }));
+                    })));
                 }
                 _ => {}
             }
         }
-        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn messages_are_dmabuf_msgs() {
+        let b = encode(OP_RELEASE, 0x1234, 0x0102_0304_0506_0708);
+        assert_eq!(b.len(), 56);
+        assert_eq!(b[0..4], 4u32.to_le_bytes());
+        assert_eq!(b[4..8], 0x1234u32.to_le_bytes());
+        assert_eq!(b[8..16], 0x0102_0304_0506_0708u64.to_le_bytes());
+        assert!(b[16..].iter().all(|&x| x == 0));
+        assert_eq!(encode(OP_HELLO, 0, HELLO_RELEASES)[0..16], [3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn only_a_surface_a_compositor_can_map_is_shared() {
+        // SAFETY: a new memfd
+        let fd = unsafe { OwnedFd::from_raw_fd(libc::memfd_create(c"t".as_ptr(), libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING)) };
+        assert_eq!(unsafe { libc::ftruncate(fd.as_raw_fd(), 65536) }, 0);
+        assert_eq!(shareable(fd.as_raw_fd(), 16384, 4096, 12), Ok(65536));
+        assert!(shareable(fd.as_raw_fd(), 16384, 4096, 13).unwrap_err().contains("too small"));
+        assert!(shareable(fd.as_raw_fd(), 1 << 31, 4096, 1).unwrap_err().contains("past"));
+        // a compositor maps it for writing too
+        assert_eq!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_WRITE) }, 0);
+        assert!(shareable(fd.as_raw_fd(), 0, 4096, 1).unwrap_err().contains("mmap"));
+    }
+
+    #[test]
+    fn a_skipped_frame_of_a_free_surface_is_released_at_once() {
+        let mut h = Hold::default();
+        assert_eq!(h.skip(7), Some(7));
+        assert_eq!(h.end(), None);
+    }
+
+    #[test]
+    fn a_held_surface_is_released_once_with_its_newest_seq() {
+        let mut h = Hold::default();
+        h.attach(3);
+        // skipped while the compositor still shows the buffer: owed at its release
+        assert_eq!(h.skip(5), None);
+        // attached again before the release: an older seq never lowers what is owed
+        h.attach(4);
+        assert_eq!(h.end(), Some(5));
+        // a second release, or destroying the buffer after it, sends nothing
+        assert_eq!(h.end(), None);
+        assert_eq!(h.skip(9), Some(9));
+    }
+
+    #[test]
+    fn pending_release_wakes_even_when_simfb_sends_no_more_frames() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        let (mut tx, mut simfb) = UnixStream::pair().unwrap();
+        tx.set_nonblocking(true).unwrap();
+        simfb.set_read_timeout(Some(std::time::Duration::from_secs(1))).unwrap();
+        let mut queued = 0;
+        loop {
+            match tx.write(&[0; MSG_LEN]) {
+                Ok(0) => panic!("short send"),
+                Ok(n) => queued += n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let mut c = Client { fd: tx.into(), buf: [0; MSG_LEN], have: 0, pending_fd: None, unsent: vec![] };
+        assert_eq!(c.poll_events(), libc::POLLIN);
+        c.send(OP_RELEASE, 42, 17).unwrap();
+        c.send(OP_RELEASE, 19, 18).unwrap();
+        assert!(!c.unsent.is_empty());
+        let mut pfd = libc::pollfd { fd: c.raw_fd(), events: c.poll_events(), revents: 0 };
+        simfb.read_exact(&mut vec![0; queued]).unwrap();
+        // SAFETY: one valid descriptor pointing to the live client.
+        assert_eq!(unsafe { libc::poll(&mut pfd, 1, 200) }, 1);
+        assert_eq!(pfd.revents, libc::POLLOUT);
+        c.flush().unwrap();
+        assert_eq!(c.poll_events(), libc::POLLIN);
+        let mut data = [0; MSG_LEN * 2];
+        simfb.read_exact(&mut data).unwrap();
+        assert_eq!(data[..MSG_LEN], encode(OP_RELEASE, 42, 17));
+        assert_eq!(data[MSG_LEN..], encode(OP_RELEASE, 19, 18));
+    }
+
+    #[test]
+    fn hello_and_releases_reach_simfb_in_order() {
+        let dir = std::env::temp_dir().join(format!("isim-view-dmabuf-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("simfb.dmabuf.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut c = Client::connect(&path).unwrap();
+        let (mut simfb, _) = listener.accept().unwrap();
+        c.send(OP_HELLO, 0, HELLO_RELEASES).unwrap();
+        c.send(OP_RELEASE, 42, 17).unwrap();
+        let mut got = [0u8; 2 * MSG_LEN];
+        simfb.read_exact(&mut got).unwrap();
+        assert_eq!(got[..MSG_LEN], encode(OP_HELLO, 0, HELLO_RELEASES));
+        assert_eq!(got[MSG_LEN..], encode(OP_RELEASE, 42, 17));
+        assert!(c.unsent.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

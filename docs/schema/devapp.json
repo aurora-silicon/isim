@@ -21,6 +21,16 @@
           "description": "has entitlements in its signature (kept)",
           "type": "boolean"
         },
+        "flat_imports": {
+          "description": "imports of Metal API the runtime lacks (crate::flatmetal), retargeted to libsimshim by flat lookup",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "metalfx": {
+          "description": "loads MetalFX, which the runtime lacks: bound to host/metalfx's MetalFX.framework, copied into Frameworks/",
+          "type": "boolean"
+        },
         "path": {
           "description": "path inside the bundle",
           "type": "string"
@@ -33,6 +43,12 @@
         },
         "platform_name": {
           "type": "string"
+        },
+        "swift_overlay_imports": {
+          "description": "imports of Swift Metal API the runtime lacks, bound from libswiftMetal_x86sim.dylib in place of libswiftMetal",
+          "format": "uint",
+          "minimum": 0,
+          "type": "integer"
         }
       },
       "required": [
@@ -42,6 +58,9 @@
         "encrypted",
         "dropped_slices",
         "entitlements",
+        "flat_imports",
+        "swift_overlay_imports",
+        "metalfx",
         "changed"
       ],
       "type": "object"

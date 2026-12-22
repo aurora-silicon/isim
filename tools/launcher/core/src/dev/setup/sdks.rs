@@ -142,6 +142,7 @@ fn fetch_macos(catalog: &str, out: &Path, say: Say) -> Result<()> {
         crate::xip::take(e, rd, &sdks.join(rel), &mut links)?;
         Ok(true)
     })?;
+    links.fill(&pkg)?;
     let ver = |s: &str| s.strip_prefix("MacOSX").and_then(|s| s.strip_suffix(".sdk")).unwrap_or("").split('.').filter_map(|x| x.parse().ok()).collect::<Vec<u32>>();
     let best = names.iter().filter(|s| *s != "MacOSX.sdk" && sdks.join(s).is_dir()).max_by_key(|s| ver(s)).with_context(|| format!("no SDK in the package ({names:?})"))?;
     remove(out)?;

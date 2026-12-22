@@ -2,6 +2,7 @@
 //! the launcher's hid.rs speaks it: touches normalized to the panel (0..1, origin top left), edges, keys as HID
 //! keyboard usages, buttons by name, wheel, rotation.
 use std::io::Write;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,17 +10,62 @@ use std::time::Duration;
 pub struct Hid {
     path: PathBuf,
     sock: Option<UnixStream>,
+    pending: Option<Vec<u8>>,
+    line: String,
     warned: bool,
     pub debug: bool,
 }
 
 impl Hid {
     pub fn new(path: &Path) -> Hid {
-        Hid { path: path.to_path_buf(), sock: None, warned: false, debug: std::env::var_os("ISIM_VIEW_HID_DEBUG").is_some() }
+        Hid { path: path.to_path_buf(), sock: None, pending: None, line: String::with_capacity(96), warned: false, debug: std::env::var_os("ISIM_VIEW_HID_DEBUG").is_some() }
+    }
+
+    // The clipboard worker uses its own blocking socket. Only the interactive
+    // connection can rely on the viewer poll loop to finish a partial line.
+    pub fn interactive(path: &Path) -> Hid {
+        Hid { pending: Some(Vec::with_capacity(96)), ..Self::new(path) }
+    }
+
+    pub fn pending_fd(&self) -> RawFd {
+        if self.pending.as_ref().is_some_and(|q| !q.is_empty()) {
+            return self.sock.as_ref().unwrap().as_raw_fd();
+        }
+        -1
+    }
+
+    pub fn flush(&mut self) {
+        if let (Some(s), Some(q)) = (&self.sock, &mut self.pending) {
+            if let Err(e) = crate::flush_pending(s, q) {
+                eprintln!("isim-view: input connection lost ({e}), discarding {} queued bytes", q.len());
+                q.clear();
+                self.sock = None;
+            }
+        }
+    }
+
+    // Honor final releases after the event loop stops, under the socket's
+    // normal write timeout. Never carry partial commands into a new session.
+    pub fn finish(&mut self) {
+        if let (Some(s), Some(q)) = (&mut self.sock, &mut self.pending) {
+            if q.is_empty() {
+                return;
+            }
+            if let Err(e) = s.set_nonblocking(false)
+                .and_then(|_| s.set_write_timeout(Some(Duration::from_millis(300))))
+                .and_then(|_| s.write_all(q)) {
+                eprintln!("isim-view: input shutdown failed ({e})");
+                self.sock = None;
+            }
+            q.clear();
+        }
     }
 
     /// One command line; a lost connection (the phone rebooted) is made again once, else the line is dropped
-    pub fn send(&mut self, line: &str) {
+    pub fn send(&mut self, line: impl std::fmt::Display) {
+        use std::fmt::Write as _;
+        self.line.clear();
+        writeln!(self.line, "{line}").unwrap();
         if self.debug {
             eprintln!("isim-view: hid {line}");
         }
@@ -27,9 +73,16 @@ impl Hid {
             if self.sock.is_none() {
                 // a device path too long for sun_path is a symlink to a short socket (host/indigohid listen_socket)
                 let p = std::fs::canonicalize(&self.path).unwrap_or_else(|_| self.path.clone());
-                match UnixStream::connect(&p) {
+                let connection = if self.pending.is_some() {
+                    crate::connect_nonblocking(&p).map(UnixStream::from)
+                } else {
+                    UnixStream::connect(&p).and_then(|s| {
+                        s.set_write_timeout(Some(Duration::from_millis(300)))?;
+                        Ok(s)
+                    })
+                };
+                match connection {
                     Ok(s) => {
-                        let _ = s.set_write_timeout(Some(Duration::from_millis(300)));
                         self.sock = Some(s);
                         self.warned = false;
                     }
@@ -42,7 +95,22 @@ impl Hid {
                     }
                 }
             }
-            if self.sock.as_mut().unwrap().write_all(format!("{line}\n").as_bytes()).is_ok() {
+            let s = self.sock.as_mut().unwrap();
+            if let Some(q) = &mut self.pending {
+                // Bound a stuck peer. A new connection must begin at a line boundary.
+                if q.len() + self.line.len() > 64 * 1024 {
+                    eprintln!("isim-view: input reader stalled, discarding {} queued bytes", q.len());
+                } else {
+                    q.extend_from_slice(self.line.as_bytes());
+                    if crate::flush_pending(s, q).is_ok() {
+                        return;
+                    }
+                    if q.len() > self.line.len() {
+                        eprintln!("isim-view: input connection lost with queued commands");
+                    }
+                }
+                q.clear();
+            } else if s.write_all(self.line.as_bytes()).is_ok() {
                 return;
             }
             self.sock = None;
@@ -53,22 +121,22 @@ impl Hid {
     pub fn touch(&mut self, phase: &str, x: f32, y: f32, edge: Option<&str>) {
         let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
         match edge {
-            Some(e) => self.send(&format!("touch {phase} {x:.5} {y:.5} {e}")),
-            None => self.send(&format!("touch {phase} {x:.5} {y:.5}")),
+            Some(e) => self.send(format_args!("touch {phase} {x:.5} {y:.5} {e}")),
+            None => self.send(format_args!("touch {phase} {x:.5} {y:.5}")),
         }
     }
 
     pub fn touch2(&mut self, phase: &str, a: (f32, f32), b: (f32, f32)) {
         let c = |v: f32| v.clamp(0.0, 1.0);
-        self.send(&format!("touch2 {phase} {:.5} {:.5} {:.5} {:.5}", c(a.0), c(a.1), c(b.0), c(b.1)));
+        self.send(format_args!("touch2 {phase} {:.5} {:.5} {:.5} {:.5}", c(a.0), c(a.1), c(b.0), c(b.1)));
     }
 
     pub fn key(&mut self, down: bool, usage: u32) {
-        self.send(&format!("key {} {usage}", if down { "down" } else { "up" }));
+        self.send(format_args!("key {} {usage}", if down { "down" } else { "up" }));
     }
 
     pub fn button(&mut self, name: &str, down: bool) {
-        self.send(&format!("button {name} {}", if down { "down" } else { "up" }));
+        self.send(format_args!("button {name} {}", if down { "down" } else { "up" }));
     }
 
     /// Types US-ASCII text as key presses (Shift held for shifted characters), as the launcher's type_keys
@@ -193,6 +261,89 @@ pub fn evdev_to_hid(code: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn send_reuses_one_line_per_event() {
+        use std::io::Read;
+        let (sock, mut rx) = UnixStream::pair().unwrap();
+        let mut hid = Hid::new(Path::new(""));
+        hid.sock = Some(sock);
+        hid.touch("down", 0.25, 1.1, Some("bottom"));
+        hid.key(true, 4);
+        drop(hid);
+        let mut lines = String::new();
+        rx.read_to_string(&mut lines).unwrap();
+        assert_eq!(lines, "touch down 0.25000 1.00000 bottom\nkey down 4\n");
+    }
+
+    #[test]
+    fn stalled_input_drains_in_order_on_writability() {
+        use std::io::Read;
+        let (mut sock, mut rx) = UnixStream::pair().unwrap();
+        sock.set_nonblocking(true).unwrap();
+        rx.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let mut filled = 0;
+        loop {
+            match sock.write(&[0; 4096]) {
+                Ok(0) => panic!("disconnected"),
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        sock.set_nonblocking(false).unwrap();
+        sock.set_write_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut hid = Hid::interactive(Path::new(""));
+        hid.sock = Some(sock);
+        assert_eq!(hid.pending_fd(), -1);
+        hid.touch("down", 0.1, 0.3, None);
+        hid.touch("move", 0.2, 0.3, None);
+        hid.touch("up", 0.3, 0.3, None);
+        let mut fd = libc::pollfd { fd: hid.pending_fd(), events: libc::POLLOUT, revents: 0 };
+        assert!(fd.fd >= 0);
+        rx.read_exact(&mut vec![0; filled]).unwrap();
+        // SAFETY: the polled socket is owned by hid.
+        assert_eq!(unsafe { libc::poll(&mut fd, 1, 1000) }, 1);
+        assert_eq!(fd.revents, libc::POLLOUT);
+        hid.flush();
+        assert_eq!(hid.pending_fd(), -1);
+        hid.key(true, 4);
+        hid.key(false, 4);
+        drop(hid);
+        let mut lines = String::new();
+        rx.read_to_string(&mut lines).unwrap();
+        assert_eq!(lines, "touch down 0.10000 0.30000\ntouch move 0.20000 0.30000\ntouch up 0.30000 0.30000\nkey down 4\nkey up 4\n");
+    }
+
+    #[test]
+    fn queued_bytes_stay_on_their_connection() {
+        let (sock, rx) = UnixStream::pair().unwrap();
+        let mut hid = Hid::interactive(Path::new(""));
+        hid.sock = Some(sock);
+        hid.pending.as_mut().unwrap().extend_from_slice(b"down 4\n");
+        drop(rx);
+        hid.flush();
+        assert_eq!(hid.pending_fd(), -1);
+        assert!(hid.sock.is_none());
+        assert!(hid.pending.unwrap().is_empty());
+    }
+
+    #[test]
+    fn partial_line_at_shutdown_only_sends_the_unsent_suffix() {
+        use std::io::Read;
+        let (sock, mut rx) = UnixStream::pair().unwrap();
+        sock.set_nonblocking(true).unwrap();
+        let mut hid = Hid::interactive(Path::new(""));
+        hid.sock = Some(sock);
+        hid.sock.as_mut().unwrap().write_all(b"key ").unwrap();
+        hid.pending.as_mut().unwrap().extend_from_slice(b"up 4\n");
+        hid.finish();
+        assert_eq!(hid.pending_fd(), -1);
+        drop(hid);
+        let mut lines = String::new();
+        rx.read_to_string(&mut lines).unwrap();
+        assert_eq!(lines, "key up 4\n");
+    }
 
     #[test]
     fn keys() {

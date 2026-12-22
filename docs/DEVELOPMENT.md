@@ -173,6 +173,29 @@ in system processes reach them this way:
 - Workarounds (docs/WORKAROUNDS.md) kept as Apple's: `X86SIM_XR_PULSE=1`, `X86SIM_XR_RUN=0`, `X86SIM_XR_BLANK=1`,
   `X86SIM_XR_PRESENCE=0` (visionOS), `X86SIM_CHUIS_FAST=0` (watchOS face snapshots),
   `X86SIM_XCTEST_BUTTON_SENDER=0` (testmanagerd).
+- `X86SIM_METAL_RESIDENCY=0` (`log`: also each set, commit and command buffer): Metal residency sets in the client
+  (host/simshim/compat/simshim_residency.c, tests/metal/native/mtl4.md) are on by default; 0 gives clients nil, as
+  Apple's simulator does, and system frameworks take their other path.
+- `X86SIM_METAL_MESH=0` (`log`: also what it installs and every refusal): Metal 3 mesh pipelines and the render
+  encoder's object and mesh calls in the client, and object and mesh functions in the simulator's compiler
+  (host/simshim/compat/simshim_mesh.m, tests/metal/native/mesh_tess.md), are on by default; 0 leaves the runtime's,
+  which abort ("not supported in the simulator").
+- `X86SIM_METAL_COVERAGE=<list>` (an app's, with `X86SIM_METAL_COVERAGE_OUT=<file>`): which public Metal methods
+  the objects the app gets do not answer, after its first command queue and its first present
+  (host/simshim/compat/simshim_coverage.m). The list is `tests/metal/coverage/apicov.py --selectors`, and
+  `apicov.py --live <dump>` compares the dump with the static check (tests/metal/coverage/README.md).
+- `X86SIM_LINK=0`: linked functions, function handles and visible function tables in a user-installed app
+  (host/simshim/compat/simshim_link.m) are on by default; 0 leaves the runtime's, which carry none. `log`: also each
+  pipeline's linked functions and each table bound.
+- `X86SIM_CARRY=0`: concurrent compute encoders, attribute strides, queue barriers and render memory barriers reach
+  metalhostd (host/simshim/compat/simshim_carry.m, tests/metal/native/mtl4.md) by default; 0 leaves the runtime's
+  serializer, which drops them or raises.
+- `X86SIM_METAL_ICB=log`, `X86SIM_METAL_PRESENT=log`, `X86SIM_MTLIO=log`: what the client's indirect command buffers
+  (host/simshim/compat/simshim_icb.m), paced drawable presents (simshim_present.m) and MTLIO queues (simshim_mtlio.m)
+  install and do, each buffer, present or command buffer on a line. They only log: none of the three can be turned off.
+- `X86SIM_METAL_RESPOND=log`: what libsimshim's truthful respondsToSelector: installs, in any process
+  (host/simshim/compat/simshim_respond.c). Without it a user app logs each Metal method it hides once, the first
+  time something asks, and a system process logs nothing.
 - Diagnostics (visionOS): `X86SIM_XR_ERRLOG` (wakeboardd logs compositor-layer errors with their userInfo, and Metal
   shared-texture calls), `X86SIM_XR_EVLOG` (shared event handles as they cross processes), `X86SIM_XR_INLOG` (what
   RealitySimulation's digitizer input gets), `X86SIM_XR_HOOKS="Class:sel,..."` (the first 40 calls of up to 8
@@ -237,7 +260,8 @@ tvOS and watchOS builds of the same binaries (`host/<name>/arm64-tvos`, `arm64-w
 `X86SIM_PLATFORM=tvos|watchos build/mac-build-arm64-shims.sh ...` and their own SDK in `sdks/`: `AppleTVSimulator.sdk`
 and `WatchSimulator.sdk`, from Xcode or made by `x86sim dev setup sdks --runtime runtimes/<tvos-|watchos-...>` like
 the iOS one. Xcode's WatchSimulator.sdk has no IOKit, IOSurface, Metal or SystemConfiguration (private on watchOS),
-which our binaries need: use the substitute for watchOS.
+which our binaries need: use the substitute for watchOS (simfb, simhid and indigohid also build with Xcode's: the
+script takes IOSurface and IOKit from the iOS simulator SDK for them).
 
 `cargo install apple-codesign` for signing either way. Metal shaders (`xcrun metal` / `metallib`, the probe library and
 sdkcov's Core Image kernels) compile with Apple's own Metal toolchain, a public download like the runtimes: `x86sim
@@ -261,14 +285,20 @@ the project; run it before pushing (`--base REV` to compare with something other
   sets for itself in [Internal variables](#internal-variables). `tests/ci/env-knobs.baseline` lists the ones that were
   not when the check came in; document one and drop its line, never add one.
 - **Architecture rules** (`arch_lint.py`, `arch-rules.toml`): only the files listed there read cgroup membership, spell
-  out the Darwin SDK path (`dev::darwin_bundle()`), stop processes by pattern (`pkill`/`killall`/`pgrep -f`; AGENTS.md)
+  out the Darwin SDK path (`dev::darwin_bundle()`), stop processes by pattern (`pkill`/`killall`/`pgrep -f`, also one whose result is signalled further on; AGENTS.md)
   or put script files in `/tmp`. A new site is a review question: use the shared helper, or add the file with its reason.
-- **Guest binaries with their sources** (`guest_binaries.py`, `guest-binaries.toml`): CI cannot rebuild the binaries
-  above (their SDKs come from Xcode.xip), so it checks that a source change comes with a rebuild of every platform's
-  binary, that a binary changes only with its source, that each is built for its directory's platform, that a changed
-  one carries no home-directory path, and that the `*.src` hashes beside xcrt, simswt and coremlc are current. A
-  deliberate exception (a comment-only change, a rebuild fixing an older build) is a line in the pull request's
-  description or a commit message: `Guest-binaries: <group> <why>`.
+- **Guest binaries with their sources** (`guest_binaries.py`, `guest-binaries.toml`, `guest-binaries.lock`): CI cannot
+  rebuild the binaries above (their SDKs come from Xcode.xip). The build scripts record in `guest-binaries.lock` each
+  binary's sha256 and the hash of the sources and commands it was built from, and the check compares both with the
+  tree, for every committed binary and without a base: a source that arrives in a merge without its rebuild fails as a
+  changed one does. So rebuild every platform's binary and commit it with the lock; after a merge that brings sources
+  from both sides, rebuild once more. When only a comment changed:
+  `tests/ci/guest_binaries.py --accept <group> '<why>'`. The commands of `mac-build-arm64-tests.sh` are not part of the
+  hash (one script for all the test programs). It also checks that a group lists the headers its sources include, that a
+  binary changes only with its source, that each is built for its directory's platform, that a changed one carries no
+  home-directory path, and that the `*.src` hashes beside xcrt, simswt and coremlc are current. A rebuild of unchanged
+  source that fixes an older build is a line in the pull request's description or a commit message:
+  `Guest-binaries: <group> <why>`.
 
 ## Internal variables
 
@@ -310,8 +340,21 @@ does. Setting one by hand breaks what sets it or does nothing useful. User setti
   stand-in's own lines to a file, for the parity harness), `X86SIM_OPT` (`build/release/install-helper.sh` in tests),
   `X86SIM_DARWIN_SDK` (`tests/apps/build-ipa.sh`), `X86SIM_SDK` (`tests/metal/coverage`), `X86SIM_XIP`
   (`tests/account`), `X86SIM_PHONE_SLOTS` (`tests/dev`), `X86SIM_LAT_DUMP` (`tests/hub-latency`),
-  `X86SIM_DESCRIBE_CORPUS`, `X86SIM_STRAY_PREFIX`, `X86SIM_TEST_SWIFT53`, `X86SIM_TEST_SWIFT53_EXPECT` (ignored or
+  `X86SIM_CLI` (another x86sim for `tests/metal/coverage/run.sh`; `tools/native/x86loop` passes its own),
+  `X86SIM_DESCRIBE_CORPUS`, `X86SIM_FLATMETAL_FIXTURE` (a thin Mach-O whose Metal imports the test prints),
+  `X86SIM_STRAY_PREFIX`, `X86SIM_TEST_SWIFT53`, `X86SIM_TEST_SWIFT53_EXPECT` (ignored or
   opt-in Rust tests).
+- **What `mtlvk selftest` runs** (linux/mtlvk/src/conn.rs; unset: its built-in checks). In place of those:
+  `MTLVK_TEST_SUITE=<case.s3d>` (a case of `tests/metal/native/suite`, whose README describes it; `MTLVK_SUITE_OUT=<dir>`
+  keeps each readback as `<case>.<name>.bin`, `MTLVK_SUITE_QUIET` drops the line per command), and in a native AGX build
+  `MTLVK_TEST_COMPUTE=<dir>` (the kernels of `linux/mtlvk/src/conn/compute.metal`, built as compute.rs says;
+  `MTLVK_TEST_COMPUTE_ONLY=a,b` runs only those tests, `MTLVK_TEST_COMPUTE_SKIP=a,b` reports those as skipped),
+  `MTLVK_TEST_RENDER_SET=<file>` (makes every pipeline of a captured set), `MTLVK_TEST_IMAGE=<dir>` and
+  `MTLVK_TEST_SIRI=<metallib>` (one captured pipeline each). Within the built-in checks, a captured draw replaces the
+  built-in one: `MTLVK_TEST_VFX=<dir>` (Core Animation's Vfx pipeline), `MTLVK_TEST_PLANE=<dir>` (RenderBox's plane;
+  `MTLVK_PLANE_HALF`, set to anything: into RGBA16Float) or `MTLVK_TEST_READCLEAR=<metallib>` (a pipeline that reads the
+  clear colour). `MTLVK_BENCH=<draws>x<command buffers>`, with the Vfx or plane inputs, first times that many draws
+  through the same path. `tests/metal/native/README.md` shows how to make the inputs.
 - **Read where nothing passes them in** (x86Sim's own jobs get a fixed environment): `X86SIM_VKMTL_DUMP_DIR`,
   `X86SIM_VKMTL_KEEP_ON_LOSS` (metalhostd), `X86SIM_FP_HOSTVERSION` (fpsim2host), `X86SIM_FSE_DEBUG` (fseventsd; the
   file `$HOME/tmp/x86sim-fseventsd.debug` does the same), `X86SIM_FMRELAY_NO_SIM2HOST` (the relay's Mac end).

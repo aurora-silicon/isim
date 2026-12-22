@@ -25,6 +25,7 @@
 #include <sys/un.h>
 #include <time.h>
 #include <errno.h>
+#include "simfb_hold.h"
 
 extern int x86sim_syscall(int, ...) __asm("_syscall");
 #define SYS_X86SIM_MEMFD_FOR_REGION 599
@@ -108,6 +109,35 @@ static CFTypeID conn_type, display_type, swapchain_type;
 // refresh pacing. Every other device has the one display as before (SIMFB_DISPLAYS=1 forces that).
 #define MAX_DISPLAYS 4
 #define PRESENT_QUEUE 2
+// Zero-copy dma-buf scanout protocol (fixed 56-byte little-endian messages over AF_UNIX SOCK_STREAM).
+// op == 1 (SURFACE): exports a swapchain IOSurface memfd via SCM_RIGHTS once per (client, surface_id).
+// op == 2 (FRAME): notifies viewers to attach the cached dma-buf wl_buffer for surface_id (zero CPU copy).
+typedef struct __attribute__((packed)) {
+	uint32_t op;       // 1 = SURFACE (with 1 SCM_RIGHTS fd), 2 = FRAME
+	uint32_t sid;      // IOSurfaceID
+	uint64_t f0;       // SURFACE: offset in memfd;     FRAME: monotonic seq
+	uint64_t f1;       // SURFACE: alloc_size;          FRAME: wall_ns()
+	uint32_t width;
+	uint32_t height;
+	uint32_t stride;
+	uint32_t f2;       // SURFACE: fourcc ('XR24');     FRAME: age_us
+	uint32_t dmg_x;    // FRAME: damage rect (dmg_w == 0 => full frame)
+	uint32_t dmg_y;
+	uint32_t dmg_w;
+	uint32_t dmg_h;
+} dmabuf_msg;
+_Static_assert(sizeof(dmabuf_msg) == 56, "dmabuf_msg size");
+
+#define DMABUF_OP_SURFACE 1u
+#define DMABUF_OP_FRAME   2u
+#define DMABUF_OP_HELLO   3u   // viewer: f0 bit 0 promises RELEASEs
+#define DMABUF_OP_RELEASE 4u   // viewer: sid and f0 of the released FRAME
+#define DMABUF_FOURCC_XR24 0x34325258u
+
+static struct simfb_hold_gate release_gate = SIMFB_HOLD_INIT;
+static bool inflight_overridden;
+static long inflight_limit, begin_wait_ms;
+
 struct ring_hdr;
 struct waiting { SFBSwapchainRef sc; IOSurfaceRef s; uint64_t target, id, t0ns; };   // target: last command buffer to wait for
 struct disp {
@@ -127,13 +157,13 @@ struct disp {
 	// Load 1: the newest present held while no reader wants frames (lazy_publish)
 	IOSurfaceRef lazy_s;
 	SFBSwapchainRef lazy_sc;
-	uint64_t lazy_t0ns, st_lazy;
+	uint64_t lazy_t0ns, lazy_idle_ns, st_lazy;
 	// presents waiting for the GPU, refresh pacing (see below)
 	struct waiting present[PRESENT_QUEUE];
 	size_t npresent;
 	IOSurfaceRef vs_s;
 	SFBSwapchainRef vs_sc;
-	uint64_t vs_t0ns, vs_last_ns;
+	uint64_t vs_t0ns, vs_last_ns, vs_budget_ns, vs_budget_t_ns;
 	bool vs_armed;
 	uint64_t st_submits, st_superseded, st_watchdog, st_ready, st_wait_ns, st_wait_max_ns;
 	// GitHub #309: the present the watchdog copied before its GPU work was done (copied again once it is), and the
@@ -150,9 +180,13 @@ struct disp {
 	IOSurfaceRef dmabuf_prev_s;
 	uint64_t dmabuf_last_submit_ns;
 	bool dmabuf_last_sent;
-	struct {
+	struct simfb_hold_display viewers;
+	struct dmabuf_client {
 		int fd;
 		dispatch_source_t rd_src;
+		struct simfb_hold_client* holds;
+		dmabuf_msg incoming;
+		size_t received;
 		struct { uint32_t sid, w, h, stride; size_t alloc; uint64_t off; } sent[16];
 		size_t nsent;
 	} dmabuf_clients[4];
@@ -251,6 +285,13 @@ static void init_types(void) {
 		conn_type = _CFRuntimeRegisterClass(&c);
 		display_type = _CFRuntimeRegisterClass(&d);
 		swapchain_type = _CFRuntimeRegisterClass(&s);
+		const char* v = getenv("SIMFB_MAX_INFLIGHT");
+		inflight_overridden = v != NULL;
+		if (v) inflight_limit = atol(v);
+		v = getenv("SIMFB_BEGIN_WAIT_MS");
+		begin_wait_ms = v ? atol(v) : 100;
+		v = getenv("SIMFB_RELEASE_WAIT_MS");
+		if (v) release_gate.wait_ms = atol(v);
 		const char* ring = getenv("SIMFB_RING") ?: "/Volumes/SystemRoot/dev/shm/x86sim-simfb.ring";
 		CFArrayRef integ = integrated_displays();
 		ndisps = integ ? (int)CFArrayGetCount(integ) : 1;
@@ -406,22 +447,17 @@ EXPORT uint32_t SFBSwapchainGetMaxSurfacesPerOperation(SFBSwapchainRef sc) { ret
 EXPORT bool SFBSwapchainAcquireSurfaceFence(SFBSwapchainRef sc, IOSurfaceRef s, void* a, void* b) { return true; }
 
 static void gpu_hook(void);
-// x86Sim: backpressure. A swap begins only once fewer than SIMFB_MAX_INFLIGHT (default 1) of this display's presents
+// x86Sim: backpressure. Defaults to 1, or 2 with releasing viewers and the gate enabled.
+// A swap begins only once fewer than SIMFB_MAX_INFLIGHT of this display's presents
 // still wait for the GPU, as on Apple's simulator, where the render server cannot start a frame before a swapchain
 // surface is free. Without it the render server encoded frames as fast as the CPU went: on a slow GPU (a 2-CU iGPU
 // drawing an iPad) the GPU queue grew to ~0.5 s of work, which was the lag, and most of those frames were drawn only to
 // be dropped (superseded) once two waited. The wait is cut at SIMFB_BEGIN_WAIT_MS (default 100) so a GPU that stalls
 // never freezes the UI longer than that; 0 in either turns the wait off.
 static uint64_t now_ns(void);
-static long max_inflight = -1, begin_wait_ms;
 static uint64_t st_begin_waits, st_begin_wait_ns, st_begin_timeouts;
 static void begin_backpressure(struct disp* D) {
-	if (max_inflight < 0) {
-		const char* v = getenv("SIMFB_MAX_INFLIGHT");
-		max_inflight = v ? atol(v) : 1;
-		v = getenv("SIMFB_BEGIN_WAIT_MS");
-		begin_wait_ms = v ? atol(v) : 100;
-	}
+	long max_inflight = simfb_inflight(&D->viewers, inflight_overridden, inflight_limit);
 	if (max_inflight <= 0 || begin_wait_ms <= 0) return;
 	pthread_mutex_lock(&gpu_lock);
 	if (D->npresent >= (size_t)max_inflight) {
@@ -681,7 +717,7 @@ static bool same_frame(const char* a, const char* b, size_t stride, uint32_t h) 
 // the launcher's ring.rs: viewers, settles, screenshots, recordings) move the header's want_ns 3 s ahead on every read.
 // Past it, a present is published only if the last publish is SIMFB_LAZY_MS old (default 1000; 0 = every present, as
 // before); otherwise it is held (retained; a newer one replaces it) and lazy_tick publishes it once that time is up or
-// as soon as a reader wants frames again (checked every 100 ms), so the ring always ends on the last frame. A held
+// as soon as a reader wants frames again (checked every 25 ms), so the ring always ends on the last frame. A held
 // surface is CA's newest presented one, which it does not draw into again before two newer presents.
 static uint64_t lazy_ns = 1;   // 1: not read yet
 static dispatch_source_t lazy_timer;
@@ -698,31 +734,9 @@ static bool lazy_wanted(struct disp* D) {
 static void lazy_release(struct disp* D) {
 	if (D->lazy_s) { CFRelease(D->lazy_s); CFRelease(D->lazy_sc); D->lazy_s = NULL; D->lazy_sc = NULL; }
 }
-// Zero-copy dma-buf scanout protocol (fixed 56-byte little-endian messages over AF_UNIX SOCK_STREAM).
-// op == 1 (SURFACE): exports a swapchain IOSurface memfd via SCM_RIGHTS once per (client, surface_id).
-// op == 2 (FRAME): notifies viewers to attach the cached dma-buf wl_buffer for surface_id (zero CPU copy).
-typedef struct __attribute__((packed)) {
-	uint32_t op;       // 1 = SURFACE (with 1 SCM_RIGHTS fd), 2 = FRAME
-	uint32_t sid;      // IOSurfaceID
-	uint64_t f0;       // SURFACE: offset in memfd;     FRAME: monotonic seq
-	uint64_t f1;       // SURFACE: alloc_size;          FRAME: wall_ns()
-	uint32_t width;
-	uint32_t height;
-	uint32_t stride;
-	uint32_t f2;       // SURFACE: fourcc ('XR24');     FRAME: age_us
-	uint32_t dmg_x;    // FRAME: damage rect (dmg_w == 0 => full frame)
-	uint32_t dmg_y;
-	uint32_t dmg_w;
-	uint32_t dmg_h;
-} dmabuf_msg;
-_Static_assert(sizeof(dmabuf_msg) == 56, "dmabuf_msg size");
-
-#define DMABUF_OP_SURFACE 1u
-#define DMABUF_OP_FRAME   2u
-#define DMABUF_FOURCC_XR24 0x34325258u
-
 static void dmabuf_drop_client(struct disp* D, size_t idx) {   // on dump_q
 	if (idx >= D->dmabuf_nclients) return;
+	simfb_hold_drop(&release_gate, D->dmabuf_clients[idx].holds);
 	if (D->dmabuf_clients[idx].rd_src) {
 		dispatch_source_cancel(D->dmabuf_clients[idx].rd_src);
 		dispatch_release(D->dmabuf_clients[idx].rd_src);
@@ -818,7 +832,9 @@ static bool dmabuf_push_client(struct disp* D, size_t ci, IOSurfaceRef s, uint64
 		.width = w, .height = h, .stride = stride, .f2 = age_us,
 		.dmg_x = 0, .dmg_y = 0, .dmg_w = 0, .dmg_h = 0,
 	};
-	return dmabuf_send_msg(D->dmabuf_clients[ci].fd, &fm, -1);
+	// x86Sim: arm before the viewer can see FRAME. A failed send drops the client and its holds.
+	return simfb_hold_frame(&release_gate, D->dmabuf_clients[ci].holds, sid, seq) &&
+		dmabuf_send_msg(D->dmabuf_clients[ci].fd, &fm, -1);
 }
 
 static size_t dmabuf_broadcast(struct disp* D, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q; surface locked
@@ -847,6 +863,26 @@ static size_t dmabuf_broadcast(struct disp* D, IOSurfaceRef s, uint64_t submit_n
 	return sent;
 }
 
+static void dmabuf_read(struct disp* D, uint64_t id) {   // on dump_q
+	// x86Sim: a drop can move another client into the old slot, including a partial message.
+	size_t i = 0;
+	while (i < D->dmabuf_nclients && D->dmabuf_clients[i].holds->id != id) i++;
+	if (i == D->dmabuf_nclients) return;
+	struct dmabuf_client* c = &D->dmabuf_clients[i];
+	dmabuf_msg* m = &c->incoming;
+	for (;;) {
+		ssize_t n = recv(c->fd, (char*)m + c->received, sizeof(*m) - c->received, MSG_DONTWAIT);
+		if (n < 0 && errno == EINTR) continue;
+		if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+		if (n <= 0) { dmabuf_drop_client(D, i); return; }
+		c->received += (size_t)n;
+		if (c->received != sizeof(*m)) continue;
+		c->received = 0;
+		if (m->op == DMABUF_OP_HELLO) simfb_hold_hello(&release_gate, c->holds, m->f0);
+		else if (m->op == DMABUF_OP_RELEASE) simfb_hold_release(&release_gate, c->holds, m->sid, m->f0);
+	}
+}
+
 static void dmabuf_accept(struct disp* D) {   // on dump_q
 	for (;;) {
 		int cfd = accept(D->dmabuf_listen, NULL, NULL);
@@ -857,19 +893,15 @@ static void dmabuf_accept(struct disp* D) {   // on dump_q
 		setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
 		if (D->dmabuf_nclients >= 4) { close(cfd); continue; }
+		struct simfb_hold_client* holds = simfb_hold_connect(&release_gate, &D->viewers);
+		if (!holds) { close(cfd); continue; }
+		uint64_t id = holds->id;
 		size_t ci = D->dmabuf_nclients++;
 		memset(&D->dmabuf_clients[ci], 0, sizeof(D->dmabuf_clients[ci]));
 		D->dmabuf_clients[ci].fd = cfd;
+		D->dmabuf_clients[ci].holds = holds;
 		dispatch_source_t rs = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)cfd, 0, dump_q);
-		dispatch_source_set_event_handler(rs, ^{
-			char tmp[64];
-			ssize_t r = recv(cfd, tmp, sizeof(tmp), MSG_DONTWAIT);
-			if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
-				for (size_t k = 0; k < D->dmabuf_nclients; k++) {
-					if (D->dmabuf_clients[k].fd == cfd) { dmabuf_drop_client(D, k); break; }
-				}
-			}
-		});
+		dispatch_source_set_event_handler(rs, ^{ dmabuf_read(D, id); });
 		dispatch_source_set_cancel_handler(rs, ^{ close(cfd); });
 		D->dmabuf_clients[ci].rd_src = rs;
 		dispatch_resume(rs);
@@ -925,18 +957,27 @@ static void dmabuf_init(struct disp* D) {   // on dump_q
 }
 
 static void lazy_tick(void) {   // on dump_q
+	bool pending = false;
 	for (int i = 0; i < ndisps; i++) {
 		struct disp* D = &disps[i];
 		if (!D->lazy_s) continue;
-		bool wanted = lazy_wanted(D);
-		// While a zero-copy dma-buf viewer is attached and no shm reader asked for ring frames, skip periodic ring copies.
-		if (!wanted && (D->dmabuf_nclients > 0 || now_ns() - D->ring_pub_ns < lazy_ns)) continue;
+		// No periodic copies during dma-buf scanout. Flush the final frame after
+		// a second of inactivity so an idle phone can stop polling for readers.
+		if (!lazy_wanted(D) && (D->dmabuf_nclients ? now_ns() < D->lazy_idle_ns : now_ns() - D->ring_pub_ns < lazy_ns)) {
+			pending = true;
+			continue;
+		}
 		IOSurfaceRef s = D->lazy_s; SFBSwapchainRef sc = D->lazy_sc;
 		D->lazy_s = NULL; D->lazy_sc = NULL;
-		atomic_store(&D->ring->held, 0);
 		D->ring_pub_ns = 0;   // publish now (dump's own lazy check passes)
 		dump(sc, s, D->lazy_t0ns);
 		CFRelease(s); CFRelease(sc);
+		if (D->lazy_s) pending = true;
+	}
+	if (!pending) {
+		dispatch_source_cancel(lazy_timer);
+		dispatch_release(lazy_timer);
+		lazy_timer = NULL;
 	}
 }
 static void lazy_arm_timer(void) {
@@ -951,6 +992,7 @@ static void lazy_store(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint6
 	if (D->ring) atomic_store(&D->ring->held, 1);
 	lazy_release(D);
 	D->lazy_s = (IOSurfaceRef)CFRetain(s); D->lazy_sc = (SFBSwapchainRef)CFRetain(sc); D->lazy_t0ns = submit_ns;
+	D->lazy_idle_ns = now_ns() + NSEC_PER_SEC;
 	lazy_arm_timer();
 }
 static bool lazy_hold(struct disp* D, SFBSwapchainRef sc, IOSurfaceRef s, uint64_t submit_ns) {   // on dump_q
@@ -1094,14 +1136,30 @@ static bool gpu_done_upto(uint64_t target) {
 // spaced. A present whose GPU work is done now waits for the next refresh slot after the previous publish (a display
 // shows a frame at vsync); a newer ready present replaces one still waiting (counted as superseded). Frames that come
 // slower than the refresh are published at once. SIMFB_HZ (default 60) sets the rate, 0 publishes immediately.
+// isim pacing: this holds for dma-buf viewers (isim-view, the probes) too. They were sent every ready present at once,
+// and the render server, which also renders a frame for a transaction between its refresh ticks, reached 150-182
+// frames a second on a 120 Hz display (Godot's squash while touched: the game presented 120). The slot grid follows
+// the frames' own phase: a present that is early by less than a quarter period moves the grid towards it, by up to
+// an eighth of a period, instead of waiting out the whole difference. A steady stream at the refresh rate is then
+// published as it comes (no second vsync wait in front of the viewer's own), and only a frame that would be a
+// display's second in one refresh period waits for the next slot. Viewers' frames still cost no copy: dump writes the
+// ring then only for a ring reader.
+// The grid's moves come out of a budget: at most a quarter period, refilled at a sixteenth of a period a second and
+// whole again when the grid starts over after a pause. Unbounded, they let a source a little faster than the display
+// through at up to 8/7 of the refresh rate, every frame an eighth of a period early (M5, Godot's dodge in plain mode:
+// the render server's frames at 122.3 a second on a 120 Hz display, 7.29 ms apart one time in eight). With the budget
+// such a source is held to the slots, as a display holds it (the newest frame wins, the others count as superseded),
+// so no stream is published faster than the refresh rate, plus one frame a window, plus a sixteenth of a frame a
+// second.
 static uint64_t vs_period_ns;
 static void vsync_fire(struct disp* D) {   // on dump_q
 	pthread_mutex_lock(&gpu_lock);
 	IOSurfaceRef s = D->vs_s; SFBSwapchainRef sc = D->vs_sc; uint64_t t0ns = D->vs_t0ns;
 	D->vs_s = NULL; D->vs_sc = NULL; D->vs_armed = false;
 	uint64_t now = now_ns();
-	// keep the slot grid while frames keep coming; start a new one after a pause
-	D->vs_last_ns = (now - D->vs_last_ns < 2 * vs_period_ns) ? D->vs_last_ns + vs_period_ns : now;
+	// keep the slot grid while frames keep coming; start a new one, with a whole budget, after a pause
+	if (now - D->vs_last_ns < 2 * vs_period_ns) D->vs_last_ns += vs_period_ns;
+	else { D->vs_last_ns = now; D->vs_budget_ns = vs_period_ns / 4; D->vs_budget_t_ns = now; }
 	if (D->vs_last_ns > now) D->vs_last_ns = now;
 	pthread_mutex_unlock(&gpu_lock);
 	if (s) { dump(sc, s, t0ns); CFRelease(s); CFRelease(sc); }
@@ -1120,12 +1178,27 @@ static void present_fire_locked(struct disp* D, size_t i) {   // gpu_lock held: 
 		double f = simfb_hz();
 		vs_period_ns = f > 0 ? (uint64_t)(1e9 / f) : 1;
 	}
-	if (vs_period_ns <= 1) { dispatch_async(dump_q, ^{ dump(sc, s, t0ns); CFRelease(s); CFRelease(sc); }); return; }
+	if (vs_period_ns <= 1) {
+		if (D->vs_s) { CFRelease(D->vs_s); CFRelease(D->vs_sc); D->vs_s = NULL; D->vs_sc = NULL; D->st_superseded++; }
+		D->vs_last_ns = now_ns();
+		dispatch_async(dump_q, ^{ dump(sc, s, t0ns); CFRelease(s); CFRelease(sc); });
+		return;
+	}
 	if (D->vs_s) { CFRelease(D->vs_s); CFRelease(D->vs_sc); D->st_superseded++; }
 	D->vs_s = s; D->vs_sc = sc; D->vs_t0ns = t0ns;
 	if (!D->vs_armed) {
 		D->vs_armed = true;
 		uint64_t now = now_ns(), next = D->vs_last_ns + vs_period_ns;
+		uint64_t el = now - D->vs_budget_t_ns < 2000000000ull ? now - D->vs_budget_t_ns : 2000000000ull;
+		D->vs_budget_ns += el * (vs_period_ns / 16) / 1000000000ull;   // a sixteenth of a period a second
+		if (D->vs_budget_ns > vs_period_ns / 4) D->vs_budget_ns = vs_period_ns / 4;
+		D->vs_budget_t_ns = now;
+		if (next > now && next - now < vs_period_ns / 4) {   // a little early: the grid moves towards the frames' phase
+			uint64_t shift = next - now < vs_period_ns / 8 ? next - now : vs_period_ns / 8;
+			if (shift > D->vs_budget_ns) shift = D->vs_budget_ns;
+			D->vs_budget_ns -= shift;
+			D->vs_last_ns -= shift; next -= shift;
+		}
 		if (next <= now) dispatch_async(dump_q, ^{ vsync_fire(D); });
 		else dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next - now)), dump_q, ^{ vsync_fire(D); });
 	}
@@ -1201,7 +1274,7 @@ static void rt_note_tex(CFMutableDataRef d, id tex) {
 	CFDataAppendBytes(d, (const UInt8*)&sid, sizeof(sid));
 }
 static void rt_note(id cb, id pass) {
-	if (!pass || !surf_pending()) return;
+	if (!pass || (!surf_pending() && !atomic_load(&release_gate.active))) return;
 	CFMutableDataRef d = (CFMutableDataRef)objc_getAssociatedObject(cb, &rt_key);
 	if (!d) {
 		d = CFDataCreateMutable(NULL, 0);
@@ -1231,8 +1304,18 @@ static id hooked_prender_enc(id self, SEL cmd, id pass) {
 }
 static void hooked_commit(id self, SEL cmd) {
 	_Atomic uint32_t* pend = surf_pending();
-	CFDataRef rt = pend ? (CFDataRef)objc_getAssociatedObject(self, &rt_key) : NULL;
-	if (rt && CFDataGetLength(rt) >= 4) {   // counted from now until the completion comes back
+	bool gate = atomic_load(&release_gate.active);
+	CFDataRef rt = (pend || gate) ? (CFDataRef)objc_getAssociatedObject(self, &rt_key) : NULL;
+	// x86Sim: wait before marking the surface pending. dump_q must be free to lock it and read RELEASEs.
+	if (gate && rt) {
+		struct simfb_hold_stats st;
+		const uint32_t* ids = (const uint32_t*)CFDataGetBytePtr(rt);
+		size_t count = CFDataGetLength(rt) / sizeof(*ids);
+		if (count && simfb_hold_wait(&release_gate, ids, count, &st) && st.waits % 600 == 1)
+			fprintf(stderr, "simfb: %llu commits waited for dma-buf release (%.1f ms on average, %llu cut at %ld ms)\n",
+				(unsigned long long)st.waits, st.wait_ns / 1e6 / st.waits, (unsigned long long)st.timeouts, release_gate.wait_ms);
+	}
+	if (pend && rt && CFDataGetLength(rt) >= 4) {   // counted from now until the completion comes back
 		CFRetain(rt);
 		const uint32_t* v = (const uint32_t*)CFDataGetBytePtr(rt);
 		for (CFIndex i = 0, n = CFDataGetLength(rt) / 4; i < n; i++) atomic_fetch_add(&pend[v[i] % IOSURF_PENDING_N], 1);

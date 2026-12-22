@@ -36,6 +36,8 @@ core.[0-9]*
 /host/arm64host/arm64host
 
 /sdks/
+# host/metalfx/build.sh output (a build product, as libswiftMetal_x86sim.dylib is): MetalFX.framework, MetalFX.tbd
+/host/metalfx/arm64/
 # x86Sim: our own simulator-side binaries, the outputs of build/mac-build-*.sh (built on Linux with build/linux-env.sh
 # or on the Mac), are committed. Not debugserver (LLVM's, ignored above); never sdks/, runtimes/ or Apple binaries.
 !/host/simaudio/libsimaudio.dylib
@@ -44,6 +46,8 @@ core.[0-9]*
 !/host/simshim/arm64/compat/libsimshim.dylib
 !/host/simshim/diag/lib*.dylib
 !/host/simshim/diag/arm64/lib*.dylib
+# attrdiag: built from its source when a diag needs it (build/mac-build-diag.sh attrdiag), never committed
+/host/simshim/diag/arm64/libattrdiag.dylib
 !/host/simfb/SimFramebuffer.framework/
 !/host/simfb/arm64/SimFramebuffer.framework/
 !/host/indigohid/arm64/X86SimHinge.framework/

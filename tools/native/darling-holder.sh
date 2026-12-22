@@ -19,6 +19,20 @@
 #                                               so every device sees the same in-sim paths. A container started
 #                                               after this sees them; run it between `shutdown` and the boot.
 set -e
+# the holder itself (started below, in its new namespaces): closes every inherited fd above 2, so it keeps neither
+# the caller's pipes nor userns.lock open, binds the install at /opt and waits. It is this script again rather than a
+# `bash -c` string because systemd-run --scope (v254+) expands $VARIABLES in its command line.
+if [ "${1:-}" = --holder-body ]; then
+	for f in /proc/$$/fd/*; do
+		f=${f##*/}
+		[ "$f" -gt 2 ] 2>/dev/null && eval "exec $f>&-"
+	done
+	mount --bind "$2" /opt
+	echo $$ > "$3"
+	# not the caller's cwd: a holder outlives the run that started it and must not pin the run dir it then deletes
+	cd /
+	exec sleep 2147483647
+fi
 W=${ISIM_WORK:-$HOME/isim-native}
 TREE=${ISIM_DARLING_TREE:-$W/dinst/opt}
 C=${ISIM_RUN:-$W/run}
@@ -38,10 +52,13 @@ flock 9
 if ! p=$(holder); then
 	rm -f "$PIDF"
 	scope=()
-	[ "${ISIM_SCOPE:-0}" = 1 ] && scope=(systemd-run --user --scope --quiet --collect --slice=isim.slice --)
-	# The holder closes every inherited fd above 2, so it doesn't keep a caller's pipe open.
-	"${scope[@]}" setsid unshare -r -m bash -c 'for f in /proc/$$/fd/*; do f=${f##*/}; [ "$f" -gt 2 ] && eval "exec $f>&-"; done
-		mount --bind "$1" /opt && echo $$ > "$2" && exec sleep 2147483647' sh "$TREE" "$PIDF" < /dev/null > "$C/userns.log" 2>&1 &
+	if [ "${ISIM_SCOPE:-0}" = 1 ]; then
+		scope=(systemd-run --user --scope --quiet --collect --slice=isim.slice)
+		! systemd-run --help 2>/dev/null | grep -q -- --expand-environment || scope+=(--expand-environment=no)
+		scope+=(--)
+	fi
+	"${scope[@]}" setsid unshare -r -m bash "$(readlink -f "${BASH_SOURCE[0]}")" --holder-body "$TREE" "$PIDF" \
+		< /dev/null > "$C/userns.log" 2>&1 9>&- &
 	for _ in $(seq 50); do p=$(holder) && break; sleep 0.1; done
 	[ -n "$p" ] || { echo "isim darling: no namespace holder, see $C/userns.log" >&2; exit 1; }
 fi

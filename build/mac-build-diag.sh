@@ -19,4 +19,5 @@ for n in $names; do
 	tar cf - "$src" diagpath.h | mac "rm -rf /tmp/x86diag && mkdir -p /tmp/x86diag && cd /tmp/x86diag && tar xf - &&
 		{ $CC -fobjc-arc 2>/dev/null || $CC -fno-objc-arc >&2; } && cat lib$n.dylib" > $OUT/lib$n.dylib.new
 	mv $OUT/lib$n.dylib.new $OUT/lib$n.dylib; echo "built $OUT/lib$n.dylib"
+	python3 "$X/tests/ci/guest_binaries.py" --record $OUT/lib$n.dylib
 done

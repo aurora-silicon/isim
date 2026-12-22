@@ -1,0 +1,1355 @@
+"""CPU tests of the on-device compiler worker: the socket protocol, cache and refusals, with no Darling or Apple tools."""
+import contextlib
+from hashlib import sha256
+import io
+import os
+from pathlib import Path
+import plistlib
+import shutil
+from struct import pack
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import types
+import unittest
+import unittest.mock
+import warnings
+
+import oncc
+from oncc_bench import ask
+import worker
+
+
+class OnccTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        os.chmod(self.root, 0o700)
+        self.request = b"".join(pack("<I", len(v)) + v for v in (b"txt", b"state", b"vs", b"fs"))
+
+    def test_backend_overlap_excludes_linker_and_unwinds_errors(self):
+        activity = oncc.BackendActivity()
+        process = unittest.mock.Mock()
+        process.run.return_value = 0
+        self.assertEqual(activity.run("metallib", process, "link", 5), 0)
+        self.assertEqual(activity.peak, 0)
+
+        # Three overlapping calls with one failed inner invocation. There
+        # is only one interval with at least two active, from 10 to 40.
+        def run(depth, timeout):
+            if depth == 3:
+                raise oncc.Temporary("stopped")
+            return activity.run("applegpu-nt", process, depth + 1, timeout)
+
+        process.run.side_effect = run
+        with unittest.mock.patch.object(time, "monotonic_ns", side_effect=[10, 40]):
+            with self.assertRaises(oncc.Temporary):
+                activity.run("applegpu-nt", process, 1, 5)
+        self.assertEqual(activity.active, 0)
+        self.assertEqual(activity.summary(), {"applegpu-nt peak": 3, "applegpu-nt overlap ns": 30})
+
+    def test_backend_calls_can_overlap(self):
+        from concurrent.futures import ThreadPoolExecutor
+        activity = oncc.BackendActivity()
+        both = threading.Barrier(2, timeout=3)
+        process = unittest.mock.Mock()
+        process.run.side_effect = lambda command, timeout: both.wait()
+        with ThreadPoolExecutor(2) as pool:
+            calls = [pool.submit(activity.run, "applegpu-nt", process, name, 5) for name in ("a", "b")]
+            self.assertEqual(sorted(f.result() for f in calls), [0, 1])
+        self.assertEqual(activity.peak, 2)
+        self.assertEqual(activity.active, 0)
+        self.assertGreater(activity.overlap_ns, 0)
+
+    def test_dview_keeps_the_tool_name(self):
+        (self.root / "tc/bin").mkdir(parents=True)
+        (self.root / "tc/bin/air-lld").write_bytes(b"")
+        (self.root / "tc/bin/metallib").symlink_to("air-lld")
+        (self.root / "link").symlink_to(self.root / "tc")
+        # air-lld acts as metallib only when run by that name: the last component is never resolved
+        self.assertEqual(oncc.dview(self.root / "link/bin/metallib"),
+                         f"/Volumes/SystemRoot{self.root}/tc/bin/metallib")
+
+    def test_cache_is_private_salted_and_checked(self):
+        cache = oncc.Cache(self.root / "cache", "a" * 16)
+        key, data = sha256(b"k").digest(), b"AGX1reply"
+        self.assertIsNone(cache.get(key))
+        cache.put(key, data)
+        self.assertEqual(cache.get(key), data)
+        self.assertIsNone(oncc.Cache(self.root / "cache", "b" * 16).get(key))
+        entry = cache.dir / key.hex()
+        entry.write_bytes(entry.read_bytes() + b"x")
+        with self.assertRaises(ValueError):
+            cache.get(key)
+        for damaged in (b"", b"short", entry.read_bytes()[:-2]):  # a partial entry is damaged too
+            entry.write_bytes(damaged)
+            self.assertRaises(ValueError, cache.get, key)
+        cache.put(key, data)
+        self.assertEqual(cache.get(key), data)
+        shared = self.root / "shared"
+        shared.mkdir(mode=0o755)
+        os.chmod(shared, 0o755)
+        with self.assertRaises(SystemExit):
+            oncc.Cache(shared, "c" * 16)
+
+    def test_rest_stops_the_container_and_the_next_compile_starts_it(self):
+        tc = self.root / "tc"
+        (tc / "bin").mkdir(parents=True)
+        for name in ("libmetalshim.dylib", "bin/metallib", "bin/applegpu-nt"):
+            (tc / name).write_bytes(b"")
+        events = []
+
+        class Shell:
+            def __init__(self, darling, env, **_):
+                self.up = True
+                events.append("shell")
+
+            def run(self, command, timeout):
+                events.append("version" if command.endswith("--version") else "tool")
+                return 0
+
+            def alive(self):
+                return self.up
+
+            def close(self):
+                self.up = False
+
+        log = self.root / "darling.log"
+        darling = [sys.executable, "-c", f"import sys; open({str(log)!r}, 'a').write(sys.argv[1] + '\\n')"]
+        real, oncc.Shell = oncc.Shell, Shell
+        self.addCleanup(setattr, oncc, "Shell", real)
+        pool = oncc.Darling(darling, tc, 2, 5)
+        pool.warm()
+        self.assertTrue(pool.up)
+        self.assertEqual(events, ["shell", "version", "version", "shell", "version"])
+        pool.rest()
+        self.assertFalse(pool.up)
+        self.assertEqual(log.read_text(), "shutdown\n")
+        events.clear()
+        pool.tool(self.root, "metallib", "-o", "x")
+        # the first shell after a rest starts the container alone, then runs the tool
+        self.assertEqual(events, ["shell", "version", "tool"])
+        self.assertTrue(pool.up)
+        pool.close()
+
+    def test_a_tool_that_lost_its_name_is_retried_and_a_bad_input_refused(self):
+        tc = self.root / "tc"
+        (tc / "bin").mkdir(parents=True)
+        for name in ("libmetalshim.dylib", "bin/metallib", "bin/applegpu-nt"):
+            (tc / name).write_bytes(b"")
+        pool = oncc.Darling([sys.executable, "-c", ""], tc, 1, 5)
+        self.addCleanup(pool.close)
+        for said, kind in (("Cannot detect flavor -- invoke air-lld or metallib instead", oncc.Temporary),
+                           ("error: undefined symbol", ValueError)):
+            (self.root / ".metallib.err").write_text(said)
+            with (unittest.mock.patch.object(pool, "shell", unittest.mock.MagicMock()),
+                  unittest.mock.patch.object(pool.backend, "run", return_value=1),
+                  self.assertRaisesRegex(kind, said)):
+                pool.run_tool(self.root, "metallib", "-o", "x")
+
+    def test_metal_front_end_runs_where_the_toolchain_has_it(self):
+        # tile.py compile_vertex runs `metal` (Apple's front end) through the server: a toolchain with bin/metal
+        # offers it; one without refuses it by name, as any tool it lacks
+        events = []
+
+        class Shell:
+            def __init__(self, darling, env, **_):
+                self.up = True
+
+            def run(self, command, timeout):
+                events.append(command.split(" exec ")[-1].split()[0])
+                return 0
+
+            def alive(self):
+                return self.up
+
+            def close(self):
+                self.up = False
+
+        real, oncc.Shell = oncc.Shell, Shell
+        self.addCleanup(setattr, oncc, "Shell", real)
+        darling = [sys.executable, "-c", "pass"]
+        for have in (False, True):
+            tc = self.root / f"tc-{have}"
+            (tc / "bin").mkdir(parents=True)
+            for name in ("libmetalshim.dylib", "bin/metallib", "bin/applegpu-nt") + (("bin/metal",) if have else ()):
+                (tc / name).write_bytes(b"")
+            pool = oncc.Darling(darling, tc, 1, 5, park=False)
+            events.clear()
+            if have:
+                pool.tool(self.root, "metal", "-c", "tile-vertex.metal", "-o", "tile-vertex.air")
+                self.assertTrue(events[-1].endswith("/bin/metal"), events)
+                archive = self.root / "lib.rtlib"
+                with unittest.mock.patch.object(Shell, "run", return_value=0) as run:
+                    pool.tool(self.root, "metal", "-target", "t", "a.air", str(archive), "-o", "b")
+                    self.assertIn(f" a.air {oncc.dview(archive)} -o b", run.call_args.args[0])
+            else:
+                with self.assertRaisesRegex(ValueError, "^unknown tool metal$"):
+                    pool.tool(self.root, "metal", "-c", "tile-vertex.metal", "-o", "tile-vertex.air")
+            pool.close()
+
+    def test_a_repeated_front_end_run_is_answered_from_memory(self):
+        runs = []
+
+        def run(pool, directory, *args):
+            runs.append(args)
+            if (directory / "in").read_text() == "bad":
+                raise ValueError("no")
+            (directory / args[-1]).write_bytes(b"%d " % len(runs) + (directory / "in").read_bytes())
+
+        tc = self.root / "tc-kept"
+        (tc / "bin").mkdir(parents=True)
+        for name in ("libmetalshim.dylib", "bin/metallib", "bin/applegpu-nt", "bin/metal"):
+            (tc / name).write_bytes(b"")
+        pool = oncc.Darling([sys.executable, "-c", "pass"], tc, 1, 5, park=False)
+        self.addCleanup(pool.close)
+        dirs = [self.root / f"request{i}" for i in range(3)]
+        for d in dirs:
+            d.mkdir()
+            (d / "in").write_text("source")
+
+        def tool(i, *args):
+            (dirs[i] / args[-1]).unlink(missing_ok=True)
+            pool.tool(dirs[i], *args)
+            return (dirs[i] / args[-1]).read_bytes()
+
+        with unittest.mock.patch.object(oncc.Darling, "run_tool", run):
+            self.assertEqual(tool(0, "metal", "-c", "in", "-o", "a"), b"1 source")
+            self.assertEqual(tool(1, "metal", "-c", "in", "-o", "a"), b"1 source")  # another request, the same run
+            self.assertEqual(len(runs), 1)
+            # another option, tool, output name or input content is another run
+            self.assertEqual(tool(1, "metal", "-S", "in", "-o", "a"), b"2 source")
+            self.assertEqual(tool(1, "metallib", "in", "-o", "a"), b"3 source")
+            self.assertEqual(tool(1, "metal", "-c", "in", "-o", "b"), b"4 source")
+            (dirs[2] / "in").write_text("other")
+            self.assertEqual(tool(2, "metal", "-c", "in", "-o", "a"), b"5 other")
+            # never kept: the compiler's own runs, one with a host path, and a refusal
+            for args in (("applegpu-nt", "in", "-o", "c"), ("metal", "in", "/lib.rtlib", "-o", "d")):
+                before = len(runs)
+                tool(0, *args), tool(0, *args)
+                self.assertEqual(len(runs), before + 2, args)
+            (dirs[2] / "in").write_text("bad")
+            for _ in range(2):
+                before = len(runs)
+                self.assertRaises(ValueError, tool, 2, "metal", "-c", "in", "-o", "a")
+                self.assertEqual(len(runs), before + 1)
+            # nor one that reads a file its arguments don't name, by an option or an include
+            (dirs[2] / "in").write_text("other")
+            for option in ("-I.", "-include", "@args"):
+                before = len(runs)
+                tool(2, "metal", option, "in", "-o", "a"), tool(2, "metal", option, "in", "-o", "a")
+                self.assertEqual(len(runs), before + 2, option)
+            for source, more in (('#include "x.h"', 2), ("# import NAME", 2), ('__has_include("x.h")', 2),
+                                 ("#include <metal_stdlib>", 1)):
+                (dirs[2] / "in").write_text(source)
+                before = len(runs)
+                tool(2, "metal", "-c", "in", "-o", "a"), tool(2, "metal", "-c", "in", "-o", "a")
+                self.assertEqual(len(runs), before + more, source)
+            # an output that was there before the run may not be its own
+            before = len(runs)
+            (dirs[2] / "in").write_text("stale")
+            (dirs[2] / "a").write_bytes(b"old")
+            pool.tool(dirs[2], "metal", "-c", "in", "-o", "a")
+            self.assertEqual(len(runs), before + 1)
+            tool(2, "metal", "-c", "in", "-o", "a")
+            self.assertEqual(len(runs), before + 2)
+            # a changed tool runs again
+            (tc / "bin/metal").write_bytes(b"new")
+            tool(2, "metal", "-c", "in", "-o", "a")
+            self.assertEqual(len(runs), before + 3)
+            # bounded, and a large output is not kept
+            for i in range(oncc.KEEP + 4):
+                (dirs[2] / "in").write_text(str(i))
+                tool(2, "metal", "-c", "in", "-o", "a")
+            self.assertEqual(len(pool.kept), oncc.KEEP)
+            (dirs[2] / "in").write_text("x" * oncc.KEEP_BYTES)
+            before = len(runs)
+            tool(2, "metal", "-c", "in", "-o", "a"), tool(2, "metal", "-c", "in", "-o", "a")
+            self.assertEqual(len(runs), before + 2)
+
+    def test_the_cache_is_bounded_over_every_version(self):
+        root, keys = self.root / "cache", [sha256(b"%d" % i).digest() for i in range(12)]
+        old = oncc.Cache(root, "a" * 16, 8 * 4096)
+        for i in range(4):
+            old.put(keys[i], b"reply")
+            os.utime(old.dir / keys[i].hex(), (1000 + i, 1000 + i))
+        (root / "history").mkdir()
+        (root / "history" / "accept").write_bytes(b"x" * 40000)  # not a reply
+        self.assertEqual(old.get(keys[0]), b"reply")  # a hit renews the entry's time
+        new = oncc.Cache(root, "b" * 16, 8 * 4096)
+        for i in range(4, 12):
+            new.put(keys[i], b"reply")
+        left = [i for i in range(12) if (old.dir / keys[i].hex()).exists() or (new.dir / keys[i].hex()).exists()]
+        self.assertLessEqual(len(left), 8)
+        self.assertNotIn(1, left)
+        self.assertIn(11, left)
+        self.assertTrue((root / "history" / "accept").exists())
+
+    def test_a_reply_that_cannot_be_cached_is_still_the_answer(self):
+        compiler = object.__new__(oncc.Compiler)
+        compiler.chip, compiler.lock, compiler.pending = "g15s", threading.Lock(), {}
+        compiler.stats = dict.fromkeys(("requests", "cached", "compiled", "joined", "refused"), 0)
+        compiler.forget()
+        compiler.cache = oncc.Cache(self.root / "cache", "a" * 16)
+        compiler.build = lambda request, digest: b"AGX1" + digest + b"reply"
+        with unittest.mock.patch.object(compiler.cache, "put", side_effect=OSError(28, "No space left on device")):
+            self.assertTrue(compiler.answer(b"request").endswith(b"reply"))
+        self.assertEqual((compiler.stats["compiled"], compiler.refusals), (1, {}))
+
+    def test_version_is_by_content(self):
+        tools, mesa, tc, cache = (self.root / n for n in ("tools", "mesa", "tc", "cache"))
+        for d in (tools, mesa, tc / "bin", tc / "lib/applegpu-nt"):
+            d.mkdir(parents=True)
+        names = ("asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib",
+                 "libmetalshim.dylib", "lib/applegpu-nt/a.metallib")
+        for name in names:
+            (tc / name).write_bytes(name.encode())
+
+        def version():
+            return oncc.version(tools, mesa, tc, "g15s", oncc.Contents(cache))
+        first = version()
+        with unittest.mock.patch.object(oncc.hashlib, "file_digest", side_effect=AssertionError("read again")):
+            self.assertEqual(version(), first)
+        for name in names:  # installed again: the same bytes in new files
+            (tc / name).unlink()
+            (tc / name).write_bytes(name.encode())
+            os.utime(tc / name, (1, 1))
+        self.assertEqual(version(), first)
+        (cache / "contents").write_text("damaged")
+        self.assertEqual(version(), first)
+        for name in names:  # other bytes of the same size and time
+            (tc / name).write_bytes(name.encode()[::-1])
+            os.utime(tc / name, (1, 1))
+            self.assertNotEqual(version(), first, name)
+            (tc / name).write_bytes(name.encode())
+        self.assertEqual(version(), first)
+
+    def test_the_large_files_are_read_after_the_start(self):
+        tools, mesa, tc, root = (self.root / n for n in ("tools", "mesa", "tc", "cache"))
+        for d in (tools, mesa, tc / "bin", tc / "lib/applegpu-nt"):
+            d.mkdir(parents=True)
+        names = ["asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib",
+                 "libmetalshim.dylib", *(f"lib/applegpu-nt/{i}.metallib" for i in range(9))]
+        for name in names:
+            (tc / name).write_bytes(name.encode())
+        go, digest = threading.Event(), oncc.Contents.digest
+
+        def slow(contents, path):
+            self.assertTrue(go.wait(10))
+            return digest(contents, path)
+        with unittest.mock.patch.object(oncc.Contents, "digest", slow):
+            read, salt = oncc.version_later(tools, mesa, tc, "g15s", oncc.Contents(root)), oncc.Future()
+            compiler = oncc.Compiler.__new__(oncc.Compiler)
+            compiler.cache = cache = oncc.Cache(root, salt)
+            naming = threading.Thread(target=compiler.name_cache, args=(read, salt))
+            naming.start()
+            got = []
+            asking = threading.Thread(target=lambda: got.append((cache.get(b"k" * 32), cache.put(b"k" * 32, b"reply"),
+                                                                 cache.get(b"k" * 32))))
+            asking.start()  # a request that comes before the version is known waits for it
+            asking.join(0.1)
+            self.assertEqual((asking.is_alive(), got), (True, []))
+            go.set()
+            asking.join(10)
+            naming.join(10)
+        self.assertEqual(got, [(None, None, b"reply")])
+        # the name is the one that reading everything first gives, and the entry is found under it
+        name = oncc.version(tools, mesa, tc, "g15s")
+        self.assertEqual(oncc.Cache(root, name).get(b"k" * 32), b"reply")
+        (tc / names[-1]).unlink()
+        (tc / "bin/air-nt").unlink()
+        with self.assertRaises(FileNotFoundError):  # a toolchain with a file missing does not start
+            oncc.version_later(tools, mesa, tc, "g15s")
+
+    def test_without_a_version_nothing_is_kept(self):
+        compiler, salt = oncc.Compiler.__new__(oncc.Compiler), oncc.Future()
+        compiler.cache = oncc.Cache(self.root / "cache", salt)
+
+        def read():
+            raise PermissionError("no")
+        with contextlib.redirect_stderr(io.StringIO()) as said:
+            compiler.name_cache(read, salt)
+        self.assertIn("no cache version: PermissionError", said.getvalue())
+        # answer() compiles after the first and logs the second
+        self.assertRaises(ValueError, compiler.cache.get, b"k" * 32)
+        self.assertRaises(OSError, compiler.cache.put, b"k" * 32, b"reply")
+
+    def test_version_covers_the_front_end(self):
+        tools, mesa, tc = self.root / "tools", self.root / "mesa", self.root / "tc"
+        for d in (tools, mesa, tc / "bin", tc / "lib/metalfe"):
+            d.mkdir(parents=True)
+        for name in ("asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib",
+                     "libmetalshim.dylib"):
+            (tc / name).write_bytes(b"")
+        (tools / "meshcull.py").write_text("one")
+        before = oncc.version(tools, mesa, tc, "g16g")
+        (tc / "bin/metal").write_bytes(b"front end")
+        (tc / "lib/metalfe/libmetal.dylib").write_bytes(b"its library")
+        with_metal = oncc.version(tools, mesa, tc, "g16g")
+        (tools / "meshcull.py").write_text("two")
+        self.assertEqual(len({before, with_metal, oncc.version(tools, mesa, tc, "g16g")}), 3)
+
+
+    def test_version_covers_runtime_archives(self):
+        import runtimelib
+        tc = self.root / "tc"
+        for name in ("asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib",
+                     "lib/libMTLPasses.dylib", "libmetalshim.dylib"):
+            (tc / name).parent.mkdir(parents=True, exist_ok=True)
+            (tc / name).touch()
+        root = self.root / "RuntimeRoot"
+        plist = root / runtimelib.VERSION_PLIST
+        plist.parent.mkdir(parents=True)
+        plist.touch()
+        lib = root / "System/Library/Frameworks/Example.framework/Resources/lib.rtlib"
+        lib.parent.mkdir(parents=True)
+        with unittest.mock.patch.dict(os.environ, {"ISIM_RUNTIME_ROOT": str(root)}):
+            def version():
+                return oncc.version(self.root, self.root, tc, "g15s")
+            missing = version()
+            lib.write_bytes(b"old")
+            old = version()
+            lib.write_bytes(b"new implementation")
+            self.assertEqual(len({missing, old, version()}), 3)
+
+    def fake_darling(self):
+        """A toolchain and a fake `darling` (and its log) for Darling: see test_tools_park_once_and_fork_per_request."""
+        tc = self.root / "tc"
+        (tc / "bin").mkdir(parents=True)
+        for name in ("libmetalshim.dylib", "liboncczygote.dylib", "bin/metallib", "bin/applegpu-nt"):
+            (tc / name).write_bytes(b"")
+        log = self.root / "darling.log"
+        # `darling shell /bin/bash --noprofile --norc -c CMD` with a fake tool: a parked one answers "rc -1", then
+        # writes its output in each request directory; a shell answers every command line.
+        fake = self.root / "darling.py"
+        fake.write_text(f"ROOT = {str(self.root) + os.sep!r}\n" + r"""
+import os, shlex, sys
+log = open(sys.argv[1], "a")
+if sys.argv[2] == "shutdown":
+    log.write("shutdown\n")
+    sys.exit(0)
+# as Darling's first boot of a missing prefix (only this test's own): it is set up, and launchctl opens its job
+# overrides database with O_CREAT
+prefix = os.environ.get("DPREFIX", "")
+if prefix.startswith(ROOT) and not os.path.exists(prefix):
+    os.makedirs(os.path.join(prefix, "private/var/db/launchd.db/com.apple.launchd"))
+    open(os.path.join(prefix, "private/var/db/launchd.db/com.apple.launchd/overrides.plist"), "w").close()
+cmd = sys.argv[-1]
+if "ONCC_ZYGOTE_PARK=" in cmd:
+    setup, tool = cmd.split(" exec ", 1)
+    env = dict(w.split("=", 1) for w in shlex.split(setup.split("&&", 1)[1]) if "=" in w)
+    words = shlex.split(tool)
+    log.write(f"park {os.path.basename(words[0])} {env['ONCC_ZYGOTE_PARK']} {env['ONCC_ZYGOTE_ERR']}\n")
+    log.flush()
+    print("rc -1", flush=True)
+    for line in sys.stdin:
+        where = line.rstrip("\n").replace("/Volumes/SystemRoot", "", 1)
+        data = b"".join(open(os.path.join(where, n), "rb").read() for n in env["ONCC_ZYGOTE_PARK"].split(":"))
+        open(os.path.join(where, words[words.index("-o") + 1]), "wb").write(b"forked " + data)
+        log.write(f"fork {os.path.basename(where)}\n")
+        log.flush()
+        print("rc 0", flush=True)
+else:
+    for line in sys.stdin:
+        log.write("version\n" if line.rstrip().endswith("--version") else "spawn\n")
+        log.flush()
+        print("rc 0", flush=True)
+""")
+        return tc, fake, log
+
+    def test_tools_park_once_and_fork_per_request(self):
+        tc, fake, log = self.fake_darling()
+        pool = oncc.Darling([sys.executable, str(fake), str(log)], tc, 2, 10, self.root / "work", park=True)
+        self.addCleanup(pool.close)
+        (self.root / "work").mkdir(mode=0o700)
+        dirs = []
+        for name in ("a", "b"):
+            d = self.root / name
+            d.mkdir()
+            (d / "pipeline.mtlp-json").write_bytes(b"script-" + name.encode())
+            (d / "pipeline.metallib").write_bytes(b"lib")
+            dirs.append(d)
+        for d in dirs:
+            pool.tool(d, "applegpu-nt", "-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
+        self.assertEqual(pool.backend.summary(), {"applegpu-nt peak": 1, "applegpu-nt overlap ns": 0})
+        # nothing to park at: a new process in a shell
+        pool.tool(self.root, "metallib", "-o", "x")
+        self.assertEqual((dirs[0] / "out.gpubin").read_bytes(), b"forked script-alib")
+        self.assertEqual((dirs[1] / "out.gpubin").read_bytes(), b"forked script-blib")
+        self.assertEqual(log.read_text().splitlines(), [
+            "version", "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err",
+            "fork a", "fork b", "spawn"])
+        pool.rest()
+        pool.tool(dirs[0], "applegpu-nt", "-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
+        # a rest stops the parked tool with the container; the next request parks it again
+        self.assertEqual(log.read_text().splitlines()[5:], [
+            "shutdown", "version", "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err",
+            "fork a"])
+
+    def test_generators_overlap_their_python_and_the_server_runs_their_tools(self):
+        tc = self.root / "tc"
+        (tc / "bin").mkdir(parents=True)
+        for name in ("libmetalshim.dylib", "bin/metallib", "bin/applegpu-nt"):
+            (tc / name).write_bytes(b"")
+        # `darling shell /bin/bash ... -c LOOP` with a fake tool: it writes the -o file, naming the tool and the
+        # process that started the shell (the Darling pool's).
+        fake = self.root / "darling.py"
+        fake.write_text(r"""
+import os, shlex, sys
+if sys.argv[1] == "shutdown":
+    sys.exit(0)
+for line in sys.stdin:
+    words = shlex.split(line)
+    if words[-1] != "--version":
+        where = words[1].replace("/Volumes/SystemRoot", "", 1)
+        tool = os.path.basename(words[words.index("exec") + 1])
+        open(os.path.join(where, words[words.index("-o") + 1]), "w").write(f"{tool} for {os.getppid()}")
+    print("rc 0", flush=True)
+""")
+        darling = oncc.Darling([sys.executable, str(fake)], tc, 2, 10)
+        self.addCleanup(darling.close)
+        meet = self.root / "meet"
+        meet.mkdir()
+        batch = types.SimpleNamespace(tool=darling.tool)
+
+        def generate(capture, digest):
+            # Runs in a generator process. Two compiles' Python at once: each spins here (CPU, as the generator's
+            # decoder does) until the other one is in its own Python too. One at a time, it gives up after 10 s.
+            (meet / capture.name).touch()
+            other = meet / ("b" if capture.name == "a" else "a")
+            deadline = time.monotonic() + 10
+            while not other.exists() and time.monotonic() < deadline:
+                pass
+            if capture.name == "lost":
+                os._exit(3)
+            if capture.name == "bad":
+                raise ValueError("unsupported pipeline")
+            batch.tool(capture, "metallib", "vertex.air", "-o", "pipeline.metallib")
+            try:
+                batch.tool(capture, "air-nt", "-o", "x")
+                refused = "none"
+            except ValueError as exc:  # the server's exception, raised here
+                refused = str(exc)
+            return b"|".join([str(os.getpid()).encode(), str(other.exists()).encode(),
+                              (capture / "pipeline.metallib").read_bytes(), refused.encode()])
+
+        compiler = types.SimpleNamespace(batch=batch, darling=darling, generate=generate)
+        with warnings.catch_warnings():  # this test's process has threads; the spawner runs only the code above
+            warnings.simplefilter("ignore", DeprecationWarning)
+            # a table that does not load ahead leaves the spawner up
+            generators = oncc.Generators(compiler, 2, 30, [lambda: 1 / 0])
+        self.addCleanup(generators.close)
+        for name in ("a", "b", "bad", "lost", "c"):
+            (self.root / name).mkdir()
+        replies, times = {}, {}
+
+        def one(name):
+            oncc.TIMES.reset()
+            replies[name] = generators.compile(self.root / name, b"digest")
+            times[name] = dict(oncc.TIMES.items)
+
+        threads = [threading.Thread(target=one, args=(name,)) for name in ("a", "b")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        pids = set()
+        for name in ("a", "b"):
+            pid, met, made, refused = replies[name].split(b"|")
+            self.assertEqual(met, b"True", f"{name} ran its Python alone")
+            # the tool ran in a shell this process started, and its failure reached the generator as itself
+            self.assertEqual(made, f"metallib for {os.getpid()}".encode())
+            self.assertEqual(refused, b"unknown tool air-nt")
+            self.assertGreater(times[name]["python"], 0)
+            self.assertIn("metallib", times[name])
+            pids.add(int(pid))
+        self.assertEqual(len(pids - {os.getpid()}), 2)
+        # A refusal comes back as itself and the generator stays; a lost generator is a temporary failure.
+        with self.assertRaisesRegex(ValueError, "^unsupported pipeline$"):
+            generators.compile(self.root / "bad", b"digest")
+        self.assertEqual(len(generators.idle), 2)
+        with self.assertRaisesRegex(oncc.Temporary, "lost"):
+            generators.compile(self.root / "lost", b"digest")
+        self.assertEqual(len(generators.idle), 1)
+        # a rest stops the idle ones; the next compile forks a new generator
+        generators.stop()
+        self.assertEqual(generators.idle, [])
+        pid = int(generators.compile(self.root / "c", b"digest").split(b"|")[0])
+        self.assertNotIn(pid, pids | {os.getpid()})
+
+    def test_the_spawner_imports_what_a_compile_would_import_late(self):
+        # In a process of its own: the modules stay unloaded here.
+        code = ("import sys; from pathlib import Path; tools = Path(sys.argv[1]); sys.path.insert(0, str(tools))\n"
+                "import batch, recipes, relocate, worker, oncc\n"
+                "late = {n for f in tools.glob('*.py') for n in ('tiles', 'linkage', 'mesh') if n not in sys.modules}\n"
+                "assert late == {'tiles', 'linkage', 'mesh'}, late\n"
+                "oncc.import_lazy(tools)\n"
+                "loaded = {n for n, m in sys.modules.items() if (tools / f'{n}.py').is_file()}\n"
+                "named = {n for m in loaded for n in oncc.IMPORTS.findall((tools / f'{m}.py').read_text())}\n"
+                "left = {n for n in named if (tools / f'{n}.py').is_file()} - loaded\n"
+                "assert not left, left\n"
+                "assert late <= loaded, late - loaded\n")
+        done = subprocess.run([sys.executable, "-B", "-c", code, str(Path(oncc.__file__).resolve().parent)],
+                              capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
+    def test_idle_generators_exit_but_the_last_used(self):
+        reap, oncc.REAP_AFTER = oncc.REAP_AFTER, 0.3
+        self.addCleanup(setattr, oncc, "REAP_AFTER", reap)
+        meet = self.root / "meet"
+        meet.mkdir()
+
+        def generate(capture, digest):  # three at once, so that three generators start
+            (meet / capture.name).touch()
+            deadline = time.monotonic() + 10
+            while len(list(meet.iterdir())) < 3 and time.monotonic() < deadline:
+                pass
+            return str(os.getpid()).encode()
+
+        compiler = types.SimpleNamespace(batch=types.SimpleNamespace(tool=None), generate=generate)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            generators = oncc.Generators(compiler, 3, 30)
+        self.addCleanup(generators.close)
+        pids = []
+        threads = [threading.Thread(target=lambda n=n: pids.append(int(generators.compile(self.root / n, b"d"))))
+                   for n in ("a", "b", "c")]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(30)
+        self.assertEqual(len(set(pids)), 3)
+        last = generators.idle[-1][0]
+        deadline = time.monotonic() + 10
+        while len(generators.idle) > 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # the one used last stays, and serves the next compile
+        self.assertEqual([p for p, _, _ in generators.idle], [last])
+        self.assertEqual(int(generators.compile(self.root / "a", b"d")), last)
+
+    def test_a_generator_past_its_size_exits_after_its_compile(self):
+        if not oncc.private_mb():
+            self.skipTest("no /proc/self/smaps_rollup")
+        compiler = types.SimpleNamespace(batch=types.SimpleNamespace(tool=None),
+                                         generate=lambda capture, digest: str(os.getpid()).encode())
+        size = oncc.GENERATOR_MB
+        self.addCleanup(setattr, oncc, "GENERATOR_MB", size)
+        for bound, fresh in ((0, True), (10 ** 6, False)):  # the bound its generators fork with
+            oncc.GENERATOR_MB = bound
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                generators = oncc.Generators(compiler, 1, 30)
+            self.addCleanup(generators.close)
+            first, second = (int(generators.compile(self.root / "a", b"d")) for _ in range(2))
+            self.assertEqual(first != second, fresh)
+            self.assertEqual(generators.retired, 2 if fresh else 0)
+            self.assertEqual(len(generators.idle), 0 if fresh else 1)
+
+    def test_generator_slots(self):
+        gate = oncc.Generator(2)
+        gate.acquire()
+        gate.acquire()
+        third = threading.Thread(target=gate.acquire)
+        third.start()
+        third.join(0.2)
+        self.assertTrue(third.is_alive())
+        gate.release()
+        third.join(10)
+        self.assertFalse(third.is_alive())
+
+    def test_prepark_parks_ahead_and_a_request_only_forks(self):
+        tc, fake, log = self.fake_darling()
+        (self.root / "work").mkdir(mode=0o700)
+        pool = oncc.Darling([sys.executable, str(fake), str(log)], tc, 2, 10, self.root / "work", park=True)
+        self.addCleanup(pool.close)
+        args = ("-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
+        self.assertEqual(pool.prepark([("applegpu-nt", args, ("pipeline.mtlp-json", "pipeline.metallib"), 5)]), 2)
+        lines = log.read_text().splitlines()
+        self.assertEqual(lines, ["version"] + ["park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err"] * 2)
+        # filled: a second prepark parks nothing
+        self.assertEqual(pool.prepark([("applegpu-nt", args, ("pipeline.mtlp-json", "pipeline.metallib"), 2)]), 0)
+        d = self.root / "a"
+        d.mkdir()
+        (d / "pipeline.mtlp-json").write_bytes(b"script")
+        (d / "pipeline.metallib").write_bytes(b"lib")
+        pool.tool(d, "applegpu-nt", *args)
+        self.assertEqual((d / "out.gpubin").read_bytes(), b"forked scriptlib")
+        self.assertEqual(log.read_text().splitlines()[3:], ["fork a"])
+
+    def test_idle_jobs_are_disabled_in_the_own_prefix_and_it_boots_again(self):
+        tc, fake, log = self.fake_darling()
+        prefix = self.root / "dprefix"
+        path = prefix / oncc.OVERRIDES
+        pool = oncc.Darling([sys.executable, str(fake), str(log)], tc, 2, 10, dprefix=prefix)
+        pool.env["DPREFIX"] = str(prefix)
+        self.addCleanup(pool.close)
+
+        def compile_once():  # a generator process asks the server for its tool runs (no lock since oncc/pargen)
+            pool.tool(self.root, "metallib", "-o", "x")
+
+        def disabled():
+            jobs = plistlib.loads(path.read_bytes())
+            return {label for label, job in jobs.items() if job.get("Disabled") is True}
+
+        # a new prefix: Darling makes it at the first boot, as always; the jobs are disabled with the container
+        # stopped, and it boots again
+        pool.warm()
+        self.assertEqual(log.read_text().splitlines(), ["version", "shutdown", "version", "version", "version"])
+        self.assertEqual(disabled(), set(oncc.IDLE_JOBS))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.parent.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(path.parent.parent.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir()), ["overrides.plist"])
+        # idempotent: a boot after a rest finds them disabled, writes nothing and boots once
+        written = path.stat()
+        pool.rest()
+        compile_once()
+        self.assertEqual(log.read_text().splitlines()[5:], ["shutdown", "version", "spawn"])
+        self.assertEqual((path.stat().st_ino, path.stat().st_mtime_ns), (written.st_ino, written.st_mtime_ns))
+        # merged with the database's other jobs and keys
+        pool.rest()
+        path.write_bytes(plistlib.dumps({"com.example.kept": {"Disabled": False},
+                                         "com.apple.usernoted": {"Disabled": False, "Note": "x"}}))
+        compile_once()
+        jobs = plistlib.loads(path.read_bytes())
+        self.assertEqual(jobs["com.example.kept"], {"Disabled": False})
+        self.assertEqual(jobs["com.apple.usernoted"], {"Disabled": True, "Note": "x"})
+        self.assertEqual(disabled(), set(oncc.IDLE_JOBS))
+        self.assertEqual(log.read_text().splitlines()[8:], ["shutdown", "version", "shutdown", "version", "spawn"])
+        # a prefix made again (oncc-serve stop deletes it) gets them again at its first boot
+        pool.rest()
+        shutil.rmtree(prefix)
+        compile_once()
+        self.assertEqual(log.read_text().splitlines()[13:], ["shutdown", "version", "shutdown", "version", "spawn"])
+        self.assertEqual(disabled(), set(oncc.IDLE_JOBS))
+
+    def test_a_failed_start_is_logged_and_tried_once_more(self):
+        tc, fake, log = self.fake_darling()
+        # the first `fails` shells end as Darling's do when its container does not start
+        fails = self.root / "fails"
+        fake.write_text(f"FAILS = {str(fails)!r}\n" + r"""
+import os, sys
+if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
+    open(FAILS, "w").write(str(left - 1))
+    print("Cannot open mnt namespace file\nfailed", file=sys.stderr)
+    sys.exit(1)
+""" + fake.read_text())
+        command = [sys.executable, str(fake), str(log)]
+
+        def warm(count, **own):
+            fails.write_text(str(count))
+            log.write_text("")
+            pool = oncc.Darling(command, tc, 1, 10, **own)
+            pool.env["DPREFIX"] = ""
+            self.addCleanup(pool.close)
+            with contextlib.redirect_stderr(io.StringIO()) as said:
+                try:
+                    pool.warm()
+                except oncc.Temporary as exc:
+                    return str(exc), said.getvalue(), log.read_text().splitlines()
+            return None, said.getvalue(), log.read_text().splitlines()
+
+        error, said, ran = warm(1, dprefix=self.root / "own")
+        self.assertIsNone(error)
+        self.assertIn("(compiler shell exited; it said: Cannot open mnt namespace file | failed): trying once more", said)
+        self.assertEqual(ran, ["shutdown", "version", "version"])
+        # a container that others may use is not stopped
+        self.assertEqual(warm(1)[2], ["version", "version"])
+        error, said, ran = warm(2)
+        self.assertEqual((error, ran, int(fails.read_text())), ("compiler shell exited", [], 0))
+        self.assertIn("giving up", said)
+        self.assertNotIn("did not start", warm(0)[1])
+
+    def test_no_prefix_of_its_own_is_never_changed(self):
+        tc, fake, log = self.fake_darling()
+        # a prefix that Darling did not make (it booted another): nothing is created there, it boots once
+        elsewhere = self.root / "elsewhere"
+        pool = oncc.Darling([sys.executable, str(fake), str(log)], tc, 1, 10, dprefix=elsewhere)
+        pool.env["DPREFIX"] = ""
+        self.addCleanup(pool.close)
+        pool.warm()
+        self.assertFalse(elsewhere.exists())
+        self.assertEqual(log.read_text().splitlines(), ["version", "version"])
+        # only an absolute DPREFIX names the worker's own prefix; --keep-jobs keeps every job
+        self.assertEqual(oncc.own_prefix({"DPREFIX": "/var/tmp/isim-oncc/g15s/oncc-dprefix"}),
+                         Path("/var/tmp/isim-oncc/g15s/oncc-dprefix"))
+        self.assertIsNone(oncc.own_prefix({"DPREFIX": "/var/tmp/isim-oncc/g15s/oncc-dprefix"}, keep_jobs=True))
+        self.assertIsNone(oncc.own_prefix({"DPREFIX": "dprefix"}))
+        self.assertIsNone(oncc.own_prefix({}))
+
+    def test_payload_live_is_read_next_to_isim(self):
+        here = self.root / "p" / "isim" / "tests" / "metal" / "native" / "oncc.py"
+        here.parent.mkdir(parents=True)
+        here.write_text("")
+        self.assertIsNone(oncc.payload_live(here))
+        live = "0123456789ab-dba3d235fc10-e2da4b6d36f4"
+        (self.root / "p" / "LIVE").write_text(live + "\n")
+        self.assertEqual(oncc.payload_live(here), live)
+        (self.root / "p" / "LIVE").write_text("not a live id\n")
+        self.assertIsNone(oncc.payload_live(here))
+
+    def test_common_tools_are_the_runs_batch_makes(self):
+        """A parked tool serves only its own argument list: these must stay batch.py's, word for word."""
+        source = (Path(oncc.__file__).parent / "batch.py").read_text()
+        squeeze = lambda s: " ".join(s.split())
+        flat = squeeze(source)
+        self.assertIn(squeeze('"-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "pipeline.gpubin"'), flat)
+        self.assertIn(squeeze('"-platform_version", "macos", "27.3", "27.3"'), flat)
+        self.assertIn('tool(out, "metallib", "fragment.air", "-o", "fragment.metallib")', source)
+        self.assertIn('tool(out, "metallib", "compute.air", "-o", "pipeline.metallib")', source)
+        tools = oncc.common_tools("g16g", 3)
+        self.assertEqual(tools[0][1][:2], ("-arch", "applegpu_g16g"))
+        self.assertEqual([t[3] for t in tools], [3, 3, 1, 1, 1])
+        for name, args, inputs, _ in tools:
+            outputs = {b for a, b in zip(args, args[1:]) if a == "-o"}
+            self.assertEqual(set(inputs), {a for a in args if a.endswith((".air", ".metallib", ".mtlp-json"))} - outputs)
+
+    def test_serve_refuses_to_start_without_the_decoder_library(self):
+        # The generator decodes with Mesa's C decoder (agx3walk.py): without its library on the library path the
+        # server names it and exits, before it takes the socket or starts Darling.
+        (self.root / "tc").mkdir()
+        (self.root / "lib").mkdir()
+        result = subprocess.run([sys.executable, "-B", oncc.__file__, "serve", str(self.root / "sock"), "--chip", "g15s",
+                                 "--toolchain", str(self.root / "tc"), "--mesa", str(self.root), "--darling", "false"],
+                                env=dict(os.environ, LD_LIBRARY_PATH=str(self.root / "lib")), capture_output=True,
+                                text=True, timeout=60)
+        self.assertEqual(result.returncode, 1)
+        self.assertRegex(result.stderr, r"(?m)^oncc: libagx3walk.so not loaded \(.*\): build it with "
+                                        r"tests/metal/native/agx3walk.py")
+        self.assertFalse((self.root / "sock").exists())
+
+    def server(self, compile_pair):
+        compiler = object.__new__(oncc.Compiler)
+        compiler.chip, compiler.worker, compiler.work = "g15s", worker, self.root / "work"
+        compiler.work.mkdir()
+        compiler.cache = oncc.Cache(self.root / "cache", "0" * 16)
+        compiler.pending, compiler.lock = {}, threading.Lock()
+        compiler.stats = {"requests": 0, "cached": 0, "compiled": 0, "joined": 0, "retried": 0, "refused": 0}
+        compiler.forget()
+        compiler.compile = compile_pair
+        compiler.generators = unittest.mock.Mock(gate=oncc.Generator(2))
+        path = self.root / "s.sock"
+        server = oncc.Server(str(path), oncc.Handler)
+        server.compiler, server.timeout_s = compiler, 30
+        server.touch()
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+        self.addCleanup(stop)
+        return str(path), compiler
+
+    def test_fragments_made_for_two_runs_are_counted(self):
+        from test_bindings import flatbuffer
+
+        def compile_pair(capture, digest):
+            made = capture.parent / "compiled" / "1"
+            made.mkdir(parents=True)
+            (made / "g15s.fragment.GPU_METADATA_2").write_bytes(flatbuffer(self.root_fields))
+            return b"AGX1" + digest + b"payload"
+
+        path, compiler = self.server(compile_pair)
+        for self.root_fields, count in (({0: 1, 1: 0x2f2}, 1), ({1: 0x2f2}, 1)):
+            compiler.cache = None
+            with unittest.mock.patch.object(oncc, "log") as log:
+                compiler.answer(self.request)
+            self.assertEqual(compiler.stats["two_runs"], count)
+            lines = [c.args[0] for c in log.call_args_list if "made for two runs" in c.args[0]]
+            self.assertEqual(len(lines), 1 if 0 in self.root_fields else 0)
+
+    def test_reply_is_bound_cached_and_compiled_once(self):
+        calls = []
+        release = threading.Event()
+
+        def compile_pair(capture, digest):
+            calls.append((capture / "1-vert.metallib").read_bytes())
+            release.wait(10)
+            return b"AGX1" + sha256(self.request).digest() + b"payload"
+
+        path, compiler = self.server(compile_pair)
+        replies = []
+        threads = [threading.Thread(target=lambda: replies.append(ask(path, self.request))) for _ in range(3)]
+        for t in threads:
+            t.start()
+        while compiler.stats["requests"] < 3:
+            threading.Event().wait(0.01)
+        release.set()
+        for t in threads:
+            t.join()
+        self.assertEqual(calls, [b"vs"])
+        self.assertEqual(set(replies), {b"AGX1" + sha256(self.request).digest() + b"payload"})
+        self.assertEqual(ask(path, self.request), replies[0])
+        self.assertEqual((compiler.stats["compiled"], compiler.stats["joined"], compiler.stats["cached"]), (1, 2, 1))
+        # The client is a drop-in for ISIM_AGX_COMPILER with ISIM_AGX_SOCKET.
+        env = dict(os.environ, ISIM_AGX_SOCKET=path)
+        result = subprocess.run([sys.executable, "-I", oncc.__file__], input=self.request, capture_output=True,
+                                env=env, timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (0, replies[0]))
+
+    def test_refusals(self):
+        def compile_pair(capture, digest):
+            if (capture / "1.txt").read_bytes() == b"bad":
+                raise ValueError("unsupported")
+            return b"AGX1" + bytes(32) + b"wrong request"
+
+        path, compiler = self.server(compile_pair)
+        bad = b"".join(pack("<I", len(v)) + v for v in (b"bad", b"state", b"vs", b"fs"))
+        for request, why in ((bad, "ValueError: unsupported"),
+                             (self.request, "ValueError: invalid native compiler response"),
+                             (self.request[:-1], "ValueError: truncated -frag.metallib"),
+                             (b"\xff" * 8, "ValueError: invalid length for .txt")):
+            with self.subTest(request=request[:8]):
+                # a refusal says why; the client prints it and writes nothing
+                self.assertEqual(ask(path, request), oncc.REFUSAL + why.encode())
+                env = dict(os.environ, ISIM_AGX_SOCKET=path)
+                result = subprocess.run([sys.executable, "-I", oncc.__file__], input=request, capture_output=True,
+                                        env=env, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, b"")
+                self.assertEqual(result.stderr.decode(), f"native compiler refused request: {why}\n")
+        self.assertEqual(compiler.stats["refused"], 8)
+        self.assertEqual(list(compiler.cache.dir.iterdir()), [])
+
+    def test_temporary_failures_are_retried_not_refused(self):
+        backoff, oncc.BACKOFF = oncc.BACKOFF, (0, 0, 0, 0)
+        self.addCleanup(setattr, oncc, "BACKOFF", backoff)
+        failures = [oncc.Temporary("compiler shell exited"), OSError("libblake3.so")]
+        captures = []
+
+        def compile_pair(capture, digest):
+            captures.append(capture)
+            self.assertEqual(sorted(p.name for p in capture.iterdir())[0], "1-frag.metallib")
+            if failures:
+                raise failures.pop(0)
+            return b"AGX1" + digest + b"payload"
+
+        path, compiler = self.server(compile_pair)
+        self.assertEqual(ask(path, self.request), b"AGX1" + sha256(self.request).digest() + b"payload")
+        self.assertEqual((compiler.stats["retried"], compiler.stats["refused"]), (2, 0))
+        self.assertEqual(len(set(captures)), 3)  # each attempt in a fresh capture
+
+        def always(capture, digest):
+            raise oncc.Temporary("Apple compiler timed out after 90 s")
+
+        compiler.compile = always
+        other = self.request[:-2] + b"FS"
+        exhausted = oncc.REFUSAL + b"Exhausted: temporary failure 5 times: Temporary: Apple compiler timed out after 90 s"
+        self.assertEqual(ask(path, other), exhausted)
+        self.assertEqual((compiler.stats["retried"], compiler.stats["refused"]), (6, 1))
+        # Load, not the pipeline: never remembered, the next request compiles again.
+        self.assertEqual(ask(path, other), exhausted)
+        self.assertEqual((compiler.stats["retried"], compiler.stats["refused"], compiler.stats["remembered"]),
+                         (10, 2, 0))
+        # The client says why, and exits EX_TEMPFAIL, not 1: mtlvk asks again, as for a server out of reach.
+        env = dict(os.environ, ISIM_AGX_SOCKET=path)
+        result = subprocess.run([sys.executable, "-I", oncc.__file__], input=other, capture_output=True, env=env,
+                                timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (os.EX_TEMPFAIL, b""))
+        self.assertEqual(result.stderr.decode(),
+                         f"native compiler refused request: {exhausted[len(oncc.REFUSAL):].decode()}\n")
+
+    def test_the_client_exits_tempfail_for_a_server_out_of_reach(self):
+        env = dict(os.environ, ISIM_AGX_SOCKET=str(self.root / "gone.sock"))
+        result = subprocess.run([sys.executable, "-I", oncc.__file__], input=self.request, capture_output=True,
+                                env=env, timeout=60)
+        self.assertEqual((result.returncode, result.stdout), (os.EX_TEMPFAIL, b""))
+        self.assertEqual(result.stderr.decode(), "native compiler unreachable: FileNotFoundError: "
+                                                 "[Errno 2] No such file or directory\n")
+
+    def logs(self):
+        lines = []
+        real, oncc.log = oncc.log, lambda *args: lines.append(" ".join(map(str, args)))
+        self.addCleanup(setattr, oncc, "log", real)
+        return lines
+
+    def test_refusals_are_remembered_and_each_one_logged(self):
+        compiled = []
+
+        def compile_pair(capture, digest):
+            compiled.append(digest)
+            raise ValueError("LLVM ERROR: multiple symbols ('main0')!")
+
+        path, compiler = self.server(compile_pair)
+        lines = self.logs()
+        why = "ValueError: LLVM ERROR: multiple symbols ('main0')!"
+        for _ in range(3):
+            self.assertEqual(ask(path, self.request), oncc.REFUSAL + why.encode())
+        # one compile; a line for every refusal, with its reason, the two from memory marked so
+        self.assertEqual(compiled, [sha256(self.request).digest()])
+        name, reason = sha256(self.request).hexdigest()[:16], "ValueError: LLVM ERROR: multiple symbols ('main0')!"
+        self.assertEqual(lines, [f"refused {name}: {reason}"] + [f"refused {name} from memory: {reason}"] * 2)
+        self.assertEqual((compiler.stats["requests"], compiler.stats["refused"], compiler.stats["remembered"]),
+                         (3, 3, 2))
+        # a refusal from memory is still a refusal for the client (mtlvk)
+        env = dict(os.environ, ISIM_AGX_SOCKET=path)
+        result = subprocess.run([sys.executable, "-I", oncc.__file__], input=self.request, capture_output=True,
+                                env=env, timeout=30)
+        self.assertEqual((result.returncode, result.stdout), (1, b""))
+        self.assertEqual(result.stderr.decode(), f"native compiler refused request: {why}\n")
+        self.assertEqual(compiler.stats["remembered"], 3)
+        # keyed as the cache: another request, or the same one for another chip, compiles
+        other = self.request[:-2] + b"FS"
+        self.assertEqual(ask(path, other), oncc.REFUSAL + why.encode())
+        compiler.chip = "g17p"
+        self.assertEqual(ask(path, self.request), oncc.REFUSAL + why.encode())
+        self.assertEqual(len(compiled), 3)
+        # the client's refusal from memory has its line too; the other two compiled, each named with its reason
+        self.assertEqual(lines[3:], [f"refused {name} from memory: {reason}",
+                                     f"refused {sha256(other).hexdigest()[:16]}: {reason}", f"refused {name}: {reason}"])
+        self.assertEqual(list(compiler.cache.dir.iterdir()), [])
+
+    def test_requests_that_join_a_refused_compile_take_its_reason(self):
+        compiled, release = [], threading.Event()
+
+        def compile_pair(capture, digest):
+            compiled.append(digest)
+            release.wait(10)
+            raise ValueError("unsupported")
+
+        path, compiler = self.server(compile_pair)
+        lines = self.logs()
+        replies = []
+        threads = [threading.Thread(target=lambda: replies.append(ask(path, self.request))) for _ in range(3)]
+        for t in threads:
+            t.start()
+        while compiler.stats["requests"] < 3:
+            threading.Event().wait(0.01)
+        threading.Event().wait(0.2)  # the other two reach the compile under way
+        release.set()
+        for t in threads:
+            t.join()
+        self.assertEqual((replies, len(compiled)), ([oncc.REFUSAL + b"ValueError: unsupported"] * 3, 1))
+        # the two that joined take its reason from memory, each with its line
+        name = sha256(self.request).hexdigest()[:16]
+        self.assertEqual(lines, [f"refused {name}: ValueError: unsupported"]
+                         + [f"refused {name} from memory: ValueError: unsupported"] * 2)
+        self.assertEqual((compiler.stats["refused"], compiler.stats["remembered"]), (3, 2))
+
+    def test_a_refusal_says_why_on_one_line(self):
+        reasons = [ValueError("unsupported compute imageblock\n  at slot 3"), ValueError("x" * 5000),
+                   ValueError("caf\u00e9")]
+
+        def compile_pair(capture, digest):
+            raise reasons.pop(0)
+
+        path, compiler = self.server(compile_pair)
+        self.assertEqual(ask(path, self.request), oncc.REFUSAL + b"ValueError: unsupported compute imageblock at slot 3")
+        long = ask(path, self.request[:-2] + b"FS")
+        self.assertEqual(long, oncc.REFUSAL + b"ValueError: " + b"x" * (oncc.REASON_MAX - len("ValueError: ")))
+        self.assertEqual(ask(path, self.request[:-2] + b"F2"), oncc.REFUSAL + "ValueError: caf\u00e9".encode())
+
+    def test_refusal_memory_keeps_the_newest(self):
+        compiler = object.__new__(oncc.Compiler)
+        compiler.lock, compiler.stats = threading.Lock(), {}
+        compiler.forget()
+        kept, oncc.REFUSALS_KEPT = oncc.REFUSALS_KEPT, 2
+        self.addCleanup(setattr, oncc, "REFUSALS_KEPT", kept)
+        for key in (b"a", b"b", b"c"):
+            compiler.remember(key, ValueError(key.decode()))
+        compiler.remember(b"d", oncc.Exhausted("temporary failure 5 times"))
+        self.assertEqual((compiler.refused(b"a"), compiler.refused(b"b"), compiler.refused(b"c")),
+                         (None, "ValueError: b", "ValueError: c"))
+        self.assertIsNone(compiler.refused(b"d"))
+
+    def test_a_refusal_compiled_ahead_is_remembered(self):
+        compiled = []
+
+        def compile_pair(capture, digest):
+            compiled.append(digest)
+            raise ValueError("unsupported")
+
+        path, compiler = self.server(compile_pair)
+        compiler.ahead(oncc.History(self.root / "cache/history"), 1)
+        lines = self.logs()
+        live = self.request + oncc.frame(b"ISR1")
+        compiler.history.add(live)
+        message = oncc.PREFETCH + pack("<II", oncc.WAIT, 0) + sha256(b"vs").digest()
+        self.assertEqual(ask(path, message), oncc.PREFETCH + pack("<II", 1, 1))
+        # known and refused: not compiled ahead again, and the live request is refused from memory
+        self.assertEqual(ask(path, message), oncc.PREFETCH + pack("<II", 0, 1))
+        self.assertEqual(ask(path, live), oncc.REFUSAL + b"ValueError: unsupported")
+        self.assertEqual(compiled, [sha256(live).digest()])
+        self.assertEqual((compiler.stats["refused"], compiler.stats["remembered"]), (1, 1))
+        self.assertEqual([l for l in lines if "refused" in l],
+                         [f"ahead {sha256(live).hexdigest()[:16]} refused: ValueError: unsupported",
+                          f"refused {sha256(live).hexdigest()[:16]} from memory: ValueError: unsupported"])
+
+    def test_a_damaged_cache_entry_is_compiled_again(self):
+        path, compiler = self.server(lambda capture, digest: b"AGX1" + digest + b"payload")
+        reply = ask(path, self.request)
+        entry, = compiler.cache.dir.iterdir()
+        entry.write_bytes(entry.read_bytes()[:-1] + b"x")
+        self.assertEqual(ask(path, self.request), reply)
+        self.assertEqual((compiler.stats["compiled"], compiler.stats["refused"]), (2, 0))
+
+    def test_history_keeps_pipelines_by_library_and_frames_them_for_the_driver(self):
+        history = oncc.History(self.root / "cache/history")
+        live = oncc.frame(b"txt", b"state", b"vs", b"fs") + oncc.frame(b"ISR1 ISR2") + oncc.frame(b"dylibs")
+        self.assertTrue(history.add(live))
+        self.assertFalse(history.add(live))
+        plain = oncc.frame(b"txt2", b"state", b"vs", b"")
+        self.assertTrue(history.add(plain))
+        vs, fs = sha256(b"vs").digest(), sha256(b"fs").digest()
+        # framed again exactly as mtlvk framed them, with the latest accept record
+        self.assertEqual(list(history.requests(vs)), [live, plain + oncc.frame(b"ISR1 ISR2")])
+        self.assertEqual(list(history.requests(fs)), [live])
+        self.assertEqual(list(history.requests(fs, b"ISR1")),
+                         [oncc.frame(b"txt", b"state", b"vs", b"fs", b"ISR1", b"dylibs")])
+        self.assertEqual(list(history.requests(sha256(b"other").digest())), [])
+        # it lasts: a new server reads the pipelines and the accept record back
+        self.assertEqual(list(oncc.History(self.root / "cache/history").requests(fs)), [live])
+
+    def test_prefetch_compiles_ahead_and_the_live_request_gets_the_same_bytes(self):
+        seen = []
+
+        def compile_pair(capture, digest):
+            seen.append(digest)
+            return b"AGX1" + digest + b"payload " + (capture / "1-vert.metallib").read_bytes()
+
+        path, compiler = self.server(compile_pair)
+        compiler.ahead(oncc.History(self.root / "cache/history"), 2)
+        live = self.request + oncc.frame(b"ISR1 ISR2")
+        reply = ask(path, live)
+        self.assertEqual(reply, b"AGX1" + sha256(live).digest() + b"payload vs")
+        # An update (a new cache version): the history compiles again ahead of the app's request.
+        compiler.cache = oncc.Cache(self.root / "cache", "1" * 16)
+        library = self.root / "App.app/default.metallib"
+        library.parent.mkdir()
+        library.write_bytes(b"vs")
+        env = dict(os.environ, ISIM_AGX_SOCKET=path)
+        result = subprocess.run([sys.executable, "-I", oncc.__file__, "prefetch", path, "--wait",
+                                 str(library.parent)], capture_output=True, env=env, timeout=30, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("1 known pipelines, 1 compiled ahead", result.stdout)
+        self.assertEqual(seen, [sha256(live).digest()] * 2)
+        self.assertEqual(ask(path, live), reply)
+        self.assertEqual((compiler.stats["ahead"], compiler.stats["cached"], compiler.stats["compiled"]), (1, 1, 1))
+        # known and cached: nothing to compile; unknown libraries: nothing known
+        message = oncc.PREFETCH + pack("<II", oncc.WAIT, 0)
+        self.assertEqual(ask(path, message + sha256(b"vs").digest()), oncc.PREFETCH + pack("<II", 0, 1))
+        self.assertEqual(ask(path, message + sha256(b"x").digest()), oncc.PREFETCH + pack("<II", 0, 0))
+        self.assertEqual(ask(path, message + b"short"), b"")
+        self.assertEqual(len(seen), 2)
+
+    def test_the_first_prefetch_after_an_update_compiles_the_whole_history_in_its_order(self):
+        seen = []
+
+        def compile_pair(capture, digest):
+            seen.append((capture / "1-vert.metallib").read_bytes())
+            return b"AGX1" + digest + b"payload"
+
+        def caught_up(count):
+            for _ in range(1000):
+                if len(seen) >= count and not compiler.running_ahead:
+                    return
+                threading.Event().wait(0.01)
+            self.fail(f"{len(seen)} of {count} compiled")
+
+        path, compiler = self.server(compile_pair)
+        compiler.ahead(oncc.History(self.root / "cache/history"), 1)
+        accept, names = oncc.frame(b"ISR1 ISR2"), [b"z", b"m", b"a", b"q", b"b"]
+        live = [oncc.frame(b"txt", b"state", name, b"fs " + name) + accept for name in names]
+        replies = [ask(path, request) for request in live]
+        for at, name in enumerate(names):  # the order is the first requests', whatever the clock's step
+            ident, = (compiler.history.root / "i" / sha256(name).hexdigest()).read_text().split()
+            os.utime(compiler.history.root / "p" / ident, ns=(at, at))
+        # an update: an empty cache, and a server that has not caught up
+        compiler.cache = oncc.Cache(self.root / "cache", "1" * 16)
+        compiler.ahead(oncc.History(self.root / "cache/history"), 1)
+        seen.clear()
+
+        def prefetch(record):
+            return ask(path, oncc.PREFETCH + pack("<II", 0, len(record)) + record + sha256(b"a new function").digest())
+        self.assertEqual(prefetch(b"ISR1 ISR2"), oncc.PREFETCH + pack("<II", 0, 0))
+        caught_up(5)
+        self.assertEqual(seen, names)
+        self.assertEqual([ask(path, request) for request in live], replies)
+        self.assertEqual((compiler.stats["ahead"], compiler.stats["cached"], compiler.stats["compiled"]), (5, 5, 5))
+        # once per driver: the next prefetch has nothing to do, another accept record starts over
+        prefetch(b"ISR1 ISR2")
+        threading.Event().wait(0.2)
+        self.assertEqual(len(seen), 5)
+        prefetch(b"ISR1 ISR3")
+        caught_up(10)
+        self.assertEqual(seen, names * 2)
+
+    def test_the_users_cache_is_one_per_runtime_build(self):
+        import runtimelib
+        plist = self.root / "rt" / runtimelib.VERSION_PLIST
+        plist.parent.mkdir(parents=True)
+        with unittest.mock.patch.dict(os.environ, ISIM_RUNTIME_ROOT=str(self.root / "rt")):
+            for build in ("24C64", "24D5"):
+                plist.write_bytes(plistlib.dumps({"ProductBuildVersion": build}))
+                self.assertEqual(oncc.user_cache({"XDG_CACHE_HOME": "/c"}), Path("/c/isim/native") / build)
+                self.assertEqual(oncc.user_cache({"XDG_CACHE_HOME": "relative"}),
+                                 Path.home() / ".cache/isim/native" / build)
+            plist.write_bytes(plistlib.dumps({"ProductBuildVersion": "../x"}))
+            self.assertRaises(ValueError, oncc.user_cache, {})
+
+    def test_live_requests_take_the_generator_first(self):
+        lock, order = oncc.Generator(), []
+        lock.acquire()
+
+        def take(ahead, name):
+            oncc.PRIORITY.ahead = ahead
+            with lock:
+                order.append(name)
+
+        waiting = [threading.Thread(target=take, args=(True, "ahead"))]
+        waiting[0].start()
+        threading.Event().wait(0.1)
+        waiting.append(threading.Thread(target=take, args=(False, "live")))
+        waiting[1].start()
+        threading.Event().wait(0.1)
+        lock.release()
+        for t in waiting:
+            t.join(10)
+        self.assertEqual(order, ["live", "ahead"])
+
+    def test_a_job_ahead_that_a_live_request_joins_goes_with_the_live_ones(self):
+        gate, order = oncc.Generator(), []
+        gate.acquire()
+
+        def take(name, job=None):
+            oncc.PRIORITY.ahead, oncc.PRIORITY.job = job is not None, job
+            with gate:
+                order.append(name)
+
+        jobs = [oncc.Job() for _ in range(9)]
+        waiting = [threading.Thread(target=take, args=(n, job)) for n, job in enumerate(jobs)]
+        waiting.append(threading.Thread(target=take, args=("live",)))
+        for t in waiting:
+            t.start()
+        threading.Event().wait(0.2)
+        gate.want(jobs[7])
+        threading.Event().wait(0.1)
+        gate.release()
+        for t in waiting:
+            t.join(10)
+        self.assertEqual({*order[:2]}, {7, "live"}, order)
+        self.assertEqual((len(order), gate.busy, gate.live), (10, 0, 0))
+
+    def test_an_app_opened_while_the_history_compiles_goes_before_it(self):
+        """The first start after an update: the history of 12 pipelines compiles in the background when an app is opened,
+        which needs two of them and three new ones. None of its compiles waits for a background one to end, but for
+        the ones that hold its own answers."""
+        gate, order, going, hold = oncc.Generator(2), [], threading.Semaphore(0), {}
+
+        def compile_pair(capture, digest):
+            name = (capture / "1-vert.metallib").read_bytes().decode()
+            with gate:
+                order.append(name)
+                going.release()
+                hold.setdefault(name, threading.Event()).wait(20)
+            return b"AGX1" + digest + b"payload"
+
+        def request(name):
+            return oncc.frame(b"txt", b"state", name.encode(), b"fs") + oncc.frame(b"ISR1")
+
+        def go(name):
+            hold.setdefault(name, threading.Event()).set()
+
+        path, compiler = self.server(compile_pair)
+        compiler.generators.gate = gate
+        history = oncc.History(self.root / "cache/history")
+        history.set_accept(oncc.frame(b"ISR1"))
+        old = [f"old{n:02}" for n in range(12)]
+        for at, name in enumerate(old):
+            self.assertTrue(history.add(request(name)))
+            ident, = (history.root / "i" / sha256(name.encode()).hexdigest()).read_text().split()
+            os.utime(history.root / "p" / ident, ns=(at, at))
+        compiler.ahead(history, 1)  # as serve() has it: one slot fewer than there are
+        ask(path, oncc.PREFETCH + pack("<II", 0, 4) + b"ISR1" + sha256(b"new").digest())
+        self.assertTrue(going.acquire(timeout=10))
+        self.assertEqual(order, old[:1])
+        replies = []
+
+        def app(name):
+            replies.append((name, ask(path, request(name))))
+
+        opened = [threading.Thread(target=app, args=(name,)) for name in ("new0",)]
+        opened[0].start()
+        self.assertTrue(going.acquire(timeout=10), "the app's first request waited for a background compile")
+        self.assertEqual(order, ["old00", "new0"])
+        # both slots are busy; the app asks for more, one of them the background's fifth
+        for name in ("new1", "old04", "new2"):
+            opened.append(threading.Thread(target=app, args=(name,)))
+            opened[-1].start()
+        while gate.live < 3:
+            threading.Event().wait(0.01)
+        go("old00")
+        for _ in range(3):
+            self.assertTrue(going.acquire(timeout=10))
+            go(order[-1])
+        self.assertEqual({*order[2:5]}, {"new1", "old04", "new2"}, order)
+        for name in ("new0", *old):
+            go(name)
+        for t in opened:
+            t.join(20)
+        self.assertEqual({name for name, reply in replies if reply.startswith(b"AGX1")}, {"new0", "new1", "new2", "old04"})
+        for _ in range(1000):
+            if not compiler.running_ahead and len(order) == 15:
+                break
+            threading.Event().wait(0.01)
+        self.assertEqual(sorted(order), sorted([*old, "new0", "new1", "new2"]), "each compiled once")
+        self.assertEqual([name for name in order if name in old and name != "old04"], [name for name in old if name != "old04"])
+
+    def test_import_adds_captures_and_requests(self):
+        captures = self.root / "run/capture"
+        (captures / "failed/boot0").mkdir(parents=True)
+        for d, name in ((captures, "1a"), (captures / "failed", "2b"), (captures / "failed/boot0", "3c")):
+            for suffix, data in ((".txt", b"txt"), (".state", b"state"), ("-vert.metallib", b"vs"),
+                                 ("-frag.metallib", b"fs"), ("-dylib.metallibs", b"dylibs")):
+                (d / (name + suffix)).write_bytes(data)
+        request = oncc.frame(b"txt3", b"state", b"vs", b"") + oncc.frame(b"ISR1")
+        (self.root / "run" / sha256(request).hexdigest()).write_bytes(request)
+        import argparse
+        oncc.import_history(argparse.Namespace(cache=self.root / "cache", accept="ISR1 ISR2",
+                                               roots=[self.root / "run"]))
+        history = oncc.History(self.root / "cache/history")
+        # the request file names the accept record last
+        self.assertEqual(sorted(history.requests(sha256(b"vs").digest())), sorted([
+            oncc.frame(b"txt", b"state", b"vs", b"fs", b"ISR1", b"dylibs"),
+            oncc.frame(b"txt3", b"state", b"vs", b"", b"ISR1")]))
+
+    def test_compare_checks_cached_replies_against_an_aot_byte_for_byte(self):
+        import argparse
+        import contextlib
+        import io
+        aot, chip = self.root / "aot", "g15s"
+        aot.mkdir()
+        cache = oncc.Cache(self.root / "cache", "a" * 16)
+        digests = [sha256(bytes([n])).digest() for n in range(4)]
+        key = lambda d: sha256(b"AGX1" + chip.encode() + d).digest()
+        for d in digests[:3]:  # 0 same, 1 differs, 2 only in the AOT; 3 only in the cache
+            (aot / d.hex()).write_bytes(b"AGX1" + d + b"code")
+        (aot / ".tmp").write_bytes(b"")
+        cache.put(key(digests[0]), b"AGX1" + digests[0] + b"code")
+        cache.put(key(digests[1]), b"AGX1" + digests[1] + b"edoc")
+        cache.put(key(digests[3]), b"AGX1" + digests[3] + b"code")
+        (self.root / "cache/history").mkdir()
+        args = argparse.Namespace(cache=self.root / "cache", chip=chip, aot=aot)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(oncc.compare(args), 1)
+        self.assertIn(f"DIFFERS {digests[1].hex()}", out.getvalue())
+        self.assertIn("1 identical, 1 differ, 1 only in the AOT, 1 only in the cache", out.getvalue())
+        cache.put(key(digests[1]), b"AGX1" + digests[1] + b"code")
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(oncc.compare(args), 0)
+        # the command line reaches it (not the client, which every other first argument is)
+        env = {k: v for k, v in os.environ.items() if k != "ISIM_AGX_SOCKET"}
+        run = subprocess.run([sys.executable, "-B", oncc.__file__, "compare", "--cache", str(self.root / "cache"),
+                              "--chip", chip, str(aot)], capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual((run.returncode, run.stdout.split("\n")[-2]),
+                         (0, "oncc: compare: 2 identical, 0 differ, 1 only in the AOT, 1 only in the cache "
+                             "(not comparable)"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,11 +2,12 @@
 # x86Sim MetalCoverage: build, install and run the suite on a booted device; a crash or hang is charged to the test
 # that was running and the app is relaunched at the next one. -> <out>/results.tsv, <out>/run.log, report.html
 #   tests/metal/coverage/run.sh [--no-build] [--only SUBSTR] [--out DIR]
-# The device is the CLI's (X86SIM_DEVICE / X86SIM_STATE, as `x86sim install`).
+# The device is the CLI's (X86SIM_DEVICE / X86SIM_STATE, as `x86sim install`). X86SIM_CLI: another x86sim CLI to drive
+# (one fixed on a device of another data root: tools/native/x86loop).
 set -uo pipefail
 H=$(cd "$(dirname "$0")" && pwd)
 X86SIM_ROOT=$(cd "$H/../../.." && pwd); . "$X86SIM_ROOT/cli/lib/config.sh"
-X=$X86SIM_ROOT/cli/x86sim
+X=${X86SIM_CLI:-$X86SIM_ROOT/cli/x86sim}
 build=1 only= out=$X86SIM_SCRATCH/mtlcov/run-$(date +%Y%m%d-%H%M%S)
 while [ $# -gt 0 ]; do
 	case $1 in
@@ -19,7 +20,7 @@ done
 APP=$X86SIM_SCRATCH/mtlcov/MetalCoverage.app
 mkdir -p "$out"
 if [ $build = 1 ]; then "$H/build.sh" "$APP" >/dev/null || exit 1; fi
-timeout 300 "$X" install "$APP" 2>&1 | grep -E "\): (ok|failed)" || { echo "install failed" >&2; exit 1; }
+said=$(timeout 400 "$X" install "$APP" 2>&1); echo "$said" | grep -E "\): (ok|failed)" || { echo "install failed: $said" >&2; exit 1; }
 printf "index\ttest\tstatus\tms\tclaimed\tdetail\n" > "$out/results.tsv"
 : > "$out/covers.tsv"
 from=0

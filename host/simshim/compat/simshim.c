@@ -6,6 +6,10 @@
 //   (the "machine" never sleeps). Interposition only reaches callers outside the dyld
 //   shared cache (plugins, daemons' own code), which is where these calls come from.
 #include "simshim_real.h"
+#include "simshim_userapp.h"
+#include "simshim_features.h"
+#include "vkmtl_ibcarry.h"   // host/metalhostd: the imageblock size carried to metalhostd
+#include "simshim_etc.h"
 #include <IOKit/IOKitLib.h>
 #include <TargetConditionals.h>
 #include <Block.h>
@@ -18,6 +22,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach-o/getsect.h>
+#include <mach-o/nlist.h>
 #include <mach/mach.h>
 #include <objc/message.h>
 #include <mach/mach_time.h>
@@ -26,6 +31,7 @@
 #include <pthread.h>
 #include <semaphore.h>
 #include <sqlite3.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -58,7 +64,8 @@ static bool shim_native_arm64(void)
 // shared cache maps its regions (arm64 images their segments) on 16 KiB boundaries, so such a page never leaves a
 // mapping of one protection. The pages stay executable during the write: natively another thread may be running
 // code on them.
-static bool shim_patch_bytes(void* at, const void* bytes, size_t n)
+// (simshim_mesh.m uses it too)
+__attribute__((visibility("hidden"))) bool shim_patch_bytes(void* at, const void* bytes, size_t n)
 {
 	const uintptr_t pg = 16384;
 	uintptr_t lo = (uintptr_t) at & ~(pg - 1), hi = ((uintptr_t) at + n + pg - 1) & ~(pg - 1);
@@ -504,6 +511,66 @@ static uid_t shim_xpc_connection_get_euid(xpc_connection_t c)
 	return u;
 }
 DYLD_INTERPOSE(shim_xpc_connection_get_euid, xpc_connection_get_euid)
+// isim (native, lean): the install name of a loaded image from its own load commands (LC_ID_DYLIB), for the hooks
+// below that look for one library. dladdr() also looks for the closest symbol, a walk of the image's whole symbol
+// table: the add-image callbacks did it for every image of every process, and geteuid() for each call from root until
+// libAccessibility made one. Images without an install name (the executable, bundles) take dyld's path for them
+// (no dladdr either).
+extern const char* dyld_image_path_containing_address(const void* addr) __attribute__((weak_import));
+__attribute__((visibility("hidden"))) const char* shim_image_name(const struct mach_header* mh)
+{
+	if (mh && mh->magic == MH_MAGIC_64) {
+		const struct load_command* lc = (const struct load_command*) ((const struct mach_header_64*) mh + 1);
+		for (uint32_t i = 0; i < mh->ncmds; i++) {
+			if (lc->cmd == LC_ID_DYLIB)
+				return (const char*) lc + ((const struct dylib_command*) lc)->dylib.name.offset;
+			lc = (const struct load_command*) ((const char*) lc + lc->cmdsize);
+		}
+	}
+	return dyld_image_path_containing_address ? dyld_image_path_containing_address(mh) : NULL;
+}
+__attribute__((visibility("hidden"))) bool shim_name_ends(const char* n, const char* suffix)
+{
+	size_t l = n ? strlen(n) : 0, k = strlen(suffix);
+	return l >= k && !strcmp(n + l - k, suffix);
+}
+
+// isim (native, lean): launchd_sim starts each job's xpcproxy_sim with the job's whole environment, so
+// DYLD_INSERT_LIBRARIES put libsimshim and libsimaudio into every xpcproxy_sim, and with them the framework closure
+// libsimshim links (CoreFoundation, IOKit, libobjc: about 470 images, 125 ms for a plain C process on an M3 Pro
+// against 17 ms without the insert). launchd_sim reports a job spawned only when xpcproxy_sim has exec'd it, and
+// RunningBoard starts its next queued launch (widget and poster extensions, apps) only then, so each launch in that
+// serial queue paid for the closure. xpcproxy_sim never reads its own environment: it execs the job with the one
+// launchd_sim sends it, so the job keeps the insert. (tvOS and watchOS headers mark posix_spawnp unavailable;
+// libsystem has it in every simulator runtime.)
+#pragma push_macro("__API_UNAVAILABLE")
+#undef __API_UNAVAILABLE
+#define __API_UNAVAILABLE(...)
+#include <spawn.h>
+#pragma pop_macro("__API_UNAVAILABLE")
+static int shim_posix_spawnp(pid_t* restrict pid, const char* restrict file, const posix_spawn_file_actions_t* fa,
+	const posix_spawnattr_t* restrict attr, char* const argv[restrict], char* const envp[restrict])
+{
+	static const char insert[] = "DYLD_INSERT_LIBRARIES=";
+	if (!envp || !file || !(shim_name_ends(file, "/xpcproxy_sim") || !strcmp(file, "xpcproxy_sim")))
+		return posix_spawnp(pid, file, fa, attr, argv, envp);
+	size_t n = 0;
+	while (envp[n])
+		n++;
+	char** env = malloc((n + 1) * sizeof *env);
+	if (!env)
+		return posix_spawnp(pid, file, fa, attr, argv, envp);
+	size_t k = 0;
+	for (size_t i = 0; i < n; i++)
+		if (strncmp(envp[i], insert, sizeof insert - 1))
+			env[k++] = envp[i];
+	env[k] = NULL;
+	int r = posix_spawnp(pid, file, fa, attr, argv, env);
+	free(env);
+	return r;
+}
+DYLD_INTERPOSE(shim_posix_spawnp, posix_spawnp)
+
 // isim (native arm64): geteuid() as libAccessibility and fileproviderd see it: the Mac user (501), not root. Darling
 // answers 0 for every process. libAccessibility reads its preferences directly unless the caller is root; then it asks
 // the AX server in backboardd over IPC with a timeout. backboardd is "root" too, so it waited on its own server: its
@@ -519,27 +586,28 @@ static uid_t shim_geteuid(void)
 	if (shim_euid_all)
 		return 501;
 	uintptr_t r = (uintptr_t) __builtin_return_address(0);
-	uintptr_t lo = __atomic_load_n(&shim_ax_lo, __ATOMIC_RELAXED);
-	if (lo)
-		return r >= lo && r < __atomic_load_n(&shim_ax_hi, __ATOMIC_RELAXED) ? 501 : u;
-	Dl_info d;
-	if (!dladdr((void*) r, &d) || !d.dli_fname || !d.dli_fbase)
-		return u;
-	size_t n = strlen(d.dli_fname);
-	if (n < 23 || strcmp(d.dli_fname + n - 23, "/libAccessibility.dylib"))
-		return u;
-	unsigned long size = 0;
-	uint8_t* text = getsegmentdata((const struct mach_header_64*) d.dli_fbase, "__TEXT", &size);
-	if (!text)
-		return u;
-	__atomic_store_n(&shim_ax_hi, (uintptr_t) text + size, __ATOMIC_RELAXED);
-	__atomic_store_n(&shim_ax_lo, (uintptr_t) text, __ATOMIC_RELAXED);
-	return 501;
+	uintptr_t lo = __atomic_load_n(&shim_ax_lo, __ATOMIC_ACQUIRE);
+	return lo && r >= lo && r < __atomic_load_n(&shim_ax_hi, __ATOMIC_RELAXED) ? 501 : u;
 }
 DYLD_INTERPOSE(shim_geteuid, geteuid)
+// libAccessibility's text, as dyld loads it (a call from it before that cannot happen)
+static void shim_euid_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) slide;
+	if (__atomic_load_n(&shim_ax_lo, __ATOMIC_RELAXED) || !shim_name_ends(shim_image_name(mh), "/libAccessibility.dylib"))
+		return;
+	unsigned long size = 0;
+	uint8_t* text = getsegmentdata((const struct mach_header_64*) mh, "__TEXT", &size);
+	if (!text)
+		return;
+	__atomic_store_n(&shim_ax_hi, (uintptr_t) text + size, __ATOMIC_RELAXED);
+	__atomic_store_n(&shim_ax_lo, (uintptr_t) text, __ATOMIC_RELEASE);
+}
 __attribute__((constructor)) static void shim_euid_init(void)
 {
 	shim_euid_all = !strcmp(getprogname(), "fileproviderd");
+	if (!shim_euid_all)
+		_dyld_register_func_for_add_image(shim_euid_added);
 }
 extern void container_query_set_uid(void* query, uid_t uid) __attribute__((weak_import));
 static void shim_container_query_set_uid(void* query, uid_t uid)
@@ -825,6 +893,40 @@ static void shim_ifimage_added(const struct mach_header* mh, intptr_t slide)
 __attribute__((constructor)) static void shim_ifimage_init(void)
 {
 	_dyld_register_func_for_add_image(shim_ifimage_added);
+}
+
+// UIScreen.maximumFramesPerSecond at the display's rate. UIKit takes it from the display mode's refresh rate, and an
+// internal display has one fixed mode, whose rate the simulator's QuartzCore gives as 60 whatever rate SimFramebuffer's
+// mode has: on a 120 Hz device CADisplayLink ran at 120 Hz while an app that asks the screen for its rate drew at 60.
+// Answered here from the display's own rate, for the main screen. This is the step behind the public getter, so UIKit's
+// 60 for apps of an old SDK stays, and nothing of CADisplay's changes.
+static long (*shim_maxfps_orig)(id, SEL);
+static long shim_fps_of(double period) { return period > 0.001 && period < 1 ? (long) (1 / period + 0.5) : 0; }   // 0: no rate
+static long shim_maxfps(id self, SEL cmd)
+{
+	Class screen = objc_getClass("UIScreen"), display = objc_getClass("CADisplay");
+	if (display && self == ((id (*)(Class, SEL)) objc_msgSend)(screen, sel_registerName("mainScreen"))) {
+		id d = ((id (*)(Class, SEL)) objc_msgSend)(display, sel_registerName("mainDisplay"));
+		long fps = d ? shim_fps_of(((double (*)(id, SEL)) objc_msgSend)(d, sel_registerName("refreshRate"))) : 0;
+		if (fps)
+			return fps;
+	}
+	return shim_maxfps_orig(self, cmd);
+}
+static void shim_maxfps_added(const struct mach_header* mh, intptr_t slide)
+{
+	if (shim_maxfps_orig)
+		return;
+	Class c = objc_getClass("UIScreen");
+	Method m = c ? class_getInstanceMethod(c, sel_registerName("_maximumFramesPerSecond")) : NULL;
+	if (!m)
+		return;
+	shim_maxfps_orig = (long (*)(id, SEL)) method_getImplementation(m);
+	method_setImplementation(m, (IMP) shim_maxfps);
+}
+__attribute__((constructor)) static void shim_maxfps_init(void)
+{
+	_dyld_register_func_for_add_image(shim_maxfps_added);
 }
 
 // x86Sim: watchOS face snapshots. At every boot ClockFace has nanotimekitd's NTKFaceSnapshotService render the face
@@ -1236,10 +1338,9 @@ static void shim_native_added(const struct mach_header* mh, intptr_t slide)
 	static bool bks_done, rb_done;
 	if (bks_done && rb_done)
 		return;
-	Dl_info info;
-	if (!dladdr(mh, &info) || !info.dli_fname)
+	const char* n = shim_image_name(mh);
+	if (!n)
 		return;
-	const char* n = info.dli_fname;
 	size_t l = strlen(n);
 	const char* bks = "/BackBoardServices.framework/BackBoardServices";
 	const char* rb = "/RenderBox.framework/RenderBox";
@@ -1276,12 +1377,7 @@ static void shim_mtlc_added(const struct mach_header* mh, intptr_t slide)
 	static bool done;
 	if (done)
 		return;
-	Dl_info info;
-	if (!dladdr(mh, &info) || !info.dli_fname)
-		return;
-	const char* suffix = "/MTLCompiler.framework/MTLCompiler";
-	size_t nl = strlen(info.dli_fname), sl = strlen(suffix);
-	if (nl < sl || strcmp(info.dli_fname + nl - sl, suffix))
+	if (!shim_name_ends(shim_image_name(mh), "/MTLCompiler.framework/MTLCompiler"))
 		return;
 	done = true;
 	unsigned long size = 0;
@@ -1320,9 +1416,256 @@ __attribute__((constructor)) static void shim_mtlc_setup(void)
 	_dyld_register_func_for_add_image(shim_mtlc_added);
 }
 
-// x86Sim: Metal pipelines the compiler refuses, in any process: one line each on stderr (the app's console:
-// `x86sim launch --console`, `x86sim logs`), with the functions and the compiler's message. Most apps drop such an error
-// without a word and draw nothing, as Duolingo's Rive views did on device-built shaders; first 30 per process.
+// x86Sim: a tier 2 device's argument buffer limits in the simulator's compiler. The simulator runtime's own
+// check of a function's resources, in that compiler, caps the samplers and textures a function reaches through
+// its argument buffers at 16 and 31, tier 1's limits on Apple2-3: Apple's simulator is tier 1. Those two totals count
+// argument buffer members only; a directly bound texture or sampler gets its index check
+// alone (texture 30, sampler 15), which stays, as do the buffer total (direct and argument buffer buffers together), the
+// constant buffer, interpolant and nested argument buffer checks. x86Sim is tier 2 from Apple6 (docs/METAL.md "GPU
+// families and limits"), and its stand-ins read argument buffers through resource IDs, so the two caps become a tier 2
+// device's, from Apple's Metal feature set tables ("Maximum number of samplers / textures you can access, per stage, from
+// an argument buffer"): samplers 996 (Apple7 and Apple8, the plain profile's M1; Apple9 and later have 500 K, so native
+// profiles get the lower one), textures 983,040 (Apple6 and later: 1M; the largest bound at or below it that the check's
+// compare and message instructions hold). A check compares its count with the limit and, past it, prints its own message; the patch
+// raises the limit. Both must be found exactly once, each followed by its message, or neither is patched and a line says so
+// (shim_abl_say). (Godot 4.7's 3D scene pipelines reach 18 samplers: "only 16 sampelrs are supported in the simulator but 18 were used".)
+#include "simshim_a64.h"
+static uint32_t* shim_abl_find(uint32_t* text, unsigned long n, const uint32_t* want, const char* msg, int* hits)
+{
+	uint32_t* hit = NULL;
+	*hits = 0;
+	for (unsigned long i = 0; text && i + 7 <= n; i++) {
+		if (memcmp(&text[i], want, 5 * sizeof(uint32_t)) != 0)
+			continue;
+		uint32_t adrp = text[i + 5], add = text[i + 6];
+		// adrp xN, page; add xN, xN, #off (64-bit, unshifted)
+		if ((adrp & 0x9f000000u) != 0x90000000u || (add & 0xffc00000u) != 0x91000000u || (adrp & 31) != (add & 31) ||
+			(adrp & 31) != ((add >> 5) & 31))
+			continue;
+		uint64_t imm21 = ((uint64_t) ((adrp >> 5) & 0x7ffff) << 2) | ((adrp >> 29) & 3);
+		int64_t page = (int64_t) (imm21 << 43) >> 31;   // sign-extended, times 4096
+		uintptr_t at = ((uintptr_t) &text[i + 5] & ~(uintptr_t) 0xfff) + (uintptr_t) page + ((add >> 10) & 0xfff);
+		if (strcmp((const char*) at, msg) != 0)
+			continue;
+		hit = &text[i];
+		(*hits)++;
+	}
+	return hit;
+}
+// Each outcome is one line on stderr and, since no boot row sees MTLCompilerService's stderr, one line appended to the
+// boot rows' hook log (SIMULATOR_ISIM_HOOKLOG, shim_hooks_report's file) naming the process: "simshim: ablimits patch
+// applied: ..." or "simshim: ablimits patch not applied: ...". mtlprobe argbuf fails on a "not applied" line there.
+static void shim_abl_say(const char* fmt, ...)
+{
+	char what[256];
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(what, sizeof what, fmt, ap);
+	va_end(ap);
+	fprintf(stderr, "simshim: %s\n", what);
+	const char* path = getenv("SIMULATOR_ISIM_HOOKLOG");
+	if (!path || !*path)
+		return;
+	char exe[1024] = "";
+	uint32_t n = sizeof exe;
+	bool got = _NSGetExecutablePath(exe, &n) == 0;
+	char line[1400];
+	int len = snprintf(line, sizeof line, "simshim: %s pid=%d exe=%s\n", what, (int) getpid(), got ? exe : "?");
+	if (len <= 0)
+		return;
+	if ((size_t) len >= sizeof line) {
+		len = sizeof line - 1;
+		line[len - 1] = '\n';
+	}
+	int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	ssize_t w = write(fd, line, (size_t) len);
+	(void) w;
+	close(fd);
+}
+static void shim_abl_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) slide;
+	static bool done;
+	if (done)
+		return;
+	if (!shim_name_ends(shim_image_name(mh), "/MTLCompiler.framework/MTLCompiler"))
+		return;
+	done = true;
+	unsigned long size = 0;
+	uint32_t* text = (uint32_t*) getsectiondata((const struct mach_header_64*) mh, "__TEXT", "__text", &size);
+	// the sampler check: its count, the first count refused, the way past the message, the message's limit and count
+	static const uint32_t smp[5] = { A64_LOAD_X_SP(9, 0x40), A64_COMPARE_W(9, 17), A64_BRANCH_IF(A64_LO, 0x24), A64_SET_W(8, 16), A64_STORE_PAIR_SP(8, 9, 0) };
+	// the texture check, the same way
+	static const uint32_t tex[5] = { A64_LOAD_W_SP(8, 0x3c), A64_COMPARE_W(8, 32), A64_BRANCH_IF(A64_LO, 0x24), A64_SET_W(8, 31), A64_STORE_PAIR_SP(8, 8, 0) };
+	int ns = 0, nt = 0;
+	uint32_t* s = shim_abl_find(text, size / 4, smp, "only %u sampelrs are supported in the simulator but %u were used", &ns);
+	uint32_t* t = shim_abl_find(text, size / 4, tex, "only %u textures are supported in the simulator but %u were used", &nt);
+	if (ns != 1 || nt != 1) {
+		shim_abl_say("ablimits patch not applied: pattern not found (sampler check %d matches, texture check %d)", ns, nt);
+		return;
+	}
+	// samplers: past the message up to 996
+	static const uint32_t sfix[3] = { A64_COMPARE_W(9, 996), A64_BRANCH_IF(A64_LS, 0x24), A64_SET_W(8, 996) };
+	// textures: up to 983,040, which is 0xf0 times 4096 and 15 times 65536
+	static const uint32_t tfix[3] = { A64_COMPARE_W_4K(8, 0xf0), A64_BRANCH_IF(A64_LS, 0x24), A64_SET_W_HIGH(8, 15) };
+	if (!shim_patch_bytes(s + 1, sfix, sizeof sfix) || !shim_patch_bytes(t + 1, tfix, sizeof tfix)) {
+		shim_abl_say("ablimits patch not applied: mprotect %d", errno);
+		return;
+	}
+	// as for the framebuffer fetch patch: the translator drops an AOT block only by its first instruction
+	uint32_t* lo = s < t ? s : t;
+	uint32_t* hi = (s < t ? t : s) + 4;
+	size_t back = (size_t) ((uintptr_t) lo - (uintptr_t) text);
+	if (back > 4096)
+		back = 4096;
+	sys_icache_invalidate((char*) lo - back, back + (size_t) ((char*) hi - (char*) lo));
+	shim_abl_say("ablimits patch applied: MTLCompiler takes a tier 2 device's argument buffer limits (samplers 996, textures "
+		"983040)");
+}
+__attribute__((constructor)) static void shim_abl_setup(void)
+{
+	_dyld_register_func_for_add_image(shim_abl_added);
+}
+
+// x86Sim: surfaces backboardd renders on request come back in the device's colour space. CA's surface renders
+// (the render server's: the scene snapshots FrontBoardServices takes with CARenderServerCreateSnapshots for
+// PosterBoard's saved Home and Lock Screen wallpaper images and the app switcher, CARenderServerRenderDisplay's
+// screenshots) are read as the display's colour space: CA stamps every surface it makes sRGB primaries and transfer
+// and UIKit makes such an untagged surface's image DeviceRGB, which ImageIO's ATX writer saves as
+// Display P3 (our iPhones' panel: UIScreen, FrontBoard and CA's display all say P3). On a device the render context has
+// the panel's colour space. Here the simulator's display manages no colour,
+// so the render context keeps the sRGB it was made with: snapshots came back as sRGB numbers read as
+// Display P3, a shift between a saved image and the live scene it stands for (Mercury's Home wallpaper: live
+// 167.5/135.0/100.2, its saved image's warm glow 173.6/133.2/94.0). Such a render is now done in Display P3,
+// so CA's colour matching converts tagged content (layers with a colour space, images, colours) into the space the
+// surface is read in, and the context gets back its own colour space once the surface is rendered. The display itself
+// (render_display: the live frames, shown on an sRGB host) renders as before. Only backboardd (the render server) is
+// patched, through its server's vtable; the functions are found by their symbols, and a QuartzCore without one of them
+// is left as it is and names it.
+static void* (*shim_sg_getcs)(int);                 // CAGetColorSpace
+static void (*shim_sg_setcs)(void* ctx, void* cs);  // sets a render context's colour space
+static void* (*shim_sg_renderer)(void* server);     // the server's renderer
+static uintptr_t (*shim_sg_orig)(void*, void*, void*, const void*, uintptr_t, uintptr_t);  // QuartzCore's own surface render
+static int shim_sg_renders;
+#define SHIM_SG_DISPLAY_P3 6      // CAGetColorSpace's Display P3
+#define SHIM_SG_SRGB 36           // and sRGB, the context's own
+#define SHIM_SG_CTX_CS 0x258      // the render context's colour space
+#define SHIM_SG_SURF_FOURCC 0x40  // the surface's pixel format
+static uintptr_t shim_sg_render_surface(void* server, void* update, void* surface, const void* bounds, uintptr_t clear, uintptr_t flags)
+{
+	// the renderer leads to its render context; only a context in its own sRGB is switched (anything else is left to CA)
+	void* r = surface ? shim_sg_renderer(server) : NULL;
+	void* ctx = r ? *(void**) r : NULL;
+	void* prev = ctx ? *(void**) ((char*) ctx + SHIM_SG_CTX_CS) : NULL;
+	if (!prev || prev != shim_sg_getcs(SHIM_SG_SRGB))
+		return shim_sg_orig(server, update, surface, bounds, clear, flags);
+	CFRetain(prev);
+	shim_sg_setcs(ctx, shim_sg_getcs(SHIM_SG_DISPLAY_P3));
+	uintptr_t ret = shim_sg_orig(server, update, surface, bounds, clear, flags);
+	// render_surface returns on every path (QuartzCore throws no C++ exceptions, and its few Objective-C throws are
+	// frame-rate setters), so this puts the context's colour space back after every render
+	shim_sg_setcs(ctx, prev);
+	CFRelease(prev);
+	if (__atomic_fetch_add(&shim_sg_renders, 1, __ATOMIC_RELAXED) == 0) {
+		uint32_t f = *(const uint32_t*) ((const char*) surface + SHIM_SG_SURF_FOURCC);
+		fprintf(stderr, "simshim: wide-gamut snapshots: first surface render ('%c%c%c%c') in Display P3\n",
+		        (int) (f >> 24 & 0xff), (int) (f >> 16 & 0xff), (int) (f >> 8 & 0xff), (int) (f & 0xff));
+	}
+	return ret;
+}
+// Looks up names in a loaded image's own symbol table (its LC_SYMTAB in __LINKEDIT, which the simulator runtime's dyld
+// cache keeps with each image's local symbols too): out[k] is names[k]'s address, NULL if the image has none
+static void shim_image_symbols(const struct mach_header* mh, intptr_t slide, const char* const* names, void** out, size_t n)
+{
+	memset(out, 0, n * sizeof *out);
+	const struct mach_header_64* h = (const struct mach_header_64*) mh;
+	const struct load_command* lc = (const struct load_command*) (h + 1);
+	const struct segment_command_64* le = NULL;
+	const struct symtab_command* st = NULL;
+	for (uint32_t i = 0; i < h->ncmds; i++, lc = (const struct load_command*) ((const char*) lc + lc->cmdsize)) {
+		if (lc->cmd == LC_SEGMENT_64 && !strcmp(((const struct segment_command_64*) lc)->segname, "__LINKEDIT"))
+			le = (const struct segment_command_64*) lc;
+		else if (lc->cmd == LC_SYMTAB)
+			st = (const struct symtab_command*) lc;
+	}
+	if (!le || !st)
+		return;
+	uintptr_t base = (uintptr_t) slide + le->vmaddr - le->fileoff;
+	const struct nlist_64* sym = (const struct nlist_64*) (base + st->symoff);
+	const char* str = (const char*) (base + st->stroff);
+	for (uint32_t i = 0; i < st->nsyms; i++) {
+		if ((sym[i].n_type & N_STAB) || (sym[i].n_type & N_TYPE) != N_SECT || sym[i].n_un.n_strx >= st->strsize)
+			continue;
+		const char* s = str + sym[i].n_un.n_strx;
+		for (size_t k = 0; k < n; k++)
+			if (!out[k] && !strcmp(s, names[k]))
+				out[k] = (void*) (uintptr_t) (sym[i].n_value + (uint64_t) slide);
+	}
+}
+static void shim_sg_added(const struct mach_header* mh, intptr_t slide)
+{
+	static bool done;
+	if (done || !shim_name_ends(shim_image_name(mh), "/QuartzCore.framework/QuartzCore"))
+		return;
+	done = true;
+	enum { GETCS, SETCS, RENDER_SURFACE, RENDERER, VTABLE, NSYM };
+	static const char* const names[NSYM] = {
+		"_CAGetColorSpace",
+		"__ZN2CA3OGL7Context14set_colorspaceEP12CGColorSpace",
+		"__ZN2CA12WindowServer9SimServer14render_surfaceEPNS_6Render6UpdateEPNS0_7SurfaceERKNS_6BoundsEbj",
+		"__ZN2CA12WindowServer9SimServer8rendererEv",
+		"__ZTVN2CA12WindowServer9SimServerE",
+	};
+	void* sym[NSYM];
+	shim_image_symbols(mh, slide, names, sym, NSYM);
+	for (int k = 0; k < NSYM; k++)
+		if (!sym[k]) {
+			fprintf(stderr, "simshim: wide-gamut snapshots: QuartzCore has no %s; not patched\n", names[k]);
+			return;
+		}
+	// render_surface's one entry in SimServer's vtable (from its address point, after the offset to top and the type
+	// info), which also has renderer(); the vtable lies in __DATA_CONST,__const
+	unsigned long csize = 0;
+	uintptr_t* cdata = (uintptr_t*) getsectiondata((const struct mach_header_64*) mh, "__DATA_CONST", "__const", &csize);
+	uintptr_t* vt = (uintptr_t*) sym[VTABLE] + 2;
+	uintptr_t* slot = NULL;
+	int slots = 0, renderers = 0;
+	for (uintptr_t* e = vt; cdata && e >= cdata && e < cdata + csize / sizeof *cdata && e < vt + 512; e++) {
+		if (*e == (uintptr_t) sym[RENDER_SURFACE]) {
+			slot = e;
+			slots++;
+		}
+		renderers += *e == (uintptr_t) sym[RENDERER];
+	}
+	if (slots != 1 || renderers != 1) {
+		fprintf(stderr, "simshim: wide-gamut snapshots: SimServer's vtable has render_surface %d times, renderer %d; not patched\n", slots, renderers);
+		return;
+	}
+	shim_sg_getcs = (void* (*)(int)) sym[GETCS];
+	shim_sg_setcs = (void (*)(void*, void*)) sym[SETCS];
+	shim_sg_renderer = (void* (*)(void*)) sym[RENDERER];
+	shim_sg_orig = (uintptr_t (*)(void*, void*, void*, const void*, uintptr_t, uintptr_t)) sym[RENDER_SURFACE];
+	const uintptr_t pg = 16384, lo = (uintptr_t) slot & ~(pg - 1);
+	if (mprotect((void*) lo, pg, PROT_READ | PROT_WRITE) != 0) {
+		fprintf(stderr, "simshim: wide-gamut snapshots: mprotect %d; not patched\n", errno);
+		return;
+	}
+	__atomic_store_n(slot, (uintptr_t) shim_sg_render_surface, __ATOMIC_RELEASE);
+	mprotect((void*) lo, pg, PROT_READ);
+	fprintf(stderr, "simshim: wide-gamut snapshots render in Display P3\n");
+}
+__attribute__((constructor)) static void shim_sg_setup(void)
+{
+	if (!strcmp(getprogname(), "backboardd"))
+		_dyld_register_func_for_add_image(shim_sg_added);
+}
+
+// x86Sim: Metal pipelines and libraries from source the compiler refuses, in any process: one line each on stderr (the
+// app's console: `x86sim launch --console`, `x86sim logs`), with the functions and the compiler's message. Most apps
+// drop such an error without a word and draw nothing, as Duolingo's Rive views did on device-built shaders; first 30
+// per process.
 // X86SIM_METAL_ERRLOG=0: off.
 static int shim_mtlerr_n;
 static const char* shim_objc_str(id o)
@@ -1403,6 +1746,65 @@ static id shim_cpso(id self, SEL sel, id desc, unsigned long opt, id* refl, id* 
 		shim_mtlerr_say("compute", desc, false, err ? *err : e);
 	return r;
 }
+// Libraries from source the compiler refuses: its error lines (not its warnings), first 3, with the source's length.
+// Apps often drop that NSError too (Godot 4.7's lazy shader libraries on iOS do), and Metal's own line ("Compiler
+// failed to build request") names no reason. The completion handler form is wrapped only when the app calls it: the
+// synchronous one may run through it (shim_libsrc_key), and a refusal is said once.
+static pthread_key_t shim_libsrc_key;
+static void shim_libsrc_say(id src, id err)
+{
+	if (!err || __atomic_fetch_add(&shim_mtlerr_n, 1, __ATOMIC_RELAXED) >= 30)
+		return;
+	const char* msg = shim_objc_str(((id (*)(id, SEL)) objc_msgSend)(err, sel_registerName("localizedDescription")));
+	unsigned long n = src ? ((unsigned long (*)(id, SEL)) objc_msgSend)(src, sel_registerName("length")) : 0;
+	long code = ((long (*)(id, SEL)) objc_msgSend)(err, sel_registerName("code"));
+	int shown = 0;
+	for (const char* l = msg; l && *l && shown < 3;) {
+		const char* e = strchr(l, '\n');
+		size_t len = e ? (size_t) (e - l) : strlen(l);
+		if (memmem(l, len, ": error: ", 9)) {
+			fprintf(stderr, "simshim: Metal library from source refused (%lu characters, code %ld): %.*s\n", n, code,
+				(int) (len > 400 ? 400 : len), l);
+			shown++;
+		}
+		l = e ? e + 1 : NULL;
+	}
+	if (!shown) {
+		size_t len = msg ? strcspn(msg, "\n") : 0;
+		fprintf(stderr, "simshim: Metal library from source refused (%lu characters, code %ld): %.*s\n", n, code,
+			(int) (len > 400 ? 400 : len), msg ? msg : "?");
+	}
+}
+static id (*shim_libsrc_orig)(id, SEL, id, id, id*);
+static id shim_libsrc(id self, SEL sel, id src, id opts, id* err)
+{
+	id e = nil;
+	void* was = pthread_getspecific(shim_libsrc_key);
+	pthread_setspecific(shim_libsrc_key, (void*) 1);
+	id r = shim_libsrc_orig(self, sel, src, opts, err ? err : &e);
+	pthread_setspecific(shim_libsrc_key, was);
+	if (!r)
+		shim_libsrc_say(src, err ? *err : e);
+	return r;
+}
+static void (*shim_libsrca_orig)(id, SEL, id, id, void (^)(id, id));
+static void shim_libsrca(id self, SEL sel, id src, id opts, void (^h)(id, id))
+{
+	if (pthread_getspecific(shim_libsrc_key)) {
+		shim_libsrca_orig(self, sel, src, opts, h);
+		return;
+	}
+	if (src)
+		CFRetain((CFTypeRef) src);
+	shim_libsrca_orig(self, sel, src, opts, ^(id lib, id err) {
+		if (!lib)
+			shim_libsrc_say(src, err);
+		if (src)
+			CFRelease((CFTypeRef) src);
+		if (h)
+			h(lib, err);
+	});
+}
 static bool shim_mtlerr_on, shim_mtlerr_done;
 static void shim_mtlerr_added(const struct mach_header* mh, intptr_t slide)
 {
@@ -1416,6 +1818,8 @@ static void shim_mtlerr_added(const struct mach_header* mh, intptr_t slide)
 		{"newRenderPipelineStateWithDescriptor:completionHandler:", (IMP) shim_rpsa, (void**) &shim_rpsa_orig},
 		{"newRenderPipelineStateWithDescriptor:options:completionHandler:", (IMP) shim_rpsoa, (void**) &shim_rpsoa_orig},
 		{"newComputePipelineStateWithDescriptor:options:reflection:error:", (IMP) shim_cpso, (void**) &shim_cpso_orig},
+		{"newLibraryWithSource:options:error:", (IMP) shim_libsrc, (void**) &shim_libsrc_orig},
+		{"newLibraryWithSource:options:completionHandler:", (IMP) shim_libsrca, (void**) &shim_libsrca_orig},
 	};
 	for (size_t i = 0; i < sizeof h / sizeof h[0]; i++) {
 		Method m = class_getInstanceMethod(d, sel_registerName(h[i].sel));
@@ -1430,8 +1834,1134 @@ __attribute__((constructor)) static void shim_mtlerr_setup(void)
 	const char* e = getenv("X86SIM_METAL_ERRLOG");
 	if (e && strcmp(e, "0") == 0)
 		return;
+	if (pthread_key_create(&shim_libsrc_key, NULL) != 0)
+		return;
 	shim_mtlerr_on = true;
 	_dyld_register_func_for_add_image(shim_mtlerr_added);
+}
+
+// x86Sim: the GPU families and limits an app sees are the host's (docs/METAL.md "GPU families and limits").
+// MTLSimDriver's -[MTLSimDevice featureProfile] always answers 1 in the iOS 27.3 runtime, so every
+// app saw Apple1, Apple2 and Common1 only, whatever GPU metalhostd serves: Godot refused to start ("does not support
+// image cube arrays"). The connect reply's hostFeatureProfile (metalhostd: 10 or 12 on the native AGX path, else
+// 10001; X86SIM_METAL_PROFILE) is kept: createNewConnection stores it in the ivar _hostFeatureProfile
+// (-simulatorHostFeatureProfile, which MTLSimDriver reads only for its "connection lost" message) inside
+// -[MTLSimDevice init]. Metal's MTLAddDevice then runs -initLimits and the feature queries' set-up on the new device;
+// -initGPUFamilySupport fills the family list -[_MTLDevice supportsFamily:] searches, once, from
+// getSupportedFamilies([self featureProfile]), and -initLimits reads the profile too. So featureProfile answers the
+// host's profile here, and Metal's own tables answer families, limits and feature queries as on a real device with
+// that profile (10: Apple1-9, Metal3, Common1-3; 12: with Apple10). A Mac profile (10000 and up; 10001: Mac1, Mac2,
+// Common1-3) is answered only inside -initGPUFamilySupport: the iOS runtime's Metal has no limits for one
+// (-[_MTLDevice initLimits] asserts "_limits.maxColorAttachments > 0" on 10001), so limits and every other lookup
+// keep the driver's own profile 1 there, as before. Mac lists lack Apple families, so -supportsFamily: adds back
+// profile 1's Apple1-2, through Apple7 (M1) for the plain 10001 path, and Metal3 there too: Metal 3 is every Apple7
+// GPU's and every Apple silicon Mac's (Metal feature set tables), and Metal's list for 10001 has no Metal3 (Mac1,
+// Mac2, Common1-3). In iOS 27.3 -supportsFeatureSet: goes through the device's own answer for the set and
+// MTLGetGPUFamilyFromFeatureSet to -supportsFamily: (Flutter checks iOS_GPUFamily1_v3, which maps to Apple1). Leave
+// Metal's vector alone and let Metal answer both APIs. Besides:
+// - argument buffers are tier 2 when the families have Apple6 (A13 and later are; profiles 10, 12 and 10001), as on a
+//   real device. MTLSimDevice inherits _MTLDevice's -indirectArgumentBufferCapabilities (0; tier 2 needs its three
+//   low bits), so that answers 7 there: -initLimits sizes the argument buffer limits from the tier before
+//   the feature queries are set up, so the family list is filled first (-initGPUFamilySupport fills it once). A tier 2 app
+//   writes resource IDs into its argument buffers itself (Godot's Metal driver drops its argument encoders with
+//   Metal3 and tier 2; with tier 1 it binds every texture and sampler directly, and its 3D scene shaders then name
+//   samplers past 15, which the compiler refuses: "'sampler' attribute parameter is out of bounds"), and Apple's
+//   client has none: -[MTLSimTexture gpuResourceID] always answers 0 and MTLSimSamplerState has
+//   no -gpuResourceID. Both answer their -uniqueIdentifier here (shim_rid_install), which MTLSimDriver asks of the
+//   host once per object and keeps (an operation with reply, _MTLDeserializer
+//   uniqueIdentifier:serializedDataSize:allocator:, which answers the host object's -uniqueIdentifier), and
+//   metalhostd's textures and sampler states answer their gpuResourceID there: the ID mtlvk replied when it made
+//   them, which its shaders (translated, and Apple-compiled on the native AGX path) read. Where the driver's classes
+//   are not the ones this was written for, argument buffers stay tier 1. A tier 1 process (a system process, profile 1)
+//   keeps MTLSim's resource IDs (0 for a texture): its argument buffers resolve none. Real IDs and tier 2 go together,
+//   as on a real device: a user app gets both (its Metal 4 argument tables name the same IDs), no other process either.
+// - -[MTLSimDevice init] seeds maxThreadsPerThreadgroup 512x512x512 and maxThreadgroupMemoryLength from its own
+//   table of iOS profiles (16 KiB for 0, 1 and 4; 64 KiB for 5-13; 0 for any other, as Apple's client is always 1),
+//   then lowers both to the host's (the compute-info reply, deserializer version 4 and up). Just before that request
+//   the seeds become a real device's: 1024 threads per dimension for profiles 5-13 (Apple4 and up) and Mac profiles,
+//   and 64 KiB for a profile the table leaves at 0 and for a Mac profile (the table sees 1 there: 16 KiB). The
+//   host's limits then stand: 1024x1024x64 and 32 KiB.
+// X86SIM_METAL_FAMILIES=0: Apple's client (profile 1); =log: one line per device with what it reports.
+static int shim_fam_mode = 1;   // 0 off, 1 on, 2 log
+static bool shim_fam_user;   // a user-installed app: the host's profile (shim_user_app); else 1
+static bool shim_fam_ready;   // shim_fam_setup has read the environment
+static bool shim_fam_done;
+static ptrdiff_t shim_fam_off_prof, shim_fam_off_tg, shim_fam_off_mem;
+// Whether this process's textures answer a nonzero gpuResourceID: only where something here resolves one. The one test
+// for every path: shim_rid_install's real IDs (and with them tier 2), and simshim_mtl4.m hk_tex_rid's fallback where
+// that hook is not in. A user app (the host's profile) resolves them: its tier 2 argument buffers carry them to the GPU,
+// its Metal 4 argument tables name textures by them, and the client's replay resolves those through its registry.
+// Apple's client processes (SpringBoard, backboardd and the
+// rest: profile 1, argument buffers tier 1, no Metal 4 family) keep MTLSimDriver's 0 (-[MTLSimTexture gpuResourceID]
+// answers 0), as they had before Metal 4 was installed in every process after Metal's dlopen of MTLSimDriver:
+// with a nonzero ID, Home drew app icons without their foreground layers.
+__attribute__((visibility("hidden"))) bool shim_names_texture_ids(void)
+{
+	return shim_fam_mode != 0 && shim_fam_user;
+}
+static pthread_key_t shim_fam_key;   // the MTLSimDevice whose -init runs on this thread
+static pthread_key_t shim_fam_fkey;  // the MTLSimDevice whose -initGPUFamilySupport runs on this thread
+static SEL shim_fam_sel_fam, shim_fam_sel_initfam;
+// The profile this process answers: the connect reply's hostFeatureProfile in a user-installed app, 1 in every other
+// process (Apple1 and Apple2: no family with imageblocks, so system UI keeps CoreAnimation off its imageblock and
+// compute paths whatever GPU metalhostd serves; mtlvk's hello_profile). 0 (no reply yet) and 1 pass as they are.
+static uint64_t shim_fam_profile_of(id dev)
+{
+	return shim_process_profile(*(const uint64_t*) ((const char*) dev + shim_fam_off_prof), shim_fam_user);
+}
+static bool shim_fam_mac(uint64_t p)
+{
+	return p >= 10000;
+}
+
+// x86Sim: Core Animation's block-write textures. CA's variable blur makes its mip surfaces ShaderRead | RenderTarget |
+// BlockWritesOnly (0x10005: QuartzCore adds the private bit 0x10000 for a surface kernels write only with imageblock
+// block-slice stores, a texture2d::write of an imageblock slice), and its kernels write them only that way. Apple's
+// MetalSerializer encodes a descriptor's usage as one byte (in the iOS 27.3
+// runtime), so the bit never reaches the host: there the texture is ShaderRead | RenderTarget,
+// one no kernel may write, and every command buffer with the blur is refused. A native AGX profile (the host's: not 1,
+// not a Mac profile; Core Animation takes its imageblock paths there only) has each MTLSerializer method that encodes
+// a texture descriptor take a copy whose usage carries the bit as ShaderWrite, the usage a block-slice store needs on
+// the host (metal2vulkan takes BlockWritesOnly as ShaderWrite too), so the texture is made writable as any a kernel
+// writes. The app's own descriptor and every other texture are untouched.
+// Each method takes the descriptor first and, after it, at most five integer or pointer arguments, and returns an
+// object or a 16-byte MTLSizeAndAlign: one wrapper forwards x0-x7 and returns x0-x1 for all of them (arm64), and a
+// method whose encoding differs is left alone, with a line.
+enum { SHIM_BW_SHADER_WRITE = 0x2, SHIM_BW_BLOCK_WRITES_ONLY = 0x10000 };
+typedef struct {
+	uint64_t x0, x1;
+} shim_bw_ret;
+typedef shim_bw_ret (*shim_bw_fn)(id, SEL, id, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+static const char* const shim_bw_names[] = {
+	"newTextureWithDescriptor:",
+	"newTextureWithDescriptor:allocator:",
+	"newTextureWithDescriptor:heap:offset:useOffset:allocator:",
+	"newSharedTextureWithDescriptor:allocator:",
+	"newIOSurfaceTextureWithDescriptor:plane:allocator:",
+	"heapTextureSizeAndAlignWithDescriptor:allocator:",
+};
+#define SHIM_BW_N (sizeof(shim_bw_names) / sizeof(shim_bw_names[0]))
+static SEL shim_bw_sel[SHIM_BW_N];
+static shim_bw_fn shim_bw_orig[SHIM_BW_N];
+static SEL shim_bw_sel_usage, shim_bw_sel_setusage, shim_bw_sel_copy, shim_bw_sel_release;
+static bool shim_bw_native;   // a device was made with a native AGX profile
+static shim_bw_ret shim_bw(id self, SEL sel, id d, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	shim_bw_fn orig = NULL;
+	for (size_t i = 0; i < SHIM_BW_N && !orig; i++)
+		if (shim_bw_sel[i] == sel)
+			orig = shim_bw_orig[i];
+	uint64_t usage = d && __atomic_load_n(&shim_bw_native, __ATOMIC_RELAXED)
+		? ((uint64_t (*)(id, SEL)) objc_msgSend)(d, shim_bw_sel_usage) : 0;
+	id c = (usage & (SHIM_BW_BLOCK_WRITES_ONLY | SHIM_BW_SHADER_WRITE)) == SHIM_BW_BLOCK_WRITES_ONLY
+		? ((id (*)(id, SEL)) objc_msgSend)(d, shim_bw_sel_copy) : NULL;
+	if (!c)
+		return orig(self, sel, d, a3, a4, a5, a6, a7);
+	((void (*)(id, SEL, uint64_t)) objc_msgSend)(c, shim_bw_sel_setusage, usage | SHIM_BW_SHADER_WRITE);
+	shim_bw_ret r = orig(self, sel, c, a3, a4, a5, a6, a7);
+	((void (*)(id, SEL)) objc_msgSend)(c, shim_bw_sel_release);
+	return r;
+}
+// An argument the wrapper forwards in an x register: an integer, a pointer, an object, a selector or a class.
+static bool shim_bw_int(const char* t)
+{
+	while (*t && strchr("rnNoORV", *t))   // type qualifiers
+		t++;
+	return *t && (strchr("@#:*^cCsSiIlLqQB", *t) != NULL);
+}
+static bool shim_bw_types(Method m)
+{
+	unsigned n = method_getNumberOfArguments(m);
+	if (n < 3 || n > 8)
+		return false;
+	bool ok = true;
+	for (unsigned i = 2; i < n && ok; i++) {
+		char* t = method_copyArgumentType(m, i);
+		ok = t && (i == 2 ? t[0] == '@' : shim_bw_int(t));
+		free(t);
+	}
+	char* r = method_copyReturnType(m);
+	const char* eq = r && r[0] == '{' ? strchr(r, '=') : NULL;
+	ok = ok && r && (r[0] == '@' || (eq && strcmp(eq, "=QQ}") == 0));
+	free(r);
+	return ok;
+}
+static void shim_bw_install(Class s)
+{
+	shim_bw_sel_usage = sel_registerName("usage");
+	shim_bw_sel_setusage = sel_registerName("setUsage:");
+	shim_bw_sel_copy = sel_registerName("copy");
+	shim_bw_sel_release = sel_registerName("release");
+	for (size_t i = 0; i < SHIM_BW_N; i++) {
+		SEL sel = sel_registerName(shim_bw_names[i]);
+		Method m = class_getInstanceMethod(s, sel);
+		if (!m || !shim_bw_types(m)) {
+			fprintf(stderr, "simshim: MTLSerializer -%s is not the one block-write textures were written for: its "
+				"textures keep the low byte of their usage\n", shim_bw_names[i]);
+			continue;
+		}
+		// the original first: once the wrapper is visible another thread may call it
+		shim_bw_sel[i] = sel;
+		shim_bw_orig[i] = (shim_bw_fn) method_getImplementation(m);
+		if (!class_addMethod(s, sel, (IMP) shim_bw, method_getTypeEncoding(m)))
+			method_setImplementation(m, (IMP) shim_bw);
+	}
+}
+// x86Sim: a compute encoder's imageblock size. The simulator's command serializer drops setImageblockWidth:height:
+// (its compute encoder's implementation encodes nothing, and the host's compute decoder has no command for it), so on
+// the host every dispatch ran its kernel's imageblock 1 by 1, the size Metal gives an encoder that never sets one: Core
+// Animation's blur and glass kernels, which set 16 by 32 and 32 by 32 and store imageblock slices, were refused on
+// native AGX. The size goes to metalhostd as setThreadgroupMemoryLength:atIndex: at index 31 with a tagged length
+// (vkmtl_ibcarry.h); an app's own call at index 31 goes with the tag cleared, so metalhostd never takes it for a size
+// (mtlvk refuses the index by name). The Metal 4 encoder (simshim_mtl4.m) sets sizes on a serializer compute encoder,
+// so it takes this path too.
+typedef void (*shim_ib_tgmem_fn)(id, SEL, unsigned long, unsigned long);
+static shim_ib_tgmem_fn shim_ib_tgmem;
+static SEL shim_ib_sel_tgmem;
+static void shim_ib_set(id self, SEL sel, unsigned long w, unsigned long h)
+{
+	(void) sel;
+	shim_ib_tgmem(self, shim_ib_sel_tgmem, (unsigned long) vkmtl_ib_encode(w, h), VKMTL_IB_INDEX);
+}
+static void shim_ib_app_tgmem(id self, SEL sel, unsigned long length, unsigned long index)
+{
+	shim_ib_tgmem(self, sel, (unsigned long) vkmtl_ib_app_length(index, length), index);
+}
+static void shim_ib_install(void)
+{
+	static const char types[] = "v32@0:8Q16Q24";   // (void)m:(NSUInteger)a b:(NSUInteger)b, both
+	Class c = objc_getClass("MTLSerializerComputeCommandEncoder");
+	SEL si = sel_registerName("setImageblockWidth:height:");
+	shim_ib_sel_tgmem = sel_registerName("setThreadgroupMemoryLength:atIndex:");
+	Method mi = c ? class_getInstanceMethod(c, si) : NULL, mt = c ? class_getInstanceMethod(c, shim_ib_sel_tgmem) : NULL;
+	if (!mi || !mt || strcmp(method_getTypeEncoding(mi), types) != 0 || strcmp(method_getTypeEncoding(mt), types) != 0) {
+		fprintf(stderr, "simshim: the serializer's compute encoder is not the one imageblock sizes were written for: "
+			"the host runs every imageblock 1 by 1\n");
+		return;
+	}
+	// the original first: once a hook is visible another thread may call it
+	shim_ib_tgmem = (shim_ib_tgmem_fn) method_getImplementation(mt);
+	if (!class_addMethod(c, shim_ib_sel_tgmem, (IMP) shim_ib_app_tgmem, types))
+		method_setImplementation(mt, (IMP) shim_ib_app_tgmem);
+	if (!class_addMethod(c, si, (IMP) shim_ib_set, types))
+		method_setImplementation(mi, (IMP) shim_ib_set);
+}
+static bool (*shim_fam_supports_orig)(id, SEL, long);
+static bool shim_fam_supports(id self, SEL sel, long family)
+{
+	uint64_t p = shim_fam_profile_of(self);
+	if (p >= 10000 && p <= 10002 && family >= 1001 /* Apple1 */ && family <= (p == 10001 ? 1007 : 1002))
+		return true;
+	if (p == 10001 && family == 5001 /* Metal3 */)
+		return true;
+	return shim_fam_supports_orig(self, sel, family);
+}
+static unsigned long (*shim_fam_profile_orig)(id, SEL);
+static unsigned long shim_fam_profile(id self, SEL sel)
+{
+	uint64_t p = shim_fam_profile_of(self);
+	if (shim_fam_mac(p) && pthread_getspecific(shim_fam_fkey) != (void*) self)
+		return shim_fam_profile_orig(self, sel);
+	return (unsigned long) p;
+}
+static void (*shim_fam_initfam_orig)(id, SEL);
+static void shim_fam_initfam(id self, SEL sel)
+{
+	void* outer = pthread_getspecific(shim_fam_fkey);
+	pthread_setspecific(shim_fam_fkey, (void*) self);
+	shim_fam_initfam_orig(self, sel);
+	pthread_setspecific(shim_fam_fkey, outer);
+}
+static void shim_fam_seed(id dev)
+{
+	uint64_t p = shim_fam_profile_of(dev);
+	uint64_t* tg = (uint64_t*) ((char*) dev + shim_fam_off_tg);
+	uint64_t* mem = (uint64_t*) ((char*) dev + shim_fam_off_mem);
+	if ((p >= 5 && p <= 13) || shim_fam_mac(p))
+		tg[0] = tg[1] = tg[2] = 1024;
+	if (!*mem || shim_fam_mac(p))
+		*mem = 65536;
+}
+static id (*shim_fam_cinfo_orig)(id, SEL, id);
+static id shim_fam_cinfo(id self, SEL sel, id alloc)
+{
+	id dev = (id) pthread_getspecific(shim_fam_key);
+	if (dev) {
+		shim_fam_seed(dev);
+		pthread_setspecific(shim_fam_key, NULL);
+	}
+	return shim_fam_cinfo_orig(self, sel, alloc);
+}
+static id (*shim_fam_init_orig)(id, SEL);
+static id shim_fam_init(id self, SEL sel)
+{
+	void* outer = pthread_getspecific(shim_fam_key);
+	pthread_setspecific(shim_fam_key, (void*) self);
+	id r = shim_fam_init_orig(self, sel);
+	// no compute-info request (an older host): the seeds stand unlowered, as the driver's own do then
+	if (r && pthread_getspecific(shim_fam_key) == (void*) self)
+		shim_fam_seed(r);
+	pthread_setspecific(shim_fam_key, outer);
+	if (r && shim_fam_profile_of(r) > 1 && !shim_fam_mac(shim_fam_profile_of(r)))
+		__atomic_store_n(&shim_bw_native, true, __ATOMIC_RELAXED);
+	if (r && (shim_fam_mode == 2 || shim_fam_user)) {
+		const uint64_t* tg = (const uint64_t*) ((const char*) r + shim_fam_off_tg);
+		fprintf(stderr, "simshim: Metal device %p: featureProfile %llu (%s%s), maxThreadsPerThreadgroup %llux%llux%llu, "
+			"maxThreadgroupMemoryLength %llu\n", (void*) r, (unsigned long long) shim_fam_profile_of(r),
+			shim_fam_user ? "a user app: the host's, or 10001 for a translating host's 1" :
+				"a system process: 1 unless the host's is 0 or 1",
+			shim_fam_mac(shim_fam_profile_of(r)) ? "; families only, limits from 1" : "", (unsigned long long) tg[0],
+			(unsigned long long) tg[1], (unsigned long long) tg[2],
+			(unsigned long long) *(const uint64_t*) ((const char*) r + shim_fam_off_mem));
+	}
+	return r;
+}
+static SEL shim_fam_sel_uid;
+// -gpuResourceID of a texture or sampler state: its -uniqueIdentifier (MTLResourceID is one 64-bit word, returned in x0)
+static uint64_t shim_fam_rid(id self, SEL sel)
+{
+	(void) sel;
+	return ((uint64_t (*)(id, SEL)) objc_msgSend)(self, shim_fam_sel_uid);
+}
+static bool shim_fam_own(Class c, Method m)
+{
+	bool own = false;
+	unsigned n = 0;
+	Method* ms = class_copyMethodList(c, &n);
+	for (unsigned i = 0; i < n; i++)
+		own |= ms[i] == m;
+	free(ms);
+	return own;
+}
+// cls's -gpuResourceID (its own, or the one it inherits: _MTLSamplerState's for sampler states) answers its own
+// -uniqueIdentifier (the host's query); false where cls has no -uniqueIdentifier of its own or no -gpuResourceID
+static bool shim_fam_rid_hook(const char* cls)
+{
+	Class c = objc_getClass(cls);
+	SEL g = sel_registerName("gpuResourceID");
+	Method u = c ? class_getInstanceMethod(c, shim_fam_sel_uid) : NULL, m = c ? class_getInstanceMethod(c, g) : NULL;
+	char rt[4] = "";
+	if (u)
+		method_getReturnType(u, rt, sizeof(rt));
+	if (!u || !m || !shim_fam_own(c, u) || strcmp(rt, "Q") != 0 || method_getNumberOfArguments(u) != 2)
+		return false;
+	if (!class_addMethod(c, g, (IMP) shim_fam_rid, method_getTypeEncoding(m)))
+		method_setImplementation(m, (IMP) shim_fam_rid);
+	return true;
+}
+// Real resource IDs for textures and sampler states, once MTLSimDriver's classes are there: true when both answer
+// their -uniqueIdentifier. Only a user-installed app gets them (its profile is the host's, every one of which has
+// Apple6), and only a process with them reports tier 2. The test is shim_names_texture_ids(), which the Metal 4 layer's
+// texture getter takes too (a user app, unless X86SIM_METAL_FAMILIES=0), so a Metal 4 app reports tier 2 with the IDs
+// its argument tables hold, and a system process reads MTLSim's 0 on every path.
+// Every other process (system processes: profile 1, Apple1-2, tier 1) keeps MTLSim's answers (0 for a texture), as its
+// argument buffers resolve no IDs. Both shim_fam_added and simshim_mtl4.m's m4_added call it before their own hooks go in,
+// whichever runs first, so the Metal 4 layer's -gpuResourceID (which records each ID for its argument tables) always
+// wraps this one and never gets replaced by it. Until the classes exist it tries again on the next call.
+__attribute__((visibility("hidden"))) bool shim_rid_install(void)
+{
+	static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	static int state;   // 0 not yet, 1 real IDs, -1 not the classes this was written for, -2 a tier 1 process
+	pthread_mutex_lock(&mu);
+	if (!state && __atomic_load_n(&shim_fam_ready, __ATOMIC_ACQUIRE) && !shim_names_texture_ids())
+		state = -2;
+	if (!state && __atomic_load_n(&shim_fam_ready, __ATOMIC_ACQUIRE) && objc_getClass("MTLSimTexture") &&
+		objc_getClass("MTLSimSamplerState")) {
+		shim_fam_sel_uid = sel_registerName("uniqueIdentifier");
+		bool t = shim_fam_rid_hook("MTLSimTexture"), s = shim_fam_rid_hook("MTLSimSamplerState");
+		state = t && s ? 1 : -1;
+		if (state < 0)
+			fprintf(stderr, "simshim: MTLSimDriver's %s not the ones resource IDs were written for: argument "
+				"buffers stay tier 1\n", !t && !s ? "textures and sampler states are" : !t ? "textures are" :
+				"sampler states are");
+	}
+	bool r = state == 1;
+	pthread_mutex_unlock(&mu);
+	return r;
+}
+static uint32_t (*shim_fam_iab_orig)(id, SEL);
+static uint32_t shim_fam_iab(id self, SEL sel)
+{
+	uint32_t v = shim_fam_iab_orig ? shim_fam_iab_orig(self, sel) : 0;
+	// not inside the device's -init: the reply's profile is not there yet, and the list is filled once
+	if (pthread_getspecific(shim_fam_key) == (void*) self)
+		return v;
+	((void (*)(id, SEL)) objc_msgSend)(self, shim_fam_sel_initfam);
+	if (((bool (*)(id, SEL, long)) objc_msgSend)(self, shim_fam_sel_fam, 1006 /* MTLGPUFamilyApple6 */))
+		v |= 7;
+	return v;
+}
+// x86Sim: the feature queries Metal checks itself. Their set-up in _MTLDevice runs -initGPUFamilySupport, then
+// fills _MTLDeviceFeatureQueries' table from the device's own answers (-supportsTextureCubeArray, -supportsTextureSwizzle,
+// -supportsTessellation and the rest: -[_MTLDeviceFeatureQueries initWithDevice:], in the iOS 27.3
+// runtime's Metal), and _MTLValidateFeatureSupport stops the process on a NO: -[MTLTextureDescriptorInternal
+// validateWithDevice:] for a cube array ("Texture Cube Array is not supported on this device": Godot 4.7, a user app
+// on profile 10), a swizzled descriptor and 3D ASTC; the render pipeline descriptor's for tessellation. MTLSimDevice
+// has none of these, so it inherits _MTLDevice's, which ask the feature queries' family fallbacks
+// (for cube arrays that is -supportsFamily: 0): NO on every profile. Each row of
+// simshim_features.h added here answers from this process's mode and the families it reports, and so does the public
+// query a row names (-areRasterOrderGroupsSupported). 3D ASTC stays NO. A runtime whose MTLSimDevice answers one
+// itself keeps its own. The indirect command buffer rows answer NO until simshim_icb.m's entry points are in
+// (shim_icb_ready), and the function pointer rows until simshim_link.m's are (shim_link_ready): until then an app gets
+// MTLSimDriver's, which abort.
+_Static_assert(SHIM_FEAT_N <= 32, "shim_feat_answer logs each row once by a bit");
+static SEL shim_feat_sels[SHIM_FEAT_N];
+int shim_icb_ready(void);   // simshim_icb.m: its entry points are in
+int shim_link_ready(void);  // simshim_link.m: its entry points are in
+uint32_t shim_carry_offers(id dev);  // simshim_carry.m: what the host's GPU offers
+static bool shim_feat_answer(id self, size_t f)
+{
+	uint64_t p = shim_fam_profile_of(self);
+	unsigned fams = 0;
+	// else NO, without asking: profile 0 and 1 have no mode, an indirect command buffer row waits for simshim_icb.m
+	// and the function pointer rows for simshim_link.m
+	if ((shim_feat_rows[f].modes & shim_feat_mode(p)) && (!shim_feat_icb_row(f) || shim_icb_ready()) &&
+		(!shim_feat_link_row(f) || shim_link_ready()))
+		for (unsigned b = 0; b < SHIM_FAM_BITS; b++)
+			if ((shim_feat_rows[f].families >> b & 1) &&
+				((bool (*)(id, SEL, long)) objc_msgSend)(self, shim_fam_sel_fam, shim_feat_family(b)))
+				fams |= 1u << b;
+	// asked only for a row it can decide: it is a call to the host, once in a process
+	bool r = shim_feat_supported(f, p, fams, fams && shim_feat_rows[f].offers ? shim_carry_offers(self) : 0);
+	// -supportsLossyCompression is asked for every lossy texture: a user app logs each answer once
+	static unsigned said;
+	if (shim_fam_mode == 2 || (shim_fam_user && !(__atomic_fetch_or(&said, 1u << f, __ATOMIC_RELAXED) & (1u << f))))
+		fprintf(stderr, "simshim: Metal device %p: %s %s (profile %llu)\n", (void*) self, shim_feat_rows[f].sel,
+			r ? "YES" : "NO", (unsigned long long) p);
+	return r;
+}
+static bool shim_feat_imp(id self, SEL sel)
+{
+	for (size_t f = 0; f < SHIM_FEAT_N; f++)
+		if (shim_feat_sels[f] == sel)
+			return shim_feat_answer(self, f);
+	return false;
+}
+static void shim_feat_install(Class d)
+{
+	for (size_t i = 0; i < SHIM_FEAT_N; i++) {
+		SEL s = sel_registerName(shim_feat_rows[i].sel);
+		Method m = class_getInstanceMethod(d, s);
+		if (!m || strcmp(method_getTypeEncoding(m), "B16@0:8") != 0) {
+			fprintf(stderr, "simshim: Metal's -%s is not the one feature queries were written for: Metal answers it\n",
+				shim_feat_rows[i].sel);
+			continue;
+		}
+		shim_feat_sels[i] = s;   // before the method is visible
+		// NO when MTLSimDevice has its own: that stands
+		class_addMethod(d, s, (IMP) shim_feat_imp, method_getTypeEncoding(m));
+	}
+}
+// The native and plain test devices can report ray tracing to an app even though
+// MTLSimDevice inherits _MTLDevice's raising newAccelerationStructureWithSize:.
+// Keep the test renderer's capability separate from the simulator client's.
+static bool shim_no_client_rt(id self, SEL sel)
+{
+	(void) self;
+	(void) sel;
+	return false;
+}
+static void shim_client_rt_install(Class d)
+{
+	if (!shim_fam_user)
+		return;
+	SEL s = sel_registerName("supportsRaytracing");
+	Method m = class_getInstanceMethod(d, s);
+	const char* types = m ? method_getTypeEncoding(m) : NULL;
+	if (types && strcmp(types, "B16@0:8") == 0)
+		class_replaceMethod(d, sel_registerName("supportsRaytracing"), (IMP) shim_no_client_rt, types);
+}
+// x86Sim: a lossy texture descriptor is kept lossless (shim_kept_compression_type, simshim_features.h: why). Installed
+// with the families, which are what make an app ask for one.
+static void (*shim_lossless_orig)(id, SEL, long);
+static void shim_lossless_set(id self, SEL sel, long type)
+{
+	long kept = shim_kept_compression_type(type);
+	static bool said;
+	if (kept != type && !__atomic_exchange_n(&said, true, __ATOMIC_RELAXED))
+		fprintf(stderr, "simshim: a lossy texture (MTLTextureCompressionTypeLossy) is kept lossless: nothing here "
+			"compresses\n");
+	shim_lossless_orig(self, sel, kept);
+}
+static void shim_lossless_install(void)
+{
+	Class c = objc_getClass("MTLTextureDescriptorInternal");
+	Method m = c ? class_getInstanceMethod(c, sel_registerName("setCompressionType:")) : NULL;
+	const char* t = m ? method_getTypeEncoding(m) : NULL;
+	if (!shim_compression_setter(t)) {
+		fprintf(stderr, "simshim: unexpected -[MTLTextureDescriptor setCompressionType:] encoding %s: "
+			"a lossy texture stays lossy\n", t ? t : "(missing)");
+		return;
+	}
+	shim_lossless_orig = (void (*)(id, SEL, long)) method_setImplementation(m, (IMP) shim_lossless_set);
+}
+static void shim_fam_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	if (__atomic_load_n(&shim_fam_done, __ATOMIC_ACQUIRE))
+		return;
+	Class d = objc_getClass("MTLSimDevice"), s = objc_getClass("MTLSerializer");
+	if (!d || !s)
+		return;
+	if (__atomic_exchange_n(&shim_fam_done, true, __ATOMIC_ACQ_REL))
+		return;
+	Ivar ip = class_getInstanceVariable(d, "_hostFeatureProfile"), it = class_getInstanceVariable(d, "_maxThreadsPerThreadgroup"),
+	     im = class_getInstanceVariable(d, "_maxThreadgroupMemoryLength");
+	SEL sp = sel_registerName("featureProfile"), si = sel_registerName("init"), sc = sel_registerName("getComputeInfoWithAllocator:"),
+	    sa = sel_registerName("indirectArgumentBufferCapabilities");
+	shim_fam_sel_fam = sel_registerName("supportsFamily:");
+	shim_fam_sel_initfam = sel_registerName("initGPUFamilySupport");
+	Method mp = class_getInstanceMethod(d, sp), mi = class_getInstanceMethod(d, si), mc = class_getInstanceMethod(s, sc),
+	       ma = class_getInstanceMethod(d, sa), mf = class_getInstanceMethod(d, shim_fam_sel_initfam),
+	       msf = class_getInstanceMethod(d, shim_fam_sel_fam);
+	// MTLSimDevice's own featureProfile and init (not inherited ones), and the layout this was written against
+	bool own = shim_fam_own(d, mp);
+	if (!ip || !it || !im || !own || !mi || !mc || !ma || !mf || !msf || strcmp(ivar_getTypeEncoding(ip), "Q") != 0 ||
+		strcmp(ivar_getTypeEncoding(im), "Q") != 0 || pthread_key_create(&shim_fam_key, NULL) != 0 ||
+		pthread_key_create(&shim_fam_fkey, NULL) != 0) {
+		fprintf(stderr, "simshim: MTLSimDriver is not the one GPU families were written for: apps see its own (profile 1)\n");
+		return;
+	}
+	shim_fam_off_prof = ivar_getOffset(ip);
+	shim_fam_off_tg = ivar_getOffset(it);
+	shim_fam_off_mem = ivar_getOffset(im);
+	// the originals first: once a hook is visible another thread may call it (as for shim_mtllib_init)
+	shim_fam_cinfo_orig = (id (*)(id, SEL, id)) method_getImplementation(mc);
+	method_setImplementation(mc, (IMP) shim_fam_cinfo);
+	shim_fam_init_orig = (id (*)(id, SEL)) method_getImplementation(mi);
+	shim_fam_profile_orig = (unsigned long (*)(id, SEL)) method_getImplementation(mp);
+	method_setImplementation(mp, (IMP) shim_fam_profile);
+	// inherited from _MTLDevice: added to MTLSimDevice, calling _MTLDevice's
+	shim_fam_initfam_orig = (void (*)(id, SEL)) method_getImplementation(mf);
+	if (!class_addMethod(d, shim_fam_sel_initfam, (IMP) shim_fam_initfam, method_getTypeEncoding(mf)))
+		method_setImplementation(mf, (IMP) shim_fam_initfam);
+	// Chain either the inherited implementation or simshim_mtl4's Metal4 override, whichever is installed.
+	shim_fam_supports_orig = (bool (*)(id, SEL, long)) method_getImplementation(msf);
+	if (!class_addMethod(d, shim_fam_sel_fam, (IMP) shim_fam_supports, method_getTypeEncoding(msf)))
+		method_setImplementation(class_getInstanceMethod(d, shim_fam_sel_fam), (IMP) shim_fam_supports);
+	shim_feat_install(d);
+	shim_lossless_install();
+	shim_client_rt_install(d);
+	// resource IDs before tier 2: an app that sees tier 2 writes them into its argument buffers
+	bool rids = shim_rid_install();
+	shim_fam_iab_orig = (uint32_t (*)(id, SEL)) method_getImplementation(ma);
+	if (rids && !class_addMethod(d, sa, (IMP) shim_fam_iab, method_getTypeEncoding(ma)))
+		method_setImplementation(class_getInstanceMethod(d, sa), (IMP) shim_fam_iab);
+	shim_bw_install(s);
+	shim_ib_install();
+	if (!class_addMethod(d, si, (IMP) shim_fam_init, method_getTypeEncoding(mi)))
+		method_setImplementation(mi, (IMP) shim_fam_init);
+}
+__attribute__((constructor)) static void shim_fam_setup(void)
+{
+	const char* e = getenv("X86SIM_METAL_FAMILIES");
+	if (e && strcmp(e, "0") == 0) {
+		shim_fam_mode = 0;
+		__atomic_store_n(&shim_fam_ready, true, __ATOMIC_RELEASE);
+		return;
+	}
+	shim_fam_mode = e && strcmp(e, "log") == 0 ? 2 : 1;
+	char exe[1024];
+	uint32_t exelen = sizeof exe;
+	const char* data = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+	if (!data || !*data)
+		data = getenv("IPHONE_SHARED_RESOURCES_DIRECTORY");
+	shim_fam_user = _NSGetExecutablePath(exe, &exelen) == 0 && shim_user_app(exe, data);
+	__atomic_store_n(&shim_fam_ready, true, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(shim_fam_added);
+}
+
+// x86Sim: ETC2 and EAC textures keep their blocks where the host holds them (simshim_etc.h has the rule and why).
+// +[MTLSimTexture getDecompressedFormat:] is MTLSimDriver's one answer for the format a texture gets on the host:
+// -[MTLSimDevice newTextureWithDescriptor:], the heap's texture and size queries and the texture view methods ask it,
+// and the texture keeps the answer as its decompressedPixelFormat, which copyFromBuffer:toTexture:, replaceRegion: and
+// the read-backs compare with its pixelFormat to choose a plain copy or a decode. A format that keeps its blocks
+// answers itself, so the descriptor reaches the host as the app made it, usage included (the decode path adds
+// ShaderWrite and PixelFormatView for its kernel), and a blit copies the app's blocks.
+// The answer needs the descriptor (its usage, type and storage mode), which the class method is not given: wrappers on
+// the MTLDevice, MTLHeap and MTLTexture methods that make a texture keep the descriptor (for a view, its texture) for
+// the thread while the original runs, and the hook asks the host about it. A view keeps its texture's answer: blocks
+// where its texture's decompressedPixelFormat is its pixelFormat. A call the wrappers do not cover gets the table's
+// answer, with a line. Every part is installed or none: a missing method, or one of another type encoding, leaves the
+// table's answers, with a line.
+// getBytes and replaceRegion: of a texture that keeps its blocks, and of every BC one, go through wrappers too
+// (shim_etc_getbytes, shim_etc_replace*): MTLSimDriver copies such a texture's bytes as a plain copy of bytesPerRow for
+// every row of texels, past the caller's bytes.
+// The host is metalhostd, asked with a dictionary holding x86simFormatHolds on a connection of its own, which its
+// connection guard answers (before MTLSimImplementation) from mtlvk's FMT_HOLDS. The names are MTLSimDriver's, in its
+// order: com.apple.metal.simulator.<process name>, then com.apple.metal.simulator (the launcher registers the generic
+// name only when every process gets Metal). Each key (simshim_etc.h) is asked once a process. No answer is 0, the
+// decode path: a name nobody serves fails at once, an older metalhostd's guard cancels the connection (a message on a
+// connection that never sent its init), an older mtlvk is not asked (metalhostd sends FMT_HOLDS only where HELLO
+// offered it), and no reply within 5 s is none; after a failed ask nothing more is asked.
+// Only the iOS simulator build asks: a gate on where the question can go, set when it is compiled, not on which device
+// answers. The answer lives in metalhostd's connection guard, which is installed through MTLSimImplementation's GOT;
+// on iOS 27.3 the guard is installed (metalhostd says "1 connection handler guards"), but on tvOS and watchOS that
+// image is in the dyld shared cache, where the rebind finds nothing, so the question would reach MTLSimImplementation
+// itself. Measured on iOS without the guard: it takes the dictionary for a connection's init and replies with its
+// connect reply (no answer key), so the client decodes, but that connection then has an application context. Until
+// the guard is measured there, tvOS, watchOS and visionOS builds keep the table's answers, with one line a process.
+#if TARGET_OS_IOS && !TARGET_OS_TV && !TARGET_OS_WATCH && !TARGET_OS_VISION
+#define SHIM_ETC_ASKS 1
+#else
+#define SHIM_ETC_ASKS 0
+#endif
+typedef struct shim_etc_call {
+	struct shim_etc_call* prev;
+	id desc;     // the descriptor of a texture being made, or nil for a view
+	id texture;  // a view's texture
+} shim_etc_call;
+static pthread_key_t shim_etc_tls;
+static bool shim_etc_done;
+static uint64_t (*shim_etc_orig)(id, SEL, uint64_t);
+static SEL shim_etc_sel_usage, shim_etc_sel_type, shim_etc_sel_options, shim_etc_sel_pf, shim_etc_sel_dpf;
+static uint64_t shim_etc_u64(id o, SEL s)
+{
+	return ((uint64_t (*)(id, SEL)) objc_msgSend)(o, s);
+}
+
+// The host's answers, each key once, and the lines said (each once).
+static pthread_mutex_t shim_etc_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint64_t key; bool holds; } shim_etc_known[64];
+static unsigned shim_etc_nknown;
+static uint64_t shim_etc_said[64];
+static unsigned shim_etc_nsaid;
+static const char* shim_etc_unanswered;   // why the host did not answer: nothing more is asked
+#if SHIM_ETC_ASKS
+static xpc_connection_t shim_etc_conn;
+static dispatch_queue_t shim_etc_queue;
+static dispatch_semaphore_t shim_etc_replied;
+static uint64_t shim_etc_answer;
+static bool shim_etc_answered;
+static bool shim_etc_late;   // an ask got no reply in time: its reply may still come, so nothing more is asked
+#endif
+static bool shim_etc_first_say(uint64_t key)   // under shim_etc_lock
+{
+	for (unsigned i = 0; i < shim_etc_nsaid; i++)
+		if (shim_etc_said[i] == key)
+			return false;
+	if (shim_etc_nsaid < sizeof(shim_etc_said) / sizeof(shim_etc_said[0]))
+		shim_etc_said[shim_etc_nsaid++] = key;
+	return true;
+}
+
+#if SHIM_ETC_ASKS
+// metalhostd's answer under a key of simshim's own (1 or 0 for x86simFormatHolds, for a texture of the key's format,
+// usages, type and storage mode): 0 with the answer in shim_etc_answer, -1 for none, -2 for no reply in time. Asks are
+// one at a time (under shim_etc_lock), so one semaphore serves them; a reply after its ask timed out finds nothing
+// more asked.
+// (the iOS SDK marks it unavailable; the simulator's libxpc has it, as metalhostd.m uses it)
+extern xpc_connection_t shim_etc_mach_service(const char* name, dispatch_queue_t q, uint64_t flags)
+	__asm__("_xpc_connection_create_mach_service");
+static char shim_etc_why[256];   // the last failed ask: the names tried and what each answered
+static int shim_etc_send(xpc_connection_t c, const char* key, xpc_object_t m)
+{
+	shim_etc_answered = false;
+	xpc_connection_send_message_with_reply(c, m, shim_etc_queue, ^(xpc_object_t r) {
+		if (xpc_get_type(r) == XPC_TYPE_DICTIONARY && xpc_dictionary_get_value(r, key)) {
+			shim_etc_answer = xpc_dictionary_get_uint64(r, key);
+			shim_etc_answered = true;
+		} else if (xpc_get_type(r) == XPC_TYPE_ERROR)
+			snprintf(shim_etc_why + strlen(shim_etc_why), sizeof shim_etc_why - strlen(shim_etc_why), "%s",
+				r == XPC_ERROR_CONNECTION_INVALID ? "invalid" : r == XPC_ERROR_CONNECTION_INTERRUPTED ? "interrupted" : "error");
+		else if (xpc_get_type(r) == XPC_TYPE_DICTIONARY) {
+			// a reply from code that does not know the ask (a metalhostd whose guard is not installed passes it to
+			// MTLSimImplementation): its keys, to say what answered
+			snprintf(shim_etc_why + strlen(shim_etc_why), sizeof shim_etc_why - strlen(shim_etc_why), "a reply without the answer, keys");
+			xpc_dictionary_apply(r, ^bool(const char* k, xpc_object_t v) {
+				(void) v;
+				snprintf(shim_etc_why + strlen(shim_etc_why), sizeof shim_etc_why - strlen(shim_etc_why), " %s", k);
+				return true;
+			});
+		} else
+			snprintf(shim_etc_why + strlen(shim_etc_why), sizeof shim_etc_why - strlen(shim_etc_why), "no answer");
+		dispatch_semaphore_signal(shim_etc_replied);
+	});
+	if (dispatch_semaphore_wait(shim_etc_replied, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) {
+		snprintf(shim_etc_why + strlen(shim_etc_why), sizeof shim_etc_why - strlen(shim_etc_why), "no reply within 5 s");
+		shim_etc_late = true;
+		return -2;
+	}
+	return shim_etc_answered ? 0 : -1;
+}
+// Sends m on simshim's connection, made at the first ask; as shim_etc_send.
+static int shim_etc_deliver(const char* key, xpc_object_t m)
+{
+	shim_etc_why[0] = 0;
+	if (shim_etc_late) {
+		snprintf(shim_etc_why, sizeof shim_etc_why, "an earlier ask had no reply");
+		return -1;
+	}
+	if (shim_etc_conn)
+		return shim_etc_send(shim_etc_conn, key, m);
+	if (!shim_etc_queue) {
+		shim_etc_queue = dispatch_queue_create("com.x86sim.simshim.etc", NULL);
+		shim_etc_replied = dispatch_semaphore_create(0);
+	}
+	int a = -1;
+	char own[128];
+	snprintf(own, sizeof own, "com.apple.metal.simulator.%s", getprogname());
+	const char* names[] = { own, "com.apple.metal.simulator" };
+	for (unsigned i = 0; i < 2 && a == -1; i++) {
+		snprintf(shim_etc_why + strlen(shim_etc_why), sizeof shim_etc_why - strlen(shim_etc_why), "%s%s: ",
+			i ? ", " : "", names[i]);
+		xpc_connection_t c = shim_etc_mach_service(names[i], shim_etc_queue, 0);
+		if (!c)
+			continue;
+		xpc_connection_set_event_handler(c, ^(xpc_object_t e) { (void) e; });
+		xpc_connection_resume(c);
+		a = shim_etc_send(c, key, m);
+		if (a == 0)
+			shim_etc_conn = c;
+		else {
+			xpc_connection_cancel(c);
+			xpc_release(c);
+		}
+	}
+	return a;
+}
+static int shim_etc_ask(uint64_t format, uint64_t usage, uint64_t type, uint64_t options)
+{
+	xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+	xpc_dictionary_set_uint64(m, "x86simFormatHolds", 1);
+	xpc_dictionary_set_uint64(m, "pixelFormat", format);
+	xpc_dictionary_set_uint64(m, "textureType", type);
+	xpc_dictionary_set_uint64(m, "usage", usage);
+	xpc_dictionary_set_uint64(m, "resourceOptions", options & 0xf0);
+	xpc_dictionary_set_uint64(m, "width", 4);
+	xpc_dictionary_set_uint64(m, "height", 4);
+	xpc_dictionary_set_uint64(m, "depth", type == 7 ? 4 : 1);   // MTLTextureType3D
+	int a = shim_etc_deliver("x86simFormatHolds", m);
+	xpc_release(m);
+	return a < 0 ? a : shim_etc_answer == 1;
+}
+#endif
+
+// The same connection for simshim's other files: asks metalhostd with {key: number}. True with the u64 the reply has
+// under the key; else false and why (a build that does not ask, as above, says so too).
+bool shim_host_ask(const char* key, uint64_t number, uint64_t* answer, char* why, size_t cap)
+{
+#if SHIM_ETC_ASKS
+	xpc_object_t m = xpc_dictionary_create(NULL, NULL, 0);
+	xpc_dictionary_set_uint64(m, key, number);
+	pthread_mutex_lock(&shim_etc_lock);
+	bool got = shim_etc_deliver(key, m) == 0;
+	if (got)
+		*answer = shim_etc_answer;
+	else
+		snprintf(why, cap, "%s", shim_etc_why);
+	pthread_mutex_unlock(&shim_etc_lock);
+	xpc_release(m);
+	return got;
+#else
+	(void) key, (void) number, (void) answer;
+	snprintf(why, cap, "not asked on this platform");
+	return false;
+#endif
+}
+
+// Whether the host holds a texture of desc's kind of format (an ETC2 or EAC one) directly, with the line said once
+// per key.
+static bool shim_etc_holds(uint64_t format, uint64_t table, id desc)
+{
+	uint64_t usage = shim_etc_usage(shim_etc_u64(desc, shim_etc_sel_usage)), type = shim_etc_u64(desc, shim_etc_sel_type),
+		 options = shim_etc_u64(desc, shim_etc_sel_options);
+	uint64_t key = shim_etc_key(format, usage, type, options);
+	pthread_mutex_lock(&shim_etc_lock);
+	for (unsigned i = 0; i < shim_etc_nknown; i++)
+		if (shim_etc_known[i].key == key) {
+			bool holds = shim_etc_known[i].holds;
+			pthread_mutex_unlock(&shim_etc_lock);
+			return holds;
+		}
+#if SHIM_ETC_ASKS
+	struct timespec t0, t1;
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	int a = shim_etc_unanswered ? -1 : shim_etc_ask(format, usage, type, options);
+	if (a < 0 && !shim_etc_unanswered) {
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		shim_etc_unanswered = "metalhostd did not answer";
+		fprintf(stderr, "simshim: metalhostd did not answer FMT_HOLDS (%s; %ld ms): every ETC2 and EAC texture is "
+			"decoded as MTLSimDriver does\n", shim_etc_why,
+			(long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000));
+	}
+#else
+	int a = -1;
+	if (!shim_etc_unanswered) {
+		shim_etc_unanswered = "not asked on this platform";
+		fprintf(stderr, "simshim: format holds: not asked on this platform (metalhostd's connection guard is "
+			"unmeasured here); every ETC2 and EAC texture is decoded as MTLSimDriver does\n");
+	}
+#endif
+	bool holds = a == 1;
+	if (shim_etc_nknown < sizeof(shim_etc_known) / sizeof(shim_etc_known[0]))
+		shim_etc_known[shim_etc_nknown++] = (typeof(shim_etc_known[0])) { key, holds };
+	if (shim_etc_first_say(key))
+		fprintf(stderr, "simshim: MTLPixelFormat %llu (usage %#llx, type %llu, storage mode %llu) %s %llu: %s\n",
+			(unsigned long long) format, (unsigned long long) usage, (unsigned long long) type,
+			(unsigned long long) ((options >> 4) & 0xf), holds ? "keeps its blocks, not" : "is decoded to",
+			(unsigned long long) table, holds ? "the host holds it" : a == 0 ? "the host does not hold it" : shim_etc_unanswered);
+	pthread_mutex_unlock(&shim_etc_lock);
+	return holds;
+}
+
+static uint64_t shim_etc_format(id self, SEL sel, uint64_t format)
+{
+	uint64_t table = shim_etc_orig(self, sel, format);
+	if (table == format || !shim_etc_passes(format))
+		return table;
+	shim_etc_call* c = pthread_getspecific(shim_etc_tls);
+	bool holds = false;
+	if (c && c->desc)
+		holds = shim_etc_holds(format, table, c->desc);
+	else {
+		// a view: its texture's answer; else a call no wrapper covers: the table's
+		if (c && c->texture)
+			holds = shim_etc_u64(c->texture, shim_etc_sel_dpf) == shim_etc_u64(c->texture, shim_etc_sel_pf);
+		pthread_mutex_lock(&shim_etc_lock);
+		if (shim_etc_first_say((format & 0xffff) | (c ? 1ull : 2ull) << 56 | (uint64_t) holds << 60))
+			fprintf(stderr, "simshim: %s MTLPixelFormat %llu %s %llu%s\n", c ? "a view of" : "a texture of",
+				(unsigned long long) format, holds ? "keeps its blocks, not" : "is decoded to", (unsigned long long) table,
+				c ? ", as its texture" : ": made through a method simshim does not wrap");
+		pthread_mutex_unlock(&shim_etc_lock);
+	}
+	return shim_etc_host_format(format, table, holds);
+}
+
+// The wrappers: the methods that make a texture of a descriptor (MTLDevice's and MTLHeap's), forwarded in x0-x7 as
+// shim_bw's are, one wrapper a class (the classes share selectors), and the three MTLTexture view methods, of their
+// public prototypes.
+#define SHIM_ETC_MAKERS 2
+typedef struct {
+	SEL sel[SHIM_ETC_MAKERS];
+	shim_bw_fn orig[SHIM_ETC_MAKERS];
+} shim_etc_makers;
+static shim_etc_makers shim_etc_dev, shim_etc_heap;
+static shim_bw_ret shim_etc_make(const shim_etc_makers* t, id self, SEL sel, id d, uint64_t a3, uint64_t a4, uint64_t a5,
+	uint64_t a6, uint64_t a7)
+{
+	shim_bw_fn orig = NULL;
+	for (size_t i = 0; i < SHIM_ETC_MAKERS && !orig; i++)
+		if (t->sel[i] == sel)
+			orig = t->orig[i];
+	shim_etc_call c = { pthread_getspecific(shim_etc_tls), d, NULL };
+	pthread_setspecific(shim_etc_tls, &c);
+	shim_bw_ret r = orig(self, sel, d, a3, a4, a5, a6, a7);
+	pthread_setspecific(shim_etc_tls, c.prev);
+	return r;
+}
+static shim_bw_ret shim_etc_make_dev(id self, SEL sel, id d, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	return shim_etc_make(&shim_etc_dev, self, sel, d, a3, a4, a5, a6, a7);
+}
+static shim_bw_ret shim_etc_make_heap(id self, SEL sel, id d, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7)
+{
+	return shim_etc_make(&shim_etc_heap, self, sel, d, a3, a4, a5, a6, a7);
+}
+typedef struct { unsigned long location, length; } shim_etc_range;
+typedef struct { uint8_t red, green, blue, alpha; } shim_etc_swizzle;
+static id (*shim_etc_view1_orig)(id, SEL, uint64_t);
+static id (*shim_etc_view2_orig)(id, SEL, uint64_t, uint64_t, shim_etc_range, shim_etc_range);
+static id (*shim_etc_view3_orig)(id, SEL, uint64_t, uint64_t, shim_etc_range, shim_etc_range, shim_etc_swizzle);
+#define SHIM_ETC_VIEW(call) \
+	shim_etc_call c = { pthread_getspecific(shim_etc_tls), NULL, self }; \
+	pthread_setspecific(shim_etc_tls, &c); \
+	id r = call; \
+	pthread_setspecific(shim_etc_tls, c.prev); \
+	return r
+static id shim_etc_view1(id self, SEL sel, uint64_t pf)
+{
+	SHIM_ETC_VIEW(shim_etc_view1_orig(self, sel, pf));
+}
+static id shim_etc_view2(id self, SEL sel, uint64_t pf, uint64_t type, shim_etc_range levels, shim_etc_range slices)
+{
+	SHIM_ETC_VIEW(shim_etc_view2_orig(self, sel, pf, type, levels, slices));
+}
+static id shim_etc_view3(id self, SEL sel, uint64_t pf, uint64_t type, shim_etc_range levels, shim_etc_range slices,
+	shim_etc_swizzle swizzle)
+{
+	SHIM_ETC_VIEW(shim_etc_view3_orig(self, sel, pf, type, levels, slices, swizzle));
+}
+
+// getBytes and replaceRegion: of a texture whose blocks MTLSimDriver copies as they are, a view of one too. Its plain
+// copy takes bytesPerRow for every row of texels: four rows for each row of blocks the caller has (simshim_etc.h).
+// Measured on iOS 27.3: getBytes of a 16x16 EAC_RGBA8 level with bytesPerRow 64 wrote 1024 bytes for the caller's
+// 256 (without room after them the process later crashed in the heap), and replaceRegion: of those 256 bytes at the end
+// of a page with a PROT_NONE page after it faulted. So both go through a scratch of what the copy takes: getBytes reads
+// into it and gives the caller the region's blocks, replaceRegion: puts the caller's blocks in it, and the bytes between
+// the caller's rows are left alone. 4 KB of guard bytes follow the scratch: one that getBytes wrote is said, and the
+// caller's bytes are left as they were. A bytesPerRow shorter than the region's row of blocks is refused, with a line. The
+// six-argument getBytes is wrapped; the four-argument one reaches it through shim_getbytes4 (bytesPerImage 0, slice 0),
+// which goes in wherever both methods are of MTLTexture's prototype, which the install checks here too. Both forms of
+// replaceRegion: are wrapped: nothing shows the four-argument one going through the six-argument one.
+#define SHIM_ETC_GUARD 4096
+typedef struct { uint64_t origin[3], size[3]; } shim_etc_region;   // MTLRegion
+static bool shim_etc_blocks(id self, uint64_t pf)
+{
+	return shim_bc(pf) || (shim_etc_passes(pf) && shim_etc_u64(self, shim_etc_sel_dpf) == pf);
+}
+// a scratch of the *n bytes the copy takes, zeroed, and the guard after it, or NULL (with a line)
+static uint8_t* shim_etc_scratch(const char* call, uint64_t pf, uint64_t bpr, uint64_t bpi, const uint64_t size[3], uint64_t* n)
+{
+	bool narrow = bpr < shim_etc_row_bytes(pf, size[0]);
+	*n = narrow ? 0 : shim_etc_copied_bytes(bpr, bpi, size[1], size[2]);
+	uint8_t* scratch = *n && *n <= SIZE_MAX - SHIM_ETC_GUARD ? calloc(1, *n + SHIM_ETC_GUARD) : NULL;
+	pthread_mutex_lock(&shim_etc_lock);
+	if (shim_etc_first_say((pf & 0xffff) | (uint64_t) (uint8_t) call[0] << 48 | (scratch ? 3ull : 4ull) << 56))
+		fprintf(stderr, "simshim: %s a texture of MTLPixelFormat %llu %s\n", call, (unsigned long long) pf,
+			scratch ? "goes through a scratch: MTLSimDriver copies bytesPerRow for every row of texels, not of blocks" :
+			narrow ? "is refused: bytesPerRow is shorter than a row of blocks" : "is refused: no memory for its scratch");
+	pthread_mutex_unlock(&shim_etc_lock);
+	return scratch;
+}
+static void (*shim_etc_getbytes_orig)(id, SEL, void*, uint64_t, uint64_t, shim_etc_region, uint64_t, uint64_t);
+static void shim_etc_getbytes(id self, SEL sel, void* bytes, uint64_t bpr, uint64_t bpi, shim_etc_region region,
+	uint64_t level, uint64_t slice)
+{
+	uint64_t pf = shim_etc_u64(self, shim_etc_sel_pf), n, past = 0, far = 0;
+	if (!shim_etc_blocks(self, pf)) {
+		shim_etc_getbytes_orig(self, sel, bytes, bpr, bpi, region, level, slice);
+		return;
+	}
+	uint8_t* scratch = shim_etc_scratch("getBytes of", pf, bpr, bpi, region.size, &n);
+	if (!scratch)
+		return;
+	memset(scratch + n, 0xa5, SHIM_ETC_GUARD);
+	shim_etc_getbytes_orig(self, sel, scratch, bpr, bpi, region, level, slice);
+	for (uint64_t i = 0; i < SHIM_ETC_GUARD; i++)
+		if (scratch[n + i] != 0xa5) {
+			past++;
+			far = i + 1;
+		}
+	if (past)
+		fprintf(stderr, "simshim: getBytes of a texture of MTLPixelFormat %llu, level %llu (%llux%llux%llu, bytesPerRow "
+			"%llu): MTLSimDriver wrote %llu bytes past the %llu it was measured to write, the farthest at +%llu; the "
+			"caller's bytes are left as they were\n", (unsigned long long) pf, (unsigned long long) level,
+			(unsigned long long) region.size[0], (unsigned long long) region.size[1], (unsigned long long) region.size[2],
+			(unsigned long long) bpr, (unsigned long long) past, (unsigned long long) n, (unsigned long long) far);
+	else
+		shim_etc_copy_blocks(bytes, scratch, pf, bpr, bpi, region.size[0], region.size[1], region.size[2]);
+	free(scratch);
+}
+
+static void (*shim_etc_replace4_orig)(id, SEL, shim_etc_region, uint64_t, const void*, uint64_t);
+static void (*shim_etc_replace6_orig)(id, SEL, shim_etc_region, uint64_t, uint64_t, const void*, uint64_t, uint64_t);
+// *blocks: whether the texture's blocks are copied as they are (else the caller's bytes go as they are); the scratch
+// holding the caller's blocks, or NULL (with a line)
+static uint8_t* shim_etc_replace_scratch(id self, const void* bytes, uint64_t bpr, uint64_t bpi,
+	const shim_etc_region* region, bool* blocks)
+{
+	uint64_t pf = shim_etc_u64(self, shim_etc_sel_pf), n;
+	const uint64_t* size = region->size;
+	*blocks = shim_etc_blocks(self, pf);
+	uint8_t* scratch = *blocks ? shim_etc_scratch("replaceRegion of", pf, bpr, bpi, size, &n) : NULL;
+	if (scratch)
+		shim_etc_copy_blocks(scratch, bytes, pf, bpr, bpi, size[0], size[1], size[2]);
+	return scratch;
+}
+static void shim_etc_replace4(id self, SEL sel, shim_etc_region region, uint64_t level, const void* bytes, uint64_t bpr)
+{
+	bool blocks;
+	uint8_t* scratch = shim_etc_replace_scratch(self, bytes, bpr, 0, &region, &blocks);
+	if (!blocks) {
+		shim_etc_replace4_orig(self, sel, region, level, bytes, bpr);
+		return;
+	}
+	if (scratch) {
+		shim_etc_replace4_orig(self, sel, region, level, scratch, bpr);
+		free(scratch);
+	}
+}
+static void shim_etc_replace6(id self, SEL sel, shim_etc_region region, uint64_t level, uint64_t slice, const void* bytes,
+	uint64_t bpr, uint64_t bpi)
+{
+	bool blocks;
+	uint8_t* scratch = shim_etc_replace_scratch(self, bytes, bpr, bpi, &region, &blocks);
+	if (!blocks) {
+		shim_etc_replace6_orig(self, sel, region, level, slice, bytes, bpr, bpi);
+		return;
+	}
+	if (scratch) {
+		shim_etc_replace6_orig(self, sel, region, level, slice, scratch, bpr, bpi);
+		free(scratch);
+	}
+}
+
+// The methods of class k that make a texture of a descriptor, named in names (the required ones first, need of them),
+// of a type shim_bw forwards, into t; NULL, or what is missing.
+static const char* shim_etc_makers_of(Class k, const char* const* names, size_t n, size_t need, shim_etc_makers* t,
+	Method* m)
+{
+	for (size_t i = 0; i < n; i++) {
+		m[i] = class_getInstanceMethod(k, sel_registerName(names[i]));
+		if ((!m[i] || !shim_bw_types(m[i])) && i < need)
+			return names[i];
+		if (m[i] && !shim_bw_types(m[i]))
+			m[i] = NULL;
+		t->sel[i] = m[i] ? method_getName(m[i]) : NULL;
+		t->orig[i] = m[i] ? (shim_bw_fn) method_getImplementation(m[i]) : NULL;
+	}
+	return NULL;
+}
+static void shim_etc_put(Class k, Method m, IMP imp)
+{
+	if (m && !class_addMethod(k, method_getName(m), imp, method_getTypeEncoding(m)))
+		method_setImplementation(m, imp);
+}
+// k's method of name where it is MTLTexture's, of its prototype (the protocol's type encoding), else NULL.
+static Method shim_etc_texture_method(Class k, Protocol* p, const char* name)
+{
+	SEL sel = sel_registerName(name);
+	Method m = class_getInstanceMethod(k, sel);
+	struct objc_method_description want = { 0 };
+	if (p)
+		want = protocol_getMethodDescription(p, sel, true, true);
+	if (p && !want.types)
+		want = protocol_getMethodDescription(p, sel, false, true);
+	return m && want.types && strcmp(method_getTypeEncoding(m), want.types) == 0 ? m : NULL;
+}
+static const char* shim_etc_install(Class tex, Class dev, Class heap, Method fmt)
+{
+	// (not the IOSurface and shared textures makers: the hosts answer is for an image of its own, and those
+	// textures are decoded as before, with the line of a call no wrapper covers)
+	static const char* const dev_names[] = { "newTextureWithDescriptor:", "heapTextureSizeAndAlignWithDescriptor:" };
+	static const char* const heap_names[] = { "newTextureWithDescriptor:", "newTextureWithDescriptor:offset:" };
+	static const char* const view_names[] = { "newTextureViewWithPixelFormat:",
+		"newTextureViewWithPixelFormat:textureType:levels:slices:",
+		"newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:" };
+	static const char* const getbytes_names[] = { "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+		"getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:" };
+	static const char* const replace_names[] = { "replaceRegion:mipmapLevel:withBytes:bytesPerRow:",
+		"replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:" };
+	static const char* const size_names[] = { "width", "height", "textureType" };
+	Method dm[2], hm[2], vm[3], gm[2], rm[2];
+	const char* missing;
+	if (strcmp(method_getTypeEncoding(fmt), "Q24@0:8Q16") != 0)
+		return "+[MTLSimTexture getDecompressedFormat:]";
+	shim_etc_sel_pf = sel_registerName("pixelFormat");
+	shim_etc_sel_dpf = sel_registerName("decompressedPixelFormat");
+	Method pf = class_getInstanceMethod(tex, shim_etc_sel_pf), dpf = class_getInstanceMethod(tex, shim_etc_sel_dpf);
+	if (!pf || !dpf || strcmp(method_getTypeEncoding(pf), "Q16@0:8") != 0 || strcmp(method_getTypeEncoding(dpf), "Q16@0:8") != 0)
+		return "-[MTLSimTexture decompressedPixelFormat]";
+	if ((missing = shim_etc_makers_of(dev, dev_names, 2, 2, &shim_etc_dev, dm)) ||
+	    (missing = shim_etc_makers_of(heap, heap_names, 2, 2, &shim_etc_heap, hm)))
+		return missing;
+	Protocol* p = objc_getProtocol("MTLTexture");
+	for (size_t i = 0; i < 3; i++)
+		if (!(vm[i] = shim_etc_texture_method(tex, p, view_names[i])))
+			return view_names[i];
+	for (size_t i = 0; i < 2; i++)
+		if (!(gm[i] = shim_etc_texture_method(tex, p, getbytes_names[i])))
+			return getbytes_names[i];
+	for (size_t i = 0; i < 2; i++)
+		if (!(rm[i] = shim_etc_texture_method(tex, p, replace_names[i])))
+			return replace_names[i];
+	for (size_t i = 0; i < 3; i++) {
+		Method m = class_getInstanceMethod(tex, sel_registerName(size_names[i]));
+		if (!m || strcmp(method_getTypeEncoding(m), "Q16@0:8") != 0)
+			return size_names[i];
+	}
+	if (pthread_key_create(&shim_etc_tls, NULL) != 0)
+		return "a thread key";
+	shim_etc_sel_usage = sel_registerName("usage");
+	shim_etc_sel_type = sel_registerName("textureType");
+	shim_etc_sel_options = sel_registerName("resourceOptions");
+	// the originals first: once a wrapper is visible another thread may call it
+	shim_etc_view1_orig = (typeof(shim_etc_view1_orig)) method_getImplementation(vm[0]);
+	shim_etc_view2_orig = (typeof(shim_etc_view2_orig)) method_getImplementation(vm[1]);
+	shim_etc_view3_orig = (typeof(shim_etc_view3_orig)) method_getImplementation(vm[2]);
+	shim_etc_getbytes_orig = (typeof(shim_etc_getbytes_orig)) method_getImplementation(gm[1]);
+	shim_etc_replace4_orig = (typeof(shim_etc_replace4_orig)) method_getImplementation(rm[0]);
+	shim_etc_replace6_orig = (typeof(shim_etc_replace6_orig)) method_getImplementation(rm[1]);
+	shim_etc_orig = (uint64_t (*)(id, SEL, uint64_t)) method_getImplementation(fmt);
+	for (size_t i = 0; i < 2; i++)
+		shim_etc_put(dev, dm[i], (IMP) shim_etc_make_dev);
+	for (size_t i = 0; i < 2; i++)
+		shim_etc_put(heap, hm[i], (IMP) shim_etc_make_heap);
+	shim_etc_put(tex, vm[0], (IMP) shim_etc_view1);
+	shim_etc_put(tex, vm[1], (IMP) shim_etc_view2);
+	shim_etc_put(tex, vm[2], (IMP) shim_etc_view3);
+	shim_etc_put(tex, gm[1], (IMP) shim_etc_getbytes);
+	shim_etc_put(tex, rm[0], (IMP) shim_etc_replace4);
+	shim_etc_put(tex, rm[1], (IMP) shim_etc_replace6);
+	// the hook last: every call it answers from here on comes through a wrapper or says it did not
+	method_setImplementation(fmt, (IMP) shim_etc_format);
+	return NULL;
+}
+static void shim_etc_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	if (__atomic_load_n(&shim_etc_done, __ATOMIC_ACQUIRE))
+		return;
+	Class t = objc_getClass("MTLSimTexture"), dev = objc_getClass("MTLSimDevice"), heap = objc_getClass("MTLSimHeap");
+	Method m = t ? class_getClassMethod(t, sel_registerName("getDecompressedFormat:")) : NULL;
+	if (!m || !dev || !heap || __atomic_exchange_n(&shim_etc_done, true, __ATOMIC_ACQ_REL))
+		return;
+	const char* missing = shim_etc_install(t, dev, heap, m);
+	if (missing)
+		fprintf(stderr, "simshim: %s is not the one ETC2 and EAC textures were written for: MTLSimDriver decodes every "
+			"ETC2 and EAC texture\n", missing);
+}
+__attribute__((constructor)) static void shim_etc_setup(void)
+{
+	_dyld_register_func_for_add_image(shim_etc_added);
+}
+
+// -[MTLSimTexture getBytes:bytesPerRow:fromRegion:mipmapLevel:] reads level 0 whatever level it is given (iOS 27.3,
+// measured with none of libsimshim's MTLSimTexture hooks in): at levels 1-4 of a plain 16x16x5 RGBA8Unorm
+// texture, and of slice 0 of a 2D-array one, it returns level 0's top-left region of the asked size, metalhostd being
+// asked for level 0 with the region and bytesPerRow of the asked level, and for a texture MTLSimDriver decodes (ETC2,
+// EAC) level 0's first blocks. The six-argument getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:
+// reads every level right, and the four-argument replaceRegion writes every level right. So the four-argument
+// getBytes becomes the six-argument one, with the same region, bytesPerRow and level, bytesPerImage 0 and slice 0.
+// Put in by its own add-image hook (and after every dlopen), once, on every platform; left out, with one line, when
+// either method is not of MTLTexture's prototype. Nothing of the four-argument method is kept (the wrapper sends the
+// six-argument selector), and an install that finds the wrapper in place leaves it.
+typedef struct { uint64_t origin[3], size[3]; } shim_region;   // MTLRegion
+static SEL shim_getbytes6_sel;
+static bool shim_getbytes_done;
+static void shim_getbytes4(id self, SEL sel, void* bytes, uint64_t bpr, shim_region region, uint64_t level)
+{
+	(void) sel;
+	((void (*)(id, SEL, void*, uint64_t, uint64_t, shim_region, uint64_t, uint64_t)) objc_msgSend)(self,
+		shim_getbytes6_sel, bytes, bpr, 0, region, level, 0);
+}
+// NULL, or the method of tex that is not of MTLTexture's prototype
+static const char* shim_getbytes_install(Class tex)
+{
+	static const char* const names[2] = { "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
+		"getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:" };
+	// the prototypes of the SDK's Metal headers (MTLRegion is two structs of three NSUInteger)
+	static const char* const types[2] = { "v88@0:8^v16Q24{?={?=QQQ}{?=QQQ}}32Q80",
+		"v104@0:8^v16Q24Q32{?={?=QQQ}{?=QQQ}}40Q88Q96" };
+	Method m[2];
+	for (size_t i = 0; i < 2; i++)
+		if (!(m[i] = class_getInstanceMethod(tex, sel_registerName(names[i]))) ||
+		    strcmp(method_getTypeEncoding(m[i]), types[i]) != 0)
+			return names[i];
+	if (method_getImplementation(m[0]) == (IMP) shim_getbytes4)
+		return NULL;
+	shim_getbytes6_sel = method_getName(m[1]);
+	if (!class_addMethod(tex, method_getName(m[0]), (IMP) shim_getbytes4, method_getTypeEncoding(m[0])))
+		method_setImplementation(m[0], (IMP) shim_getbytes4);
+	return NULL;
+}
+static void shim_getbytes_added(const struct mach_header* mh, intptr_t slide)
+{
+	(void) mh; (void) slide;
+	if (__atomic_load_n(&shim_getbytes_done, __ATOMIC_ACQUIRE))
+		return;
+	Class t = objc_getClass("MTLSimTexture");
+	if (!t || __atomic_exchange_n(&shim_getbytes_done, true, __ATOMIC_ACQ_REL))
+		return;
+	const char* missing = shim_getbytes_install(t);
+	if (missing)
+		fprintf(stderr, "simshim: -[MTLSimTexture %s] is not of MTLTexture's prototype: the four-argument getBytes "
+			"stays MTLSimDriver's, which reads level 0 at every level\n", missing);
+}
+__attribute__((constructor)) static void shim_getbytes_setup(void)
+{
+	_dyld_register_func_for_add_image(shim_getbytes_added);
 }
 
 // dyld calls the add-image callbacks of a dlopen before the image's classes are registered: Metal loads its
@@ -1443,8 +2973,78 @@ __attribute__((constructor)) static void shim_mtlerr_setup(void)
 // in host/simshim/arm64/compat). Both through SHIM_REAL (#231).
 extern void* dlopen_from(const char* path, int mode, void* addressInCaller) __attribute__((weak_import));
 static void shim_applibs_load(void);
+void shim_tile_load(void);   // simshim_tile.m
 void shim_arkit_load(void);   // simshim_arkit.c
 void shim_nfc_load(void);   // simshim_nfc.c
+void shim_present_load(void);   // simshim_present.m
+void shim_residency_load(void);   // simshim_residency.c
+void shim_mtl4_load(void);   // simshim_mtl4.m
+void shim_mesh_load(void);   // simshim_mesh.m
+void shim_respond_load(void);   // simshim_respond.c
+void shim_coverage_load(void);   // simshim_coverage.m
+void shim_icb_load(void);   // simshim_icb.m
+void shim_mtlio_load(void);   // simshim_mtlio.m
+void shim_link_load(void);   // simshim_link.m
+void shim_carry_load(void);   // simshim_carry.m
+void shim_blit_load(void);   // simshim_blit.m
+void shim_sizes_load(void);   // simshim_sizes.c
+bool shim_link_on(void);   // simshim_link.m
+bool shim_mtl4_on(void);   // simshim_mtl4.m
+bool shim_carry_on(void);   // simshim_carry.m
+bool shim_respond_on(void);   // simshim_respond.c
+bool shim_sizes_on(void);   // simshim_sizes.c
+// The hook groups a system process (Apple's client: not a user-installed app) may install, in one place. The hooks
+// line carries this list, test_simshim_hooks reads it, and boot-run fails a row whose system process names a group
+// outside it: a new group is a user app's only until it is added here.
+#define SHIM_SYSTEM_GROUPS "mtl4,tile,lossless,carry,blit"
+// Boot rows (tools: boot-run) see which of libsimshim's hook groups each process installs: with
+// SIMULATOR_ISIM_HOOKLOG set (a path in the device), one line per process that loads Metal, appended with one write
+// once MTLSimDriver is in: "simshim: hooks pid=<pid> user=<0|1> groups=<a,b|-> system=<SHIM_SYSTEM_GROUPS>
+// exe=<path>". user is
+// simshim_userapp.h's answer; groups are this process's decisions: link (simshim_link.m), rid (real resource IDs and
+// argument buffers tier 2: shim_names_texture_ids), mtl4, tile, lossless (with the families), carry, respond, blit
+// (simshim_blit.m, every process), sizes. Apple's client processes must have no link, rid, respond or sizes (int-3.5 cand3: the
+// linked-function client in SpringBoard took the foreground layers off Home's app icons). Unset: nothing.
+static void shim_hooks_report(void)
+{
+	static int said;
+	if (__atomic_load_n(&said, __ATOMIC_ACQUIRE) || !objc_getClass("MTLSimDevice") ||
+		__atomic_exchange_n(&said, 1, __ATOMIC_ACQ_REL))
+		return;
+	const char* path = getenv("SIMULATOR_ISIM_HOOKLOG");
+	if (!path || !*path)
+		return;
+	char exe[1024] = "";
+	uint32_t n = sizeof exe;
+	const char* data = getenv("SIMULATOR_SHARED_RESOURCES_DIRECTORY");
+	if (!data || !*data)
+		data = getenv("IPHONE_SHARED_RESOURCES_DIRECTORY");
+	bool got = _NSGetExecutablePath(exe, &n) == 0, user = got && shim_user_app(exe, data);
+	struct { const char* name; bool on; } g[] = {
+		{ "link", shim_link_on() }, { "rid", shim_names_texture_ids() }, { "mtl4", shim_mtl4_on() }, { "tile", true },
+		{ "lossless", shim_fam_mode != 0 }, { "carry", shim_carry_on() }, { "respond", shim_respond_on() },
+		{ "blit", true }, { "sizes", shim_sizes_on() },
+	};
+	char groups[64] = "";
+	for (size_t i = 0; i < sizeof g / sizeof *g; i++)
+		if (g[i].on)
+			snprintf(groups + strlen(groups), sizeof groups - strlen(groups), "%s%s", *groups ? "," : "", g[i].name);
+	char line[1200];
+	int len = snprintf(line, sizeof line, "simshim: hooks pid=%d user=%d groups=%s system=%s exe=%s\n", (int) getpid(),
+		user, *groups ? groups : "-", SHIM_SYSTEM_GROUPS, got ? exe : "?");
+	if (len <= 0)
+		return;
+	if ((size_t) len >= sizeof line) {
+		len = sizeof line - 1;
+		line[len - 1] = '\n';
+	}
+	int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+	if (fd < 0)
+		return;
+	ssize_t w = write(fd, line, (size_t) len);
+	(void) w;
+	close(fd);
+}
 static void* shim_metal_dlopen(const char* path, int mode)
 {
 	void* caller = __builtin_return_address(0);
@@ -1453,10 +3053,30 @@ static void* shim_metal_dlopen(const char* path, int mode)
 		shim_mtllib_added(NULL, 0);
 	if (h && shim_mtlerr_on && !__atomic_load_n(&shim_mtlerr_done, __ATOMIC_ACQUIRE))
 		shim_mtlerr_added(NULL, 0);
+	if (h && shim_fam_mode && !__atomic_load_n(&shim_fam_done, __ATOMIC_ACQUIRE))
+		shim_fam_added(NULL, 0);
+	if (h && !__atomic_load_n(&shim_etc_done, __ATOMIC_ACQUIRE))
+		shim_etc_added(NULL, 0);
+	if (h && !__atomic_load_n(&shim_getbytes_done, __ATOMIC_ACQUIRE))
+		shim_getbytes_added(NULL, 0);
 	if (h) {
 		shim_applibs_load();
+		shim_tile_load();
 		shim_arkit_load();
 		shim_nfc_load();
+		shim_present_load();
+		shim_residency_load();
+		shim_mtl4_load();
+		shim_mesh_load();
+		shim_respond_load();
+		shim_coverage_load();
+		shim_icb_load();
+		shim_mtlio_load();
+		shim_link_load();
+		shim_carry_load();
+		shim_blit_load();
+		shim_sizes_load();
+		shim_hooks_report();
 	}
 	return h;
 }
@@ -1896,8 +3516,8 @@ static uintptr_t shim_rb_find_site(const struct mach_header* mh)
 }
 static void shim_rb_added(const struct mach_header* mh, intptr_t slide)
 {
-	Dl_info di;
-	if (shim_rb_site || !dladdr(mh, &di) || !strstr(di.dli_fname, "RunningBoard.framework/RunningBoard"))
+	const char* rbn;
+	if (shim_rb_site || !(rbn = shim_image_name(mh)) || !strstr(rbn, "RunningBoard.framework/RunningBoard"))
 		return;
 	shim_rb_site = shim_rb_find_site(mh);
 	if (!shim_rb_site) {
@@ -2036,9 +3656,8 @@ static int shim_is_uikitcore(const char* n)
 static void shim_ax_added(const struct mach_header* mh, intptr_t slide)
 {
 	static int queued;
-	Dl_info di;
 	(void) slide;
-	if (queued || !dladdr(mh, &di) || !shim_is_uikitcore(di.dli_fname))
+	if (queued || !shim_is_uikitcore(shim_image_name(mh)))
 		return;
 	queued = 1;
 	dispatch_async_f(dispatch_get_main_queue(), (void*) getenv("X86SIM_AX_DYLIB"), shim_ax_load);

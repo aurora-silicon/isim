@@ -5,9 +5,23 @@ edition = "2021"
 description = "x86Sim: native Linux side of the iOS-simulator Metal stand-in (VKMTL protocol -> metal2vulkan-runtime on Vulkan)"
 license = "GPL-2.0-or-later OR LGPL-3.0-or-later"
 
+[features]
+# Apple-compiled shaders through Borealis, with no translation (docs/NATIVE.md, "Native AGX").
+native-agx = []
+# Test builds only (suite and selftest kits): the device enables ray tracing where the driver offers it. A shipping
+# build leaves it out and makes no ray tracing state: no simulator client can use ray tracing yet (MTLSimDevice
+# answers supportsRaytracing NO). The feature goes once clients can, and ray tracing then follows the device's
+# capability alone.
+ray-tracing-test = []
+# Test builds only (a device session's kit): MTLVK_TEST_OFFERS_OFF names GPU features an app is told are not there
+# (src/offers.rs), to run a session's tests without one that fails. A shipping build has no such switch: what an app is
+# told follows the GPU and the rows of simshim_features.h.
+offers-test = []
+
 [dependencies]
 metal2vulkan-runtime = { path = "../../external/metal2vulkan/crates/metal2vulkan-runtime" }
 metal2vulkan = { path = "../../external/metal2vulkan/crates/metal2vulkan" }
+metal2vulkan-air = { path = "../../external/metal2vulkan/crates/metal2vulkan-air" }
 libc = "0.2"
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
 

@@ -357,13 +357,15 @@ publish wakes Linux readers through a futex on the ring's seq word (ring version
 
 - **GPU completion**: with Metal, a present is copied once every command buffer committed before its
   `SFBSwapchainSwapSubmit` has completed; a 1 s watchdog copies anyway.
-- **Backpressure**: a swap begins (`SFBSwapchainSwapBegin`) only once fewer than `SIMFB_MAX_INFLIGHT` (default 1) of
+- **Backpressure**: a swap begins (`SFBSwapchainSwapBegin`) only once fewer than `SIMFB_MAX_INFLIGHT` of
   the display's presents still wait for the GPU, cut at `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off),
   as on Apple's simulator, where the render server cannot start a frame before a swapchain surface is free. Without
   it the render server encoded frames as fast as the CPU went and a slow GPU built up a queue of about half a
   second, most of it frames that were then dropped.
+  The limit defaults to 1. It rises to 2 when the display has dma-buf viewers and all participate in the
+  [release gate](protocols/SIMFB.md#zero-copy-dma-buf-scanout).
 - **Pacing**: a completed present is published at the next refresh slot (`SIMFB_HZ`, default 60; 0 = at once); a newer
-  ready present replaces one still waiting.
+  ready present replaces one still waiting. Ring readers and dma-buf viewers alike get at most the refresh rate.
 - **Repeated frames**: a present equal to the latest frame is not copied (visionOS composites a still scene at
   60 fps); the latest slot is republished at most once a second. The ring has 3 slots, and after
   `SIMFB_RING_IDLE_MS` (default 1500) without a new frame the slots other than the latest are given back to the

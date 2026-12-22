@@ -6,6 +6,10 @@
 //! another slot gets a new one): MTLVK_DEVICE_ID="<uuid>,<vendor>:<device>" takes the first that matches. "cpu" is a
 //! software device (lavapipe: everything on the CPU, no GPU at all), "auto" (or unset) mtlvk's own pick. The loader's
 //! order, which MTLVK_DEVICE=<n> indexes, can change between boots.
+//!
+//! Only auto picks a device by itself. A choice that names no usable device (cpu without a software driver, a GPU
+//! taken out) ends mtlvk with what is missing (`refusal`): serving on another device put work meant for the CPU on the
+//! computer's GPU.
 
 use metal2vulkan_runtime::PhysicalDevice;
 use std::io::Write;
@@ -80,9 +84,9 @@ fn uuid_str(u: &[u8; 16]) -> String {
 pub fn want() -> String {
     match std::env::var("MTLVK_DEVICE_ID").map(|v| v.trim().to_string()) {
         Ok(v) if !v.is_empty() && v != "auto" => v,
-        _ => match std::env::var("MTLVK_DEVICE").ok().and_then(|v| v.trim().parse::<usize>().ok()) {
-            Some(n) => format!("index:{n}"),
-            None => "auto".into(),
+        _ => match std::env::var("MTLVK_DEVICE").map(|v| v.trim().to_string()) {
+            Ok(n) if !n.is_empty() && n != "auto" => format!("index:{n}"),
+            _ => "auto".into(),
         },
     }
 }
@@ -101,13 +105,18 @@ fn data_home() -> Option<std::path::PathBuf> {
     std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/share")))
 }
 
-/// Whether a lavapipe is installed where the Vulkan loader looks by itself (the distribution's package)
-fn system_lavapipe() -> bool {
+/// Where the Vulkan loader looks for drivers by itself
+fn icd_dirs() -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<std::path::PathBuf> = ["/usr/share/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/etc/vulkan/icd.d"].iter().map(Into::into).collect();
     if let Some(d) = data_home() {
         dirs.push(d.join("vulkan/icd.d"));
     }
-    dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("lvp_icd"))
+    dirs
+}
+
+/// Whether a lavapipe is installed where the Vulkan loader looks by itself (the distribution's package)
+fn system_lavapipe() -> bool {
+    icd_dirs().iter().filter_map(|d| std::fs::read_dir(d).ok()).flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("lvp_icd"))
 }
 
 /// A software Vulkan driver's manifest to add to the loader's search: MTLVK_LAVAPIPE_ICD, else
@@ -124,6 +133,28 @@ fn lavapipe_icd() -> Option<String> {
         return None;
     }
     bundled_dir().map(|d| d.join("lvp_icd.json").to_string_lossy().into_owned())
+}
+
+/// Where a software Vulkan driver was looked for, for a `cpu` that found none
+fn lavapipe_looked() -> String {
+    // the loader then loads these alone and ignores VK_ADD_DRIVER_FILES (prepare_loader)
+    for k in ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"] {
+        if let Some(v) = std::env::var_os(k).filter(|v| !v.is_empty()) {
+            return format!("{k}={} limits the Vulkan loader to drivers that give no CPU device", v.to_string_lossy());
+        }
+    }
+    if let Some(p) = lavapipe_icd() {
+        let there = std::path::Path::new(&p).exists();
+        return format!("{p} {}", if there { "is there, but the Vulkan loader got no CPU device from it" } else { "does not exist" });
+    }
+    if system_lavapipe() {
+        return "the installed lavapipe (lvp_icd) is there, but the Vulkan loader got no CPU device from it".into();
+    }
+    let mut at: Vec<String> = icd_dirs().iter().map(|d| d.join("lvp_icd*.json").display().to_string()).collect();
+    at.extend(data_home().map(|d| d.join("x86sim/lavapipe/lvp_icd.json").display().to_string()));
+    let exe = std::env::current_exe().ok();
+    at.extend(exe.as_deref().and_then(|e| e.parent()?.parent()).map(|d| d.join("lavapipe/lvp_icd.json").display().to_string()));
+    format!("looked for {}", at.join(", "))
 }
 
 /// A host with no Vulkan loader at all (a server, a container): load the copy beside the bundled lavapipe, so the
@@ -233,14 +264,41 @@ fn named(g: &[Gpu], want: &str) -> Option<usize> {
     })
 }
 
-/// The index mtlvk serves on, and a note when the choice named no usable device (then it is auto's)
-pub fn pick(g: &[Gpu], want: &str) -> Option<(usize, Option<String>)> {
+/// The index mtlvk serves on. Only auto picks by itself: a choice that names no usable device is an error that says
+/// what is missing, never another device.
+pub fn pick(g: &[Gpu], want: &str) -> Result<usize, String> {
     if want == "auto" {
-        return auto(g).map(|i| (i, None));
+        return auto(g).ok_or_else(|| "none is above metal2vulkan-runtime's floor (mtlvk --floor names what each lacks)".into());
     }
-    match named(g, want) {
-        Some(i) => Some((i, None)),
-        None => auto(g).map(|i| (i, Some(format!("no usable Vulkan device matches {want}: mtlvk's own pick instead")))),
+    named(g, want).ok_or_else(|| refusal(g, want, &lavapipe_looked()))
+}
+
+/// Why `want` cannot be served; `looked`: where a software driver was looked for
+fn refusal(g: &[Gpu], want: &str, looked: &str) -> String {
+    let lacks = |x: &Gpu| format!("{} is there, but below metal2vulkan-runtime's floor: it lacks {}", x.name, x.missing.join("; "));
+    if want == "cpu" {
+        let why = match g.iter().find(|x| x.kind == "cpu") {
+            Some(x) => lacks(x),
+            None => format!("there is no software Vulkan driver (lavapipe): {looked}. Install your distribution's (Arch: vulkan-swrast; Debian, Ubuntu, Fedora: mesa-vulkan-drivers), build x86Sim's own with build/lavapipe.sh, or name one with MTLVK_LAVAPIPE_ICD=<lvp_icd.json>"),
+        };
+        return format!("cpu was asked for, and {why}. No GPU is used instead");
+    }
+    // the named device itself, when only the floor keeps it out
+    let below: Vec<Gpu> = g.iter().map(|x| Gpu { usable: true, missing: x.missing.clone(), name: x.name.clone(), driver: String::new(), uuid: x.uuid.clone(), driver_uuid: String::new(), ..*x }).collect();
+    if let Some(x) = named(&below, want).filter(|_| !want.starts_with("index:")).map(|i| &below[i]) {
+        return format!("{want} was asked for: {}. No other device is used instead", lacks(x));
+    }
+    let have: Vec<String> = g.iter().filter(|x| x.usable).map(|x| format!("{} ({})", x.name, x.id())).collect();
+    let have = if have.is_empty() { "none".into() } else { have.join(", ") };
+    format!("{want} was asked for, and no usable Vulkan device matches it (there: {have}). No other device is used instead; auto lets mtlvk pick")
+}
+
+/// The Vulkan instance could not be made: for `cpu`, also which software driver is missing (the loader gives no
+/// instance when it has no driver at all)
+pub fn no_instance(e: impl std::fmt::Display) -> String {
+    match want().as_str() {
+        "cpu" => format!("Vulkan instance: {e}: {}", refusal(&[], "cpu", &lavapipe_looked())),
+        _ => format!("Vulkan instance: {e}"),
     }
 }
 
@@ -364,14 +422,40 @@ mod tests {
             g(1, "cpu", "6d657361-3236-2e32-2e35-000000000000", 0x10005, 0),
             g(2, "discrete", "db9f2c19-5281-1700-f6e4-7ed08fa734f0", 0x10de, 0x2b85),
         ];
-        assert_eq!(pick(&l, "auto").unwrap(), (2, None));
-        assert_eq!(pick(&l, "cpu").unwrap(), (1, None));
-        assert_eq!(pick(&l, "00000000-7a00-0000-0000-000000000000,1002:13c0").unwrap(), (0, None));
+        assert_eq!(pick(&l, "auto").unwrap(), 2);
+        assert_eq!(pick(&l, "cpu").unwrap(), 1);
+        assert_eq!(pick(&l, "00000000-7a00-0000-0000-000000000000,1002:13c0").unwrap(), 0);
         // the UUID changed (another PCI slot): vendor:device
-        assert_eq!(pick(&l, "11111111-7a00-0000-0000-000000000000,1002:13c0").unwrap(), (0, None));
-        assert_eq!(pick(&l, "DB9F2C1952811700F6E47ED08FA734F0").unwrap(), (2, None));
-        assert_eq!(pick(&l, "index:0").unwrap(), (0, None));
-        assert!(pick(&l, "ffffffff-0000-0000-0000-000000000000").unwrap().1.is_some());
+        assert_eq!(pick(&l, "11111111-7a00-0000-0000-000000000000,1002:13c0").unwrap(), 0);
+        assert_eq!(pick(&l, "DB9F2C1952811700F6E47ED08FA734F0").unwrap(), 2);
+        assert_eq!(pick(&l, "index:0").unwrap(), 0);
         assert_eq!(l[2].id(), "db9f2c19-5281-1700-f6e4-7ed08fa734f0,10de:2b85");
+    }
+    /// A choice that is not there never becomes another device: only auto picks one by itself
+    #[test]
+    fn a_missing_choice_is_refused() {
+        let mut l = vec![
+            g(0, "discrete", "db9f2c19-5281-1700-f6e4-7ed08fa734f0", 0x10de, 0x2b85),
+            g(1, "integrated", "00000000-7a00-0000-0000-000000000000", 0x1002, 0x13c0),
+        ];
+        assert_eq!(pick(&l, "auto").unwrap(), 0);
+        for want in ["cpu", "ffffffff-0000-0000-0000-000000000000,8086:1234", "index:2", "index:x", "CPU", ","] {
+            assert!(pick(&l, want).is_err(), "{want} picked a device");
+        }
+        let e = refusal(&l, "cpu", "looked for /a/lvp_icd.json");
+        assert!(e.contains("there is no software Vulkan driver (lavapipe): looked for /a/lvp_icd.json. Install") && e.ends_with("No GPU is used instead"), "{e}");
+        let e = refusal(&l, "ffffffff-0000-0000-0000-000000000000,8086:1234", "");
+        assert!(e.starts_with("ffffffff-0000-0000-0000-000000000000,8086:1234 was asked for") && e.contains("g0 (db9f2c19-5281-1700-f6e4-7ed08fa734f0,10de:2b85), g1 ("), "{e}");
+        // there, but below the floor: it says what the device lacks
+        l.push(g(2, "cpu", "6d657361-3236-2e32-2e35-000000000000", 0x10005, 0));
+        for x in &mut l[1..] {
+            x.usable = false;
+            x.missing = vec!["VK_KHR_swapchain".into()];
+        }
+        let e = pick(&l, "cpu").unwrap_err();
+        assert!(e.contains("g2 is there, but below metal2vulkan-runtime's floor: it lacks VK_KHR_swapchain"), "{e}");
+        let e = pick(&l, "1002:13c0").unwrap_err();
+        assert!(e.contains("g1 is there, but below metal2vulkan-runtime's floor: it lacks VK_KHR_swapchain"), "{e}");
+        assert!(pick(&[], "auto").is_err() && pick(&[], "cpu").is_err());
     }
 }

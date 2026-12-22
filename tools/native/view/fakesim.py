@@ -232,7 +232,10 @@ def main():
                 c, _ = srv.accept()
                 clients[c] = b""
                 continue
-            d = s.recv(65536)
+            try:
+                d = s.recv(65536)
+            except OSError:   # a client that closed with our reply unread
+                d = b""
             if not d:
                 del clients[s]
                 s.close()

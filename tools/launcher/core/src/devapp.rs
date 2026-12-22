@@ -18,8 +18,16 @@
 //!     The provisioning profile is left in the bundle (inert in the simulator), and .dSYM folders (a hosted test
 //!     bundle's, which Xcode writes into the app) are left out of the signing.
 //!
+//!   - Metal API the simulator runtime lacks (crate::flatmetal: the Metal 4 classes): imports of it from Metal are
+//!     retargeted to flat lookup, which binds them to libsimshim's. A binary that imports Swift Metal API the runtime
+//!     lacks from libswiftMetal loads libswiftMetal_x86sim.dylib in its place (copied into Frameworks/), which has it
+//!     and re-exports the rest. A simulator build that has such imports is copied, retargeted and re-signed the same
+//!     way.
+//!   - MetalFX, which the runtime does not have at all: a binary that loads it loads host/metalfx's MetalFX.framework
+//!     (copied into Frameworks/) in its place, by the same load-command rewrite; a simulator build too.
+//!
 //! The input is never changed: an .app is copied (reflink where the file system can) to a work dir, and that copy is
-//! converted. A simulator .app passes through untouched.
+//! converted. Any other simulator .app passes through untouched.
 use crate::macho::{Fat, CPU_TYPE_ARM64, MH_MAGIC, MH_MAGIC_64};
 use anyhow::{bail, Context, Result};
 use serde::Serialize;
@@ -102,6 +110,12 @@ pub struct Binary {
     pub dropped_slices: Vec<String>,
     /// has entitlements in its signature (kept)
     pub entitlements: bool,
+    /// imports of Metal API the runtime lacks (crate::flatmetal), retargeted to libsimshim by flat lookup
+    pub flat_imports: usize,
+    /// imports of Swift Metal API the runtime lacks, bound from libswiftMetal_x86sim.dylib in place of libswiftMetal
+    pub swift_overlay_imports: usize,
+    /// loads MetalFX, which the runtime lacks: bound to host/metalfx's MetalFX.framework, copied into Frameworks/
+    pub metalfx: bool,
     pub changed: bool,
 }
 
@@ -651,6 +665,32 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     anyhow::ensure!(!exe.is_empty() && files.contains(&src.join(&exe)), "{}: its executable {exe:?} (CFBundleExecutable) is missing or not a Mach-O", src.display());
     let mut bins = vec![];
     let mut problems = vec![];
+    let mut legacy = vec![];
+    // the Metal API the libsimshim of the app's platform defines (crate::flatmetal)
+    let exe_platform = std::fs::read(src.join(&exe)).ok().and_then(|b| arm64_range(&b).ok().and_then(|(r, ..)| scan_thin(&b[r]).ok())).map(|s| s.platform).unwrap_or(2);
+    let shim = crate::flatmetal::simshim_path(exe_platform);
+    let metal_api = crate::flatmetal::simshim_symbols(&shim).unwrap_or_else(|e| {
+        notes.push(format!("no libsimshim to bind Metal 4 API from ({e:#}): its imports are left as they are"));
+        Default::default()
+    });
+    // the Swift Metal overlay: what it exports goes through it, not flat lookup to libsimshim
+    let overlay = crate::flatmetal::overlay_path(exe_platform).map(|p| crate::flatmetal::overlay(&p));
+    let (overlay, overlay_err) = match overlay {
+        Some(Ok(o)) => (Some(o), None),
+        Some(Err(e)) => (None, Some(format!("{e:#}"))),
+        None => (None, None),
+    };
+    let flat_api: std::collections::HashSet<String> = match &overlay {
+        Some(o) => metal_api.difference(&o.symbols).cloned().collect(),
+        None => metal_api.clone(),
+    };
+    // MetalFX: the runtime has none; host/metalfx's goes in the app
+    let metalfx = crate::flatmetal::metalfx_path(exe_platform).map(|p| crate::flatmetal::metalfx(&p));
+    let (metalfx, metalfx_err) = match metalfx {
+        Some(Ok(f)) => (Some(f), None),
+        Some(Err(e)) => (None, Some(format!("{e:#}"))),
+        None => (None, Some("there is one for iOS only".into())),
+    };
     for f in &files {
         let rel = f.strip_prefix(&src).unwrap_or(f).to_string_lossy().into_owned();
         let bytes = std::fs::read(f)?;
@@ -661,7 +701,14 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
                 continue;
             }
         };
-        let s = scan_thin(&bytes[range]).with_context(|| rel.clone())?;
+        let s = scan_thin(&bytes[range.clone()]).with_context(|| rel.clone())?;
+        let swift = match &overlay {
+            Some(o) => crate::flatmetal::overlay_imports(&bytes[range.clone()], o).with_context(|| rel.clone())?.len(),
+            None => 0,
+        };
+        let fx = crate::flatmetal::loads(&bytes[range.clone()], crate::flatmetal::METALFX).with_context(|| rel.clone())?;
+        let flat = crate::flatmetal::scan(&bytes[range], &flat_api).with_context(|| rel.clone())?;
+        legacy.extend(flat.legacy.iter().map(|l| format!("{rel}: {l}")));
         bins.push(Binary {
             path: rel,
             platform: s.platform,
@@ -669,6 +716,9 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
             encrypted: s.encrypted,
             dropped_slices: dropped,
             entitlements: s.entitlements.is_some(),
+            flat_imports: flat.retargeted.len(),
+            swift_overlay_imports: swift,
+            metalfx: fx,
             changed: false,
         });
     }
@@ -683,16 +733,29 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     anyhow::ensure!(problems.is_empty(), "can't run in the simulator: {}", problems.join("; "));
     let other: Vec<String> = bins.iter().filter(|b| !matches!(b.platform, 0 | 2 | 3 | 4 | 11) && !is_simulator(b.platform)).map(|b| format!("{} ({})", b.path, b.platform_name)).collect();
     anyhow::ensure!(other.is_empty(), "built for another platform: {}", other.join(", "));
-    let needs = bins.iter().any(|b| simulator_of(b.platform).is_some() || !b.dropped_slices.is_empty());
-    if !needs {
+    if !legacy.is_empty() {
+        notes.push(format!("Metal API the simulator runtime lacks, bound with dyld-info opcodes (not retargeted: they fail to bind): {}", legacy.join(", ")));
+    }
+    let device = bins.iter().any(|b| simulator_of(b.platform).is_some() || !b.dropped_slices.is_empty());
+    let flat: usize = bins.iter().map(|b| b.flat_imports).sum();
+    let swift: usize = bins.iter().map(|b| b.swift_overlay_imports).sum();
+    let fx = bins.iter().filter(|b| b.metalfx).count();
+    if !device && flat == 0 && swift == 0 && fx == 0 {
         kind = if kind == "app" { "simulator app" } else { kind };
         return Ok(Prepared { app: src, kind: kind.into(), converted: false, binaries: bins, notes, ..Default::default() });
     }
     if kind == "app" {
-        kind = "device app";
+        kind = if device { "device app" } else { "simulator app" };
     }
     if !convert {
-        notes.push("a device build: install converts it for the simulator".into());
+        notes.push(if device {
+            "a device build: install converts it for the simulator"
+        } else if flat + swift > 0 {
+            "uses Metal API the simulator runtime lacks: install retargets it to libsimshim"
+        } else {
+            "loads MetalFX, which the simulator runtime lacks: install binds it to host/metalfx's MetalFX.framework"
+        }
+        .into());
         return Ok(Prepared { app: src, kind: kind.into(), converted: false, binaries: bins, notes, ..Default::default() });
     }
 
@@ -711,6 +774,8 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     let ents_dir = work.join("entitlements");
     std::fs::create_dir_all(&ents_dir)?;
     let mut scoped: Vec<(String, PathBuf)> = vec![];
+    let mut no_room = vec![];
+    let mut fx_no_room = vec![];
     for b in bins.iter_mut() {
         let p = dst.join(&b.path);
         let mut bytes = std::fs::read(&p)?;
@@ -718,7 +783,31 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
         let img = &mut bytes[range];
         let ents = scan_thin(img)?.entitlements;
         let changed = retag_thin(img).with_context(|| b.path.clone())?;
-        if changed || thinned {
+        // its Swift Metal imports through the overlay; with no room for the rpath, flat lookup to libsimshim as before
+        let mut api = &flat_api;
+        let mut relinked = false;
+        if let (Some(o), true) = (&overlay, b.swift_overlay_imports > 0) {
+            let main_rpath = if b.path == exe { &["@executable_path/Frameworks"][..] } else { &[] };
+            match crate::flatmetal::relink(img, o, &crate::flatmetal::frameworks_rpath(&b.path), main_rpath).with_context(|| b.path.clone())? {
+                crate::flatmetal::Relink::Done { .. } => relinked = true,
+                crate::flatmetal::Relink::NoRoom => {
+                    no_room.push(b.path.clone());
+                    b.swift_overlay_imports = 0;
+                    api = &metal_api;
+                }
+            }
+        }
+        // MetalFX through the app's copy; there is nothing to fall back on without room for the rpath
+        if let (Some(f), true) = (&metalfx, b.metalfx) {
+            let main_rpath = if b.path == exe { &["@executable_path/Frameworks"][..] } else { &[] };
+            match crate::flatmetal::relink_metalfx(img, f, &crate::flatmetal::frameworks_rpath(&b.path), main_rpath).with_context(|| b.path.clone())? {
+                crate::flatmetal::Relink::Done { .. } => relinked = true,
+                crate::flatmetal::Relink::NoRoom => fx_no_room.push(b.path.clone()),
+            }
+        }
+        let flat = crate::flatmetal::retarget(img, api).with_context(|| b.path.clone())?;
+        b.flat_imports = flat.retargeted.len();
+        if changed || thinned || relinked || !flat.retargeted.is_empty() {
             std::fs::write(&p, img)?;
             b.changed = true;
         }
@@ -731,6 +820,43 @@ fn prepare_opts(input: &Path, work: &Path, convert: bool) -> Result<Prepared> {
     let dropped: Vec<String> = bins.iter().filter(|b| !b.dropped_slices.is_empty()).map(|b| format!("{} ({})", b.path, b.dropped_slices.join(", "))).collect();
     if !dropped.is_empty() {
         notes.push(format!("kept the arm64 slice only: {}", dropped.join("; ")));
+    }
+    let flat: usize = bins.iter().map(|b| b.flat_imports).sum();
+    if flat > 0 {
+        let n = bins.iter().filter(|b| b.flat_imports > 0).count();
+        notes.push(format!("{flat} import(s) of Metal API the simulator runtime lacks (Metal 4) bound to libsimshim ({}) by flat lookup, in {n} binar{}", shim.display(), if n == 1 { "y" } else { "ies" }));
+    }
+    let swift: usize = bins.iter().map(|b| b.swift_overlay_imports).sum();
+    if let (Some(o), true) = (&overlay, swift > 0) {
+        let fw = dst.join("Frameworks");
+        std::fs::create_dir_all(&fw)?;
+        std::fs::copy(&o.path, fw.join(crate::flatmetal::OVERLAY_FILE)).with_context(|| o.path.display().to_string())?;
+        let n = bins.iter().filter(|b| b.swift_overlay_imports > 0).count();
+        notes.push(format!("{swift} import(s) of Swift Metal API the simulator runtime lacks bound to Frameworks/{} (from {}) in place of libswiftMetal, in {n} binar{}", crate::flatmetal::OVERLAY_FILE, o.path.display(), if n == 1 { "y" } else { "ies" }));
+    }
+    if !no_room.is_empty() {
+        notes.push(format!("no header room for an rpath to Frameworks/ (Swift Metal imports left on flat lookup to libsimshim): {}", no_room.join(", ")));
+    }
+    if let (Some(f), true) = (&metalfx, fx > fx_no_room.len()) {
+        let to = dst.join("Frameworks").join(crate::flatmetal::METALFX_DIR);
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        if to.symlink_metadata().is_ok() {
+            notes.push(format!("replaced the app's own Frameworks/{}", crate::flatmetal::METALFX_DIR));
+            std::fs::remove_dir_all(&to).with_context(|| to.display().to_string())?;
+        }
+        let out = Command::new("cp").args(["-R", "--reflink=auto"]).arg(&f.dir).arg(&to).output().context("copying MetalFX.framework")?;
+        anyhow::ensure!(out.status.success(), "cp: {}", String::from_utf8_lossy(&out.stderr).trim());
+        let n = fx - fx_no_room.len();
+        notes.push(format!("MetalFX (the simulator runtime has none) bound to Frameworks/{} (from {}) in {n} binar{}", crate::flatmetal::METALFX_DIR, f.dir.display(), if n == 1 { "y" } else { "ies" }));
+    }
+    if !fx_no_room.is_empty() {
+        notes.push(format!("no header room for an rpath to Frameworks/: MetalFX is not bound and these do not load: {}", fx_no_room.join(", ")));
+    }
+    if let (Some(e), true) = (&metalfx_err, fx > 0) {
+        notes.push(format!("no MetalFX.framework ({e}; host/metalfx/build.sh builds it, X86SIM_METALFX_FRAMEWORK names one): {fx} binar{} that load MetalFX do not load", if fx == 1 { "y" } else { "ies" }));
+    }
+    if let (Some(e), true) = (&overlay_err, flat + swift > 0) {
+        notes.push(format!("no Swift Metal overlay ({e}): Swift Metal imports the runtime lacks are bound by flat lookup to libsimshim, which has only some"));
     }
     let plists = retag_plists(&dst)?;
     notes.push(format!("Info.plist platform keys set to the simulator in {plists} bundle(s)"));

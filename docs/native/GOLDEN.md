@@ -1,6 +1,6 @@
 # Golden-device seeding (native isim)
 
-Goal: a new device's **first** boot behaves like a warm boot: home in about 10 s, with icons and wallpaper in the first home frame. Measured on m3 (sbp + GPU), a first boot takes 42–45 s to home, and icons fill in another 10–15 s after that. A warm boot of the same device reaches home in 10.0 s with everything drawn by home+1 s.
+Goal: a new device's **first** boot behaves like a warm boot: home in about 10 s, with icons and wallpaper in the first home frame. Measured on an M3 Pro (sbp + GPU), a first boot takes 42–45 s to home, and icons fill in another 10–15 s after that. A warm boot of the same device reaches home in 10.0 s with everything drawn by home+1 s.
 
 ## What a first boot does that a warm boot doesn't
 
@@ -11,7 +11,7 @@ Everything below lives in `<dev>/data`:
 | Data migration (com.apple.datamigrator) | `data/Library/Preferences`, migration markers |
 | containermanagerd creates the system, plugin and app-group containers (UUID dirs) | `data/Containers/**`, containermanagerd's DB |
 | lsd / installd / pkd register every app and plugin | lsd csstore, `data/Library/MobileInstallation`, pkd DB |
-| iconservicesagent renders the icon store | `data/Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/<uuid>/` |
+| iconservicesagent renders the icon store (on the GPU; kept only for the render stack that drew it, section 5) | `data/Containers/Shared/SystemGroup/systemgroup.com.apple.lsd.iconscache/Library/Caches/com.apple.IconsCache/<uuid>/` |
 | MTLCompilerService compiles RenderBox's pipelines (the grey icon placeholders) | `__METAL_CACHE__` inside that IconsCache dir (MTLSetShaderCachePath) |
 | PosterBoard builds the poster/wallpaper snapshots | PosterBoard's container |
 
@@ -86,7 +86,33 @@ On another Mac it simply misses and recompiles, so it isn't part of the key.
    capabilities, audio plists, var/run. It keeps the golden's IconState.plist and preferences.
 3. UDID: the new device's own UDID replaces the golden's (same 36-char length) in `meta.udid_files` only.
 
-### 5. Expected result and how it will be checked on m3
+### 5. Icon store: kept only for the render stack that drew it
+
+iconservicesagent draws every app icon on the GPU once (RenderBox, through Metal, so through mtlvk and Borealis or the
+translating path) and keeps the bitmaps in the icon store, with RenderBox's pipeline cache in `__METAL_CACHE__`. It
+keeps them across boots, and nothing in our stack tells it that the pixels behind them changed. So a store drawn
+by a render stack with a bug shows that bug on every later Home, whatever kit or mode boots the device, and a golden
+carries it into every device seeded from it. That happened on Neo: the store of its `agxtest` device, drawn into by
+kits since 12-16 06:55Z, held a Safari icon drawn as a plain blue circle (and streaked Settings-row icons), and every
+12-16 kit showed it in the dock, native and plain, while M3, M4 and M5 drew the compass (M3's device store had
+streaked Settings-row icons too). Neo's golden `24C64-6bc8564fd65e` was clean: its Safari bitmaps decode to the
+compass. With the store dropped the same kit drew the compass in both modes.
+
+So the store is tied to the stack that drew it:
+- `<dev>/data/var/isim/icons.render` names the render stack that drew the store. Goldens carry it with `data/`.
+- `build.sh boot` computes this boot's id before it starts anything, from what the boot runs: a hash of mtlvk, the
+  Vulkan driver (`ISIM_AGX_ICD`, the libraries of `VK_DRIVER_FILES` / `VK_ICD_FILENAMES`), simshim and metalhostd,
+  plus `native` or `plain`. Nothing overrides it, and nothing skips the check.
+- `mkdev.py --icons <id> <dev>` keeps the store when the stamp matches, else drops every `com.apple.IconsCache` of the
+  device's system group containers and stamps the id. A store with no stamp (every golden made before this) goes too.
+
+Cost: the first boot of a device with a new stack draws its icons again. On Neo (12-16, boot27e kit) that boot reached
+home in 21.85 s, against 21.1–23.9 s for warm-store boots of the same device, and its Home shot had every icon. Boots
+with the same stack keep the store, so warm boots and a golden's first boot are unchanged. A kit or mode change now
+shows that stack's own icons, so a Home shot is evidence for the stack that took it, not for whichever stack drew the
+store first.
+
+### 6. Expected result and how it will be checked
 
 - Seeded first boot: home ≈ warm (10 s, against 42–45 s cold), and `tools/native/run.sh 0 1 2` shows icons and wallpaper at home+1 s.
 - iconservicesagent log: no "delete previous cache" or "Cache reset". No datamigrator run, no MTLCompilerService.

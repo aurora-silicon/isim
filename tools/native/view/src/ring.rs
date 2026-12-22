@@ -23,9 +23,18 @@ pub struct Slot {
     pub idx: usize,
     pub seq: u64,
     pub t_ns: u64,
+    pub age_us: u32,
     pub w: u32,
     pub h: u32,
     pub stride: u32,
+}
+
+impl Slot {
+    // simfb advances its slot for every changed frame. A full rotation can put
+    // a new frame at the displayed index, even if its dimensions are unchanged.
+    pub fn is_republish(&self, idx: usize, seq: u64, nslots: u32) -> bool {
+        self.idx == idx && self.seq.wrapping_sub(seq) < u64::from(nslots)
+    }
 }
 
 pub struct Ring {
@@ -101,7 +110,7 @@ impl Ring {
 
     pub fn slot(&self, i: usize) -> Slot {
         let o = 64 + 32 * i;
-        Slot { idx: i, seq: self.u64(o), t_ns: self.u64(o + 8), w: self.u32(o + 16), h: self.u32(o + 20), stride: self.u32(o + 24) }
+        Slot { idx: i, seq: self.u64(o), t_ns: self.u64(o + 8), w: self.u32(o + 16), h: self.u32(o + 20), stride: self.u32(o + 24), age_us: self.u32(o + 28) }
     }
 
     /// The newest published frame, if any
@@ -209,13 +218,15 @@ impl Waiter {
     pub fn start(ring: Arc<Ring>, efd: i32) -> Waiter {
         let stop = Arc::new(AtomicBool::new(false));
         let (r, s) = (ring.clone(), stop.clone());
+        // Take the baseline before returning control to the event loop. The
+        // first publish can precede the waiter thread's first instruction.
+        let mut last = ring.seq() as u32;
         let th = std::thread::Builder::new()
             .name("ring".into())
             .spawn(move || {
                 let poll = if r.version >= 2 { None } else { Some(Duration::from_millis(8)) };
                 // SAFETY: seq_word points into r's mapping, alive while r is
                 let word = unsafe { &*r.seq_word() };
-                let mut last = word.load(Ordering::Acquire);
                 while !s.load(Ordering::Acquire) {
                     futex_wait(word, last, poll);
                     let now = word.load(Ordering::Acquire);
@@ -235,11 +246,21 @@ impl Waiter {
 impl Drop for Waiter {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        futex_wake(self.ring.seq_word());
         if let Some(t) = self.th.take() {
-            let _ = t.join();
+            wake_and_join(self.ring.seq_word(), t);
         }
     }
+}
+
+// The shared sequence belongs to simfb. We cannot increment it to make
+// FUTEX_WAIT fail if the worker was between the stop check and the syscall
+// at shutdown. Retry only during teardown, with no idle wakeups in use.
+fn wake_and_join(word: *const AtomicU32, thread: std::thread::JoinHandle<()>) {
+    while !thread.is_finished() {
+        futex_wake(word);
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let _ = thread.join();
 }
 
 /// Fast bounding-box diff of two BGRA/XRGB framebuffers.
@@ -280,10 +301,9 @@ pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Opt
         let o = y * stride;
         let pa = &prev[o..o + row_bytes];
         let pb = &curr[o..o + row_bytes];
-        if pa == pb {
-            continue;
-        }
-        if x_min > 0 {
+        // Only a change outside the accumulated bounds can expand them.
+        // Compare those strips in bulk before locating the edge pixel.
+        if x_min > 0 && pa[..x_min * 4] != pb[..x_min * 4] {
             for x in 0..x_min {
                 let p = x * 4;
                 if pa[p..p + 4] != pb[p..p + 4] {
@@ -292,7 +312,7 @@ pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Opt
                 }
             }
         }
-        if x_max < w {
+        if x_max < w && pa[x_max * 4..] != pb[x_max * 4..] {
             for x in (x_max..w).rev() {
                 let p = x * 4;
                 if pa[p..p + 4] != pb[p..p + 4] {
@@ -313,7 +333,42 @@ pub fn diff_pixels(prev: &[u8], curr: &[u8], w: u32, h: u32, stride: u32) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::diff_pixels;
+    use super::*;
+
+    #[test]
+    fn teardown_handles_a_wait_that_starts_after_the_stop_signal() {
+        let seq = Arc::new(AtomicU32::new(3));
+        let worker_seq = seq.clone();
+        let worker = std::thread::spawn(move || {
+            // Simulate preemption after the stop check. Bound the test if
+            // the wakeup is lost and no further frames arrive.
+            std::thread::sleep(Duration::from_millis(10));
+            futex_wait(Arc::as_ptr(&worker_seq), 3, Some(Duration::from_secs(2)));
+        });
+        let start = std::time::Instant::now();
+        wake_and_join(Arc::as_ptr(&seq), worker);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(seq.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn distinguish_republish_from_slot_reuse() {
+        let s = Slot { idx: 2, seq: 12, t_ns: 0, age_us: 0, w: 8, h: 4, stride: 32 };
+        assert!(s.is_republish(2, 11, 3));
+        assert!(!s.is_republish(2, 9, 3));
+        assert!(!s.is_republish(1, 11, 3));
+        assert!(!s.is_republish(2, 13, 3));
+    }
+
+    #[test]
+    fn diff_expands_both_edges_on_later_rows() {
+        let a = [0u8; 4 * 64];
+        let mut b = a;
+        for (x, y) in [(7, 0), (2, 1), (13, 1), (6, 2), (9, 3)] {
+            b[y * 64 + x * 4 + 3] = 1;
+        }
+        assert_eq!(diff_pixels(&a, &b, 15, 4, 64), Some((2, 0, 12, 4)));
+    }
 
     #[test]
     fn diff_identical_and_single_pixel() {

@@ -3,26 +3,41 @@
 (tests/ci/guest-binaries.toml maps each to its sources and build command).
 
   tests/ci/guest_binaries.py [--base REV]
+  tests/ci/guest_binaries.py --built SCRIPT PLATFORM NAME ...   the build scripts: SCRIPT (in build/) just made NAMEs
+  tests/ci/guest_binaries.py --record BINARY ...                the build scripts: BINARYs were just made
+  tests/ci/guest_binaries.py --accept GROUP WHY                 by hand: GROUP's binaries stand for the sources as they
+                                                                are now, though not rebuilt (a comment-only change)
 
-Always (the whole tree):
+Always (the whole tree, so a merge that brings a source without its binary is found too):
+  - tests/ci/guest-binaries.lock has, for each committed Mach-O, its sha256 and the hash of the sources and the build
+    commands it was made from. Both are what is in the tree: a source changed since, or another binary, is an error.
+    Only the build scripts (and --accept) write the file.
+  - a group names every file its sources include by "name"
   - every committed Mach-O is in a group of guest-binaries.toml (or its fixtures)
-  - each binary is built for the platform its directory is for (arm64 = iOS simulator, arm64-tvos = tvOS simulator, ...)
+  - each binary is built for the platform its directory is for (arm64 = iOS simulator, arm64-tvos = tvOS simulator, ...;
+    host/simhost/simhost and simhost-arm64 are macOS, x86_64 and arm64)
   - the source hashes committed beside xcrt, simswt and coremlc (*.src, which x86sim compares to decide whether to
     rebuild) are those of the sources
 Against REV (the working tree compared with a pull request's base; default: the merge commit's first parent in a
 pull_request run, nothing in another Actions run, else the merge base with origin/main):
-  - a changed source rebuilds every binary of its group, on every platform
   - a binary changes only with a source of its group
   - a changed binary carries no builder's home directory (the build scripts build in a fixed directory)
 
-A deliberate exception (a comment-only source change that leaves the binary as it was, a rebuild of unchanged source
-that fixes an older build) is a line in the pull request's description or a commit message of the change:
+A deliberate exception to the last (a rebuild of unchanged source that fixes an older build) is a line in the pull request's description or a commit message of the change:
   Guest-binaries: <group> <why>
 CI cannot rebuild the binaries itself: their SDKs (sdks/) come from each developer's Xcode.xip."""
 import fnmatch, hashlib, json, os, re, struct, subprocess, sys, tomllib
 from fitlib import ROOT, base_rev, error, git, tracked, warning
 
 CONFIG = "tests/ci/guest-binaries.toml"
+LOCK = "tests/ci/guest-binaries.lock"
+LOCK_HEAD = """\
+# What each committed guest binary was built from (tests/ci/guest_binaries.py): its path, its sha256, the hash of its
+# group's sources and build commands. Written by the build scripts, not by hand; after a merge conflict here, rebuild.
+# A reason at the end of a line: the binary was not rebuilt for these sources (guest_binaries.py --accept).
+"""
+SHIMS, DIAG, SIMHOST = "build/mac-build-arm64-shims.sh", "build/mac-build-diag.sh", "build/mac-build-simhost.sh"
+INCLUDE = re.compile(r'(?m)^[ \t]*#[ \t]*(?:include|import|embed)[ \t]+"([^"]+)"')
 MAGIC = {b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
 CPU = {0x0100000C: "arm64", 0x01000007: "x86_64"}
 PLATFORM = {1: "macOS", 2: "iOS", 3: "tvOS", 4: "watchOS", 7: "iOS simulator", 8: "tvOS simulator",
@@ -58,6 +73,8 @@ def expected(path):
     """the (cpu, platform) a binary's place says it is for"""
     if path == "host/simhost/simhost":
         return "x86_64", 1
+    if path == "host/simhost/simhost-arm64":
+        return "arm64", 1
     if path.endswith(".mac"):
         return "arm64", 1
     for key, p in (("tvos", 8), ("watchos", 9), ("xros", 12)):
@@ -125,6 +142,102 @@ def stamps():
     return out
 
 
+def read(path):
+    with open(os.path.join(ROOT, path), "rb") as f:
+        return f.read()
+
+
+def recipe(build):
+    """the commands of a group's build line, without comments: the target's case in the shims script, or all of a script
+    that builds one kind of thing. Empty for the test programs (one script with a line for each)"""
+    if m := re.match(re.escape(SHIMS) + r" (\w+)", build):
+        text = read(SHIMS).decode()
+        case = re.search(r"(?ms)^%s\)$(.*?)^(?:\w+|\*)\)" % m[1], text)
+        if not case:
+            raise SystemExit(f"{SHIMS} has no case {m[1]}), which {CONFIG} names")
+        text = case[1]
+    elif m := re.match("|".join(map(re.escape, (DIAG, SIMHOST))), build):
+        text = read(m[0]).decode()
+    else:
+        return b""
+    return "\n".join(ln for ln in text.split("\n") if ln.strip() and not ln.lstrip().startswith("#")).encode()
+
+
+def sources_hash(build, srcs):
+    h = hashlib.sha256(recipe(build))
+    for f in sorted(srcs):
+        h.update(f"\0{f}\0{hashlib.sha256(read(f)).hexdigest()}".encode())
+    return h.hexdigest()[:16]
+
+
+def unlisted(srcs, files):
+    """(source, name) of the quoted includes that are a file of the tree, but not one of the group's sources. A name is
+    looked for beside its source and, as the build scripts unpack a group's files into one directory, anywhere"""
+    have, out = set(srcs), []
+    tails = {}
+    for f in files:
+        tails.setdefault(os.path.basename(f), []).append(f)
+    for s in srcs:
+        for name in INCLUDE.findall(read(s).decode("utf-8", "replace")):
+            beside = os.path.normpath(os.path.join(os.path.dirname(s), name))
+            found = [beside] if beside in files else \
+                [f for f in tails.get(os.path.basename(name), []) if ("/" + f).endswith("/" + os.path.normpath(name))]
+            if found and not have.intersection(found):
+                out.append((s, found[0]))
+    return out
+
+
+def lock_read():
+    """{binary: (sha256, sources, why)}"""
+    out = {}
+    if os.path.isfile(os.path.join(ROOT, LOCK)):
+        for ln in read(LOCK).decode().split("\n"):
+            if ln and not ln.startswith("#"):
+                path, sha, src, *why = ln.split(" ", 3)
+                out[path] = (sha, src, why[0] if why else "")
+    return out
+
+
+def lock_write(lock):
+    with open(os.path.join(ROOT, LOCK), "w") as f:
+        f.write(LOCK_HEAD + "".join(" ".join(filter(None, (p, *lock[p]))) + "\n" for p in sorted(lock)))
+
+
+def record(gs, pick, why=""):
+    """writes the lock's lines of the binaries for which pick(group's name, build line, binary); returns them"""
+    lock, done = lock_read(), []
+    for name, build, bins, srcs in gs:
+        for b in bins:
+            if pick(name, build, b):
+                lock[b] = (hashlib.sha256(read(b)).hexdigest(), sources_hash(build, srcs), why)
+                done.append(b)
+    known = {b for _, _, bins, _ in gs for b in bins}
+    lock_write({b: v for b, v in lock.items() if b in known})
+    return done
+
+
+def writer(argv, config):
+    """--built, --record, --accept"""
+    # a source or binary that is new and not in the index yet counts too (git add comes after the build)
+    files = sorted({*tracked(), *(p for p in git("ls-files", "-oz", "--exclude-standard").split("\0")
+                                  if p and not p.startswith("external/"))})
+    gs, (what, *args) = groups(config, files), argv
+    if what == "--built":
+        script, platform, *names = args
+        ids = {"ios": 7, "tvos": 8, "watchos": 9, "xros": 12}
+        lines = [re.compile(re.escape(f"build/{script} {n}") + r"(?!\w)") for n in names]
+        done = record(gs, lambda g, build, b: expected(b)[1] == ids[platform] and any(r.match(build) for r in lines))
+    elif what == "--record":
+        paths = {os.path.relpath(os.path.abspath(a), ROOT) for a in args}
+        done = record(gs, lambda g, build, b: b in paths)
+    else:
+        if len(args) != 2 or not args[1].strip() or args[0] not in [g[0] for g in gs]:
+            raise SystemExit(f"--accept GROUP WHY: a group of {CONFIG} and the reason, in one argument each")
+        done = record(gs, lambda g, build, b: g == args[0], " ".join(args[1].split()))
+    print(f"{LOCK}: {len(done)} recorded" + "".join(f"\n  {b}" for b in done))
+    return 0
+
+
 def notes(base):
     """Guest-binaries: lines of the change (commit messages since base, the pull request's description) -> groups"""
     text = ""
@@ -142,6 +255,8 @@ def notes(base):
 def main(argv):
     with open(os.path.join(ROOT, CONFIG), "rb") as f:
         config = tomllib.load(f)
+    if argv[1:2] and argv[1] in ("--built", "--record", "--accept"):
+        return writer(argv[1:], config)
     files = tracked()
     machos = [f for f in files if is_macho(f)]
     gs = groups(config, files)
@@ -159,6 +274,24 @@ def main(argv):
             error(bins[0] if bins else CONFIG, None, f"no committed source for {', '.join(bins) or name} (group {name} of "
                                                    f"{CONFIG}): commit the source it is built from, and its line in "
                                                    f"the build script")
+    lock, fileset = lock_read(), set(files)
+    for name, build, bins, srcs in gs:
+        for s, inc in unlisted(srcs, fileset):
+            bad += 1
+            error(CONFIG, None, f"group {name}: {s} includes {inc}, which is not among the group's sources: add it")
+        want = sources_hash(build, srcs)
+        wrong = [b for b in bins if b in lock and lock[b][0] != hashlib.sha256(read(b)).hexdigest()]
+        stale = [b for b in bins if b not in lock or lock[b][1] != want]
+        for these, why in ((wrong, "not the binary that was recorded when it was built"),
+                           ([b for b in stale if b not in wrong], "built from other sources than the ones in the tree")):
+            if these:
+                bad += 1
+                error(these[0], None, f"{', '.join(these)}: {why} ({LOCK}). Rebuild every platform's with {build} and "
+                                      f"commit the binaries and {LOCK}. If only comments changed and the binary stays "
+                                      f"as it is: tests/ci/guest_binaries.py --accept {name} '<why>'")
+    for b in sorted(set(lock) - set(owner)):
+        bad += 1
+        error(LOCK, None, f"{b} is recorded but not in the tree: remove its line")
     for m in machos:
         if any(p.match(m) for p in fixtures):
             continue
@@ -195,12 +328,6 @@ def main(argv):
         for name, build, bins, srcs in gs:
             cb, cs = [b for b in bins if b in changed], [s for s in srcs if s in changed]
             noted = name in ok or "all" in ok
-            if cs and len(cb) < len(bins) and not noted:
-                bad += 1
-                stale = [b for b in bins if b not in changed]
-                error(stale[0], None, f"{', '.join(cs)} changed, but not {', '.join(stale)}: rebuild with {build} and "
-                                      f"commit every platform's binary. If the change cannot alter the binary (a "
-                                      f"comment), say so in the pull request: 'Guest-binaries: {name} <why>'")
             if cb and not cs and srcs and not noted:
                 bad += 1
                 error(cb[0], None, f"{', '.join(cb)} changed without any of its sources ({', '.join(srcs)}): commit "

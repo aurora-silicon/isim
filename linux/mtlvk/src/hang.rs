@@ -10,7 +10,7 @@
 //! (`Device::loss`: the Vulkan call, its result and the driver's fault report, where VK_EXT_device_fault gave one) is
 //! logged once, as are the Vulkan driver and its version at startup.
 
-use metal2vulkan_runtime::{Device, SharedEvent};
+use metal2vulkan_runtime::{CommandBufferError, Device, DeviceLoss, SharedEvent};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -31,8 +31,11 @@ pub struct Summary {
     /// The most threads of one direct dispatch.
     pub max_threads: u64,
     pub blits: u32,
-    /// Function names of the pipelines bound, in order, without repeats (up to a few).
+    /// Function names of the render pipelines bound, in order, without repeats (up to a few).
     pub pipelines: Vec<String>,
+    /// The compute kernels it dispatches, in order, without repeats (up to a few), apart from `pipelines`: a
+    /// frame's render functions fill those first, and a hung dispatch went unnamed (M3 boot27b plain, cb 0x701).
+    pub kernels: Vec<String>,
     /// (event id, value): the event waits and signals it encodes.
     pub waits: Vec<(u64, SharedEvent, u64)>,
     pub signals: Vec<(u64, u64)>,
@@ -47,6 +50,13 @@ impl Summary {
         }
     }
 
+    pub fn kernel(&mut self, name: Option<&str>) {
+        let name = name.unwrap_or("?");
+        if self.kernels.len() < 8 && !self.kernels.iter().any(|k| k == name) {
+            self.kernels.push(name.to_owned());
+        }
+    }
+
     fn line(&self) -> String {
         let mut s = format!("{} pass(es)", self.passes);
         if !self.targets.is_empty() {
@@ -55,6 +65,9 @@ impl Summary {
         }
         s += &format!(", {} draw(s) (+{} indirect, largest {})", self.draws, self.indirect_draws, self.max_draw);
         s += &format!(", {} dispatch(es) (+{} indirect, largest {} threads)", self.dispatches, self.indirect_dispatches, self.max_threads);
+        if !self.kernels.is_empty() {
+            s += &format!(" of {}", self.kernels.join(" "));
+        }
         s += &format!(", {} blit(s), {} VRAM-target copy-back(s)", self.blits, self.proxy_copies);
         if !self.pipelines.is_empty() {
             s += &format!(", functions: {}", self.pipelines.join(" "));
@@ -152,28 +165,13 @@ pub fn start(device: Device) {
         loop {
             std::thread::sleep(Duration::from_millis(500));
             if !loss_logged {
-                if let Some(loss) = device.loss() {
+                if device.loss().is_some() {
                     mark_lost();
                     loss_logged = true;
-                    // The runtime ends every command buffer the loss reaches DeviceLost. Recreating the device is not
-                    // done: every guest Metal object of every phone on this mtlvk lives on it, and metalhostd does
-                    // not reconnect, so those phones keep their last frame until they are restarted.
-                    eprintln!("{} mtlvk hang: DEVICE LOST at {} ({:?}): every phone on this mtlvk keeps its last frame until it is restarted", crate::conn::log_time(), loss.call, loss.result);
-                    match &loss.fault {
-                        Some(f) => {
-                            eprintln!("mtlvk hang: driver fault report: {:?}", f.description);
-                            for a in f.accesses.iter().chain(&f.instructions) {
-                                eprintln!("mtlvk hang:   {a:?}");
-                            }
-                            for p in &f.places {
-                                eprintln!("mtlvk hang:   {p}");
-                            }
-                            for (d, code, data) in &f.vendor {
-                                eprintln!("mtlvk hang:   vendor {d:?} code {code:#x} data {data:#x}");
-                            }
-                        }
-                        None => eprintln!("mtlvk hang: no driver fault report (VK_EXT_device_fault absent or empty)"),
-                    }
+                    // The command buffers the loss reached end DeviceLost and their handlers send each status and end
+                    // mtlvk (`end_if_lost`); a loss no command buffer of ours finds (a consumer's own call) ends it here.
+                    std::thread::sleep(Duration::from_millis(500));
+                    end_if_lost(None);
                 }
             }
             if !late_on {
@@ -228,4 +226,126 @@ fn log_driver(device: &Device) {
         p.vendor_id,
         p.device_id
     );
+}
+
+/// Exit status of an mtlvk that stopped on a lost device, for its runner to restart it.
+pub const LOST_EXIT: i32 = 3;
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// The one loud line of a lost device: the command buffer that found the loss and its client, or none, and the Vulkan
+/// call that lost it. None once a line was given: that thread ends the process.
+fn lost_line(found: Option<(usize, u64)>, call: &str, result: &str) -> Option<String> {
+    if ENDING.swap(true, Ordering::SeqCst) {
+        return None;
+    }
+    let what = match found {
+        Some((conn, cb)) => format!(
+            "command buffer {cb:#x} of {} failed ({call} returned {result}); its status went to its client as MTLCommandBufferStatusError",
+            who(conn)
+        ),
+        None => format!("{call} returned {result}, found by the watchdog with no command buffer failed"),
+    };
+    Some(format!("mtlvk: DEVICE LOST: {what}; mtlvk exits {LOST_EXIT} so its runner restarts it: a lost device runs no more work"))
+}
+
+/// A failed command buffer's line where the device lives (OutOfMemory, InvalidResource; NotRun is a client's own
+/// abandon or teardown): the device serves on.
+fn failed_line(conn: usize, cb: u64, error: Option<CommandBufferError>) -> Option<String> {
+    match error {
+        None | Some(CommandBufferError::NotRun) => None,
+        Some(e) => Some(format!("mtlvk: command buffer {cb:#x} of {} failed: {e:?}; its status went to its client as MTLCommandBufferStatusError", who(conn))),
+    }
+}
+
+fn report_fault(loss: &DeviceLoss) {
+    match &loss.fault {
+        Some(f) => {
+            eprintln!("mtlvk hang: driver fault report: {:?}", f.description);
+            for a in f.accesses.iter().chain(&f.instructions) {
+                eprintln!("mtlvk hang:   {a:?}");
+            }
+            for p in &f.places {
+                eprintln!("mtlvk hang:   {p}");
+            }
+            for (d, code, data) in &f.vendor {
+                eprintln!("mtlvk hang:   vendor {d:?} code {code:#x} data {data:#x}");
+            }
+        }
+        None => eprintln!("mtlvk hang: no driver fault report (VK_EXT_device_fault absent or empty)"),
+    }
+}
+
+/// x86Sim: mtlvk on a lost device. Every later commit would end DeviceLost at once while mtlvk kept serving, so the
+/// phones ran on with every draw skipped (M5 r24 godot-dodge: drm/aurora refused a submit, vkQueueSubmit2 answered
+/// ERROR_DEVICE_LOST on cb 0x1e55, and nothing said so). The device is not recreated: every guest Metal object of every
+/// phone lives on it, and metalhostd does not reconnect. So the first to find the loss, once its command buffer's
+/// status has gone to its client, logs one line naming it and its client and ends mtlvk; any other thread that finds
+/// it waits for that end. Returns where the device is not lost.
+pub fn end_if_lost(found: Option<(usize, u64)>) {
+    let Some(loss) = crate::DEVICE.get().and_then(|d| d.loss()) else { return };
+    mark_lost();
+    let Some(line) = lost_line(found, loss.call, &format!("{:?}", loss.result)) else {
+        loop {
+            std::thread::park();
+        }
+    };
+    eprintln!("{} {line}", crate::conn::log_time());
+    report_fault(&loss);
+    // the connections' writer threads send what they queued, that command buffer's status among it
+    std::thread::sleep(Duration::from_millis(250));
+    crate::quit(LOST_EXIT)
+}
+
+/// A command buffer that ended in error: a lost device ends mtlvk (`end_if_lost`), any other error is logged and
+/// the device serves on.
+pub fn failed(conn: usize, cb: u64, error: Option<CommandBufferError>) {
+    end_if_lost(Some((conn, cb)));
+    if let Some(line) = failed_line(conn, cb, error) {
+        eprintln!("{} {line}", crate::conn::log_time());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// M5 r24: the loss of a device logs one line naming the command buffer, its client and the call that lost it,
+    /// and every later command buffer that finds it logs nothing more (its thread waits for mtlvk's exit); an error
+    /// that leaves the device alive is logged and served on, a client's own abandon is not.
+    #[test]
+    fn a_lost_device_gives_one_line_naming_the_command_buffer_and_its_client() {
+        connected(7, "pid 4242 metalhostd, x86sim-godot-dodge.scope");
+        let line = lost_line(Some((7, 0x1e55)), "vkQueueSubmit2", "ERROR_DEVICE_LOST").expect("the first loss is logged");
+        for want in ["DEVICE LOST", "command buffer 0x1e55", "conn7 (pid 4242 metalhostd, x86sim-godot-dodge.scope)", "(vkQueueSubmit2 returned ERROR_DEVICE_LOST)", "MTLCommandBufferStatusError", "exits 3"] {
+            assert!(line.contains(want), "{want:?} not in {line:?}");
+        }
+        assert_eq!(lost_line(Some((7, 0x1e56)), "vkQueueSubmit2", "ERROR_DEVICE_LOST"), None);
+        assert_eq!(lost_line(None, "vkQueuePresentKHR", "ERROR_DEVICE_LOST"), None);
+        let oom = failed_line(7, 0x1e57, Some(CommandBufferError::OutOfMemory)).expect("a failed command buffer is logged");
+        assert!(oom.contains("command buffer 0x1e57 of conn7 (pid 4242") && oom.contains("OutOfMemory"), "{oom}");
+        assert_eq!(failed_line(7, 0x1e58, Some(CommandBufferError::NotRun)), None);
+        assert_eq!(failed_line(7, 0x1e59, None), None);
+        closed(7);
+    }
+
+    /// M3 boot27b: a frame's render functions filled the eight names, and the hang line of the command buffer
+    /// that wedged the GPU named none of its four dispatches. The kernels it dispatches are named by themselves.
+    #[test]
+    fn a_hang_line_names_the_kernels_it_dispatches_past_the_render_functions() {
+        let mut s = Summary::default();
+        for i in 0..10 {
+            s.pipeline(Some(&format!("VfxU10/Timg{i}")));
+        }
+        s.kernel(Some("compute_clear"));
+        s.kernel(Some("compute_average_luma"));
+        s.kernel(Some("compute_clear"));
+        s.kernel(None);
+        s.dispatches = 4;
+        s.max_threads = 2048;
+        let line = s.line();
+        assert!(line.contains("4 dispatch(es) (+0 indirect, largest 2048 threads) of compute_clear compute_average_luma ?,"), "{line}");
+        assert_eq!(s.pipelines.len(), 8);
+        let none = Summary::default().line();
+        assert!(none.contains("largest 0 threads), 0 blit(s)"), "{none}");
+    }
 }

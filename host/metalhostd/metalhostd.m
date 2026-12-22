@@ -20,6 +20,7 @@
 #include <sys/mman.h>
 #include <errno.h>
 #include <libkern/OSCacheControl.h>
+#include "simshim_tilestream.h"
 
 // marked unavailable on iOS in the SDK, but libxpc in the simulator runtime has it (MTLSimDriverHost's peer
 // listener API needs the XPC-service bootstrap we don't have)
@@ -30,6 +31,8 @@ extern id<MTLDevice> VKMTLCreateSystemDefaultDevice(void);
 extern NSArray* VKMTLCopyAllDevices(void);
 extern int VKMTLRebind(const char* image_name_part, void* real, void* ours);
 extern void VKMTLSocketAddress(struct sockaddr_un* a);
+extern uint32_t VKMTLFormatHolds(MTLTextureDescriptor* d);
+extern int VKMTLTileSample(uint64_t ask, uint64_t* sample);
 
 #define RT_MTLSIMIMPL "/System/Library/PrivateFrameworks/MTLSimImplementation.framework/MTLSimImplementation"
 
@@ -38,16 +41,50 @@ extern void VKMTLSocketAddress(struct sockaddr_un* a);
 // keeps a per-connection context { u32; dispatch_queue_t; shared_ptr<MTLSimApplicationContext> } and sets the app
 // pointer (+0x10) only in the connection's init message ("connectionType"). A secondary connection's init names its
 // primary's "processRef"; when MTLSimGlobalContext has no application for it, the pointer stays NULL and the next
-// command (deleteObject, newObjectCommand_DEPRECATED, ...) reads through it: metalhostd SIGSEGV (guest NULL read at
-// MTLSimImplementation+0x218c / +0x1f6c) and every client loses Metal. Instead such a connection is cancelled (the
+// command (deleteObject, newObjectCommand_DEPRECATED, ...) reads through it: metalhostd SIGSEGV (guest NULL read in
+// MTLSimImplementation) and every client loses Metal. Instead such a connection is cancelled (the
 // client sees XPC_ERROR_CONNECTION_INVALID) and logged.
 extern pid_t x86_xpc_connection_get_pid(xpc_connection_t c) __asm__("_xpc_connection_get_pid");
 static void (*real_set_event_handler)(xpc_connection_t, xpc_handler_t);
+// x86Sim: simshim's ask whether mtlvk holds an ETC2 or EAC texture's descriptor directly (host/simshim/compat/simshim.c,
+// shim_etc_ask): a dictionary with x86simFormatHolds on a connection of simshim's own, which never sends an init. It is
+// answered here, before MTLSimImplementation, which knows no such message, from mtlvk's FMT_HOLDS (VKMTLFormatHolds).
+// An older metalhostd cancels the connection instead (below), which simshim takes as "decode".
+static void answer_format_holds(xpc_connection_t r, xpc_object_t e) {
+	MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+	d.textureType = (MTLTextureType)xpc_dictionary_get_uint64(e, "textureType");
+	d.pixelFormat = (MTLPixelFormat)xpc_dictionary_get_uint64(e, "pixelFormat");
+	d.width = MAX(xpc_dictionary_get_uint64(e, "width"), 1);
+	d.height = MAX(xpc_dictionary_get_uint64(e, "height"), 1);
+	d.depth = MAX(xpc_dictionary_get_uint64(e, "depth"), 1);
+	d.resourceOptions = (MTLResourceOptions)xpc_dictionary_get_uint64(e, "resourceOptions");
+	d.usage = (MTLTextureUsage)xpc_dictionary_get_uint64(e, "usage");
+	uint32_t holds = VKMTLFormatHolds(d);
+	[d release];
+	xpc_object_t reply = r ? xpc_dictionary_create_reply(e) : NULL;
+	if (!reply) return;
+	xpc_dictionary_set_uint64(reply, "x86simFormatHolds", holds);
+	xpc_connection_send_message(r, reply);
+	xpc_release(reply);
+}
+// simshim's ask for the imageblockSampleLength of a tile pipeline it just had made (host/simshim/compat/simshim_tile.m,
+// XT_ASK_SAMPLE), on that connection too. No key in the reply: no such pipeline.
+static void answer_tile_sample(xpc_connection_t r, xpc_object_t e) {
+	uint64_t sample = 0;
+	const int found = VKMTLTileSample(xpc_dictionary_get_uint64(e, XT_ASK_SAMPLE), &sample);
+	xpc_object_t reply = r ? xpc_dictionary_create_reply(e) : NULL;
+	if (!reply) return;
+	if (found) xpc_dictionary_set_uint64(reply, XT_ASK_SAMPLE, sample);
+	xpc_connection_send_message(r, reply);
+	xpc_release(reply);
+}
 static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 	xpc_handler_t hc = Block_copy(h);  // MRC: kept for the connection's lifetime
 	real_set_event_handler(c, ^(xpc_object_t e) {
 		if (xpc_get_type(e) != XPC_TYPE_DICTIONARY) { hc(e); return; }
 		xpc_connection_t r = xpc_dictionary_get_remote_connection(e);
+		if (xpc_dictionary_get_value(e, "x86simFormatHolds")) { answer_format_holds(r, e); return; }
+		if (xpc_dictionary_get_value(e, XT_ASK_SAMPLE)) { answer_tile_sample(r, e); return; }
 		void** ctx = r ? (void**)xpc_connection_get_context(r) : NULL;
 		const bool init = xpc_dictionary_get_value(e, "connectionType") != NULL;
 		if (ctx && !ctx[2] && !init) {

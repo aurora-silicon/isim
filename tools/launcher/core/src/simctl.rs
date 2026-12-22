@@ -1300,7 +1300,7 @@ mod tests {
                 for _ in 0..500 {
                     if let Ok(t) = std::fs::read_to_string(&q) {
                         let _ = std::fs::remove_file(&q);
-                        for l in t.lines() {
+                        for l in t.lines().filter(|l| !l.trim().is_empty()) {
                             if let Some(rest) = l.strip_prefix("req ") {
                                 let rid = rest.split(' ').next().unwrap();
                                 std::fs::write(&log, format!("result {rid} {{\"ok\":false,\"error\":\"unknown cmd openurl\"}}\n")).unwrap();

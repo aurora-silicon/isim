@@ -1,0 +1,2 @@
+# Patch context lines carry the upstream sources' own trailing spaces.
+*.patch -whitespace

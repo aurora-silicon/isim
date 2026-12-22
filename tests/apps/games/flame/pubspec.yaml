@@ -1,0 +1,16 @@
+name: comet_current
+description: A silent portrait Flame game for measuring iOS frame and input latency.
+publish_to: none
+version: 1.0.0+1
+
+environment:
+  sdk: ">=3.11.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flame: 1.38.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter

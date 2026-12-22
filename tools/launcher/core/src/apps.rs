@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The bundle id in an .app's Info.plist (CFBundleIdentifier), XML or binary plist
 pub fn bundle_id(app: &Path) -> Option<String> {
@@ -88,13 +88,42 @@ pub fn build_of(app: &Path) -> Option<Build> {
     Some(Build { platform: crate::macho::platform_name(h.platform?), minos: crate::macho::version(h.minos?), sdk: crate::macho::version(h.sdk?) })
 }
 
+/// How long an install and an uninstall may take in the device (host/openurl/bridge.m: INSTALL_S, UNINSTALL_S), and the 30 s
+/// more a client waits, so that the answer is the device's and never "no answer" for one still at work: with the
+/// host's CPUs overcommitted 4 times, an install right after the first Home took more than the 120 s this once was.
+const INSTALL: Duration = Duration::from_secs(300 + 30);
+const UNINSTALL: Duration = Duration::from_secs(120 + 30);
+/// How often a client that still waits says so
+pub(crate) const TICK: Duration = Duration::from_secs(15);
+
+/// How far an unanswered request got
+fn progress(taken: bool) -> &'static str {
+    if taken { "taken by the phone, not finished" } else { "not taken by the phone yet" }
+}
+
 /// Sends `line` to the device's host/openurl and waits for its answer line in the openurl log (the first new line
-/// `is_answer` takes). An answer that says failed / error is an error.
-fn line_request(data: &Path, line: &str, is_answer: impl Fn(&str) -> bool, timeout: u64) -> Result<String> {
-    let answers = crate::openurl::Answers::new(data);
-    crate::openurl::enqueue(data, line)?;
-    let Some(l) = answers.wait(Duration::from_secs(timeout), |l| is_answer(l).then(|| l.to_string())) else {
-        bail!("no answer in {timeout} s (is the device booted? see {})", crate::openurl::log(data).display());
+/// `is_answer` takes). An answer that says failed / error is an error. Every `tick` without one goes to `say`: how far
+/// the request got and for how long it has waited, so that minutes on a loaded host do not look like a hang. `timeout`
+/// is for each step: for the requests before it, for the phone to take it, and for the answer after that, as the phone
+/// does one at a time. One it never took is withdrawn.
+fn line_request(data: &Path, line: &str, is_answer: impl Fn(&str) -> bool, timeout: Duration, tick: Duration, say: impl Fn(&str)) -> Result<String> {
+    let start = Instant::now();
+    let (queued, mut answers) = crate::openurl::put(data, line, true, timeout, tick, &say)?;
+    let (mut end, mut taken) = (Instant::now() + timeout, false);
+    let l = loop {
+        let left = end.saturating_duration_since(Instant::now());
+        if let Some(l) = answers.wait(left.min(tick), |l| is_answer(l).then(|| l.to_string())) {
+            break l;
+        }
+        let late = left <= tick;
+        // (withdrawn too late: the phone took it, and does it)
+        if !taken && (queued.taken() || (late && queued.withdraw())) {
+            (end, taken) = (Instant::now() + timeout, true);
+        } else if late {
+            let what = if taken { "no answer" } else { "withdrawn: not started" };
+            bail!("{what} in {} s ({}: is the device booted? see {})", timeout.as_secs(), progress(taken), crate::openurl::log(data).display());
+        }
+        say(&format!("{}, {} s so far", progress(taken), start.elapsed().as_secs()));
     };
     if l.contains("failed") || l.contains("error") {
         bail!("{l}");
@@ -182,10 +211,13 @@ fn install_app(dev: &Path, app: &Path) -> Result<String> {
         let _ = std::fs::remove_dir_all(&stage);
         anyhow::bail!("copying {} into the device failed", app.display());
     }
-    let res = line_request(&data, &format!("install {dir}/{base}"), |l| l.starts_with("install ") && l.contains(&format!("{dir}/{base}")), 120);
+    let ours = format!("{dir}/{base}");
+    let res = line_request(&data, &format!("install {ours}"), |l| l.starts_with("install ") && l.contains(&ours), INSTALL, TICK, |p| {
+        eprintln!("x86sim install: {base}: {p}")
+    });
     // #317: the staged copy goes once installd answered (ok or failed: it copied it or gave up), so
     // data/tmp/x86sim-install does not accumulate. Not on our timeout: the bridge may still be installing from it (it
-    // waits up to 300 s); a pool reset sweeps what is left (pool.rs sweep_temp_leaks).
+    // waits up to INSTALL_S); a pool reset sweeps what is left (pool.rs sweep_temp_leaks). One the phone never took goes.
     if !matches!(&res, Err(e) if e.to_string().starts_with("no answer in")) {
         let _ = std::fs::remove_dir_all(&stage);
     }
@@ -231,7 +263,9 @@ pub fn install_at(dev: &Path, input: &str) -> Result<Installed> {
 pub fn uninstall_at(dev: &Path, bundle_id: &str) -> Result<String> {
     crate::simctl::need_booted(&Dev::new(dev))?;
     let data = dev.join("data");
-    let answer = line_request(&data, &format!("uninstall {bundle_id}"), |l| l.starts_with(&format!("uninstall {bundle_id}:")), 60)?;
+    let answer = line_request(&data, &format!("uninstall {bundle_id}"), |l| l.starts_with(&format!("uninstall {bundle_id}:")), UNINSTALL, TICK, |p| {
+        eprintln!("x86sim uninstall: {bundle_id}: {p}")
+    })?;
     let Some((jc, _)) = app_aot_jc(dev).filter(|j| j.0.join("placement.txt").is_file()) else { return Ok(answer) };
     match aot_after_removal(dev, &jc) {
         Some(l) => Ok(format!("{answer}\n{l}")),
@@ -321,6 +355,46 @@ pub fn list(inst: &Instance) -> Result<String> {
 pub fn terminate(inst: &Instance, bundle_id: &str) -> Result<String> {
     crate::simctl::terminate(&crate::simctl::Dev::of(inst), bundle_id).map_err(|e| anyhow::anyhow!("terminate {bundle_id}: {e}"))?;
     Ok(String::new())
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_slow_request_says_how_far_it_got() {
+        let t = std::env::temp_dir().join(format!("x86sim-slow-request-{}", std::process::id()));
+        std::fs::create_dir_all(t.join("tmp")).unwrap();
+        std::fs::create_dir_all(t.join("var/log")).unwrap();
+        std::fs::write(crate::openurl::log(&t), "openurl: ready\n").unwrap();
+        let ms = Duration::from_millis;
+        let said = std::cell::RefCell::new(vec![]);
+        let ask = |timeout| line_request(&t, "install tmp/a", |l| l.starts_with("install tmp/a"), timeout, ms(200), |p| said.borrow_mut().push(p.to_string()));
+        // nobody takes it
+        let e = ask(ms(500)).unwrap_err().to_string();
+        assert!(e.contains("not taken by the phone yet"), "{e}");
+        assert!(said.borrow().iter().all(|p| p.starts_with("not taken by the phone yet, ")) && !said.borrow().is_empty(), "{said:?}");
+        assert_eq!(std::fs::read_to_string(crate::openurl::queue(&t)).unwrap(), "", "withdrawn");
+        std::fs::remove_file(crate::openurl::queue(&t)).unwrap();
+        said.borrow_mut().clear();
+        // taken at once, answered later, across several ticks
+        let phone = std::thread::spawn({
+            let t = t.clone();
+            move || {
+                while std::fs::remove_file(crate::openurl::queue(&t)).is_err() {
+                    std::thread::sleep(ms(5));
+                }
+                std::thread::sleep(ms(900));
+                use std::io::Write;
+                let mut log = std::fs::OpenOptions::new().append(true).open(crate::openurl::log(&t)).unwrap();
+                writeln!(log, "install tmp/a (x): ok").unwrap();
+            }
+        });
+        assert_eq!(ask(Duration::from_secs(30)).unwrap(), "install tmp/a (x): ok");
+        phone.join().unwrap();
+        assert!(said.borrow().iter().any(|p| p.starts_with("taken by the phone, not finished")), "{said:?}");
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 }
 
 #[cfg(test)]

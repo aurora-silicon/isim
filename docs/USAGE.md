@@ -264,6 +264,10 @@ models a 1920x1080 screen at scale 1 and a quarter of the pixels to draw.
 
 ## Device builds
 
+Known issue: a first install on a heavily loaded machine can take minutes. `x86sim install` says every 15 s how far it got
+("taken by the phone, not finished, 45 s so far"). The phone has 5 minutes for it; an install that fails for that can be
+tried again once the load is lower.
+
 `x86sim install` (and the MCP tool `app_install`, and a drop on a device in the hub) also takes what you would install on an
 iPhone: an `.ipa`, an `.xcarchive` or a device `.app`. The arm64 code is the same either way, so the conversion is
 metadata, on a copy (the input is never changed):
@@ -272,6 +276,17 @@ metadata, on a copy (the input is never changed):
   (`LC_BUILD_VERSION`, or an old `LC_VERSION_MIN_*` rewritten as one); a fat file keeps its arm64 slice;
 - each bundle's `Info.plist` names the simulator (`CFBundleSupportedPlatforms`, `DTPlatformName`, `DTSDKName`);
 - the app is re-signed ad hoc, each binary keeping the entitlements its signature had (rcodesign).
+- imports of Metal 4 API that the simulator runtime's Metal lacks (the `MTL4*` and `MTLTensor*` classes and a few
+  constants and functions) are rebound to libsimshim's copies by a flat-namespace lookup. A simulator build that uses
+  Metal 4 gets this step too (on a copy, re-signed); `x86sim devapp inspect` counts them per binary (`flat_imports`).
+- a binary that imports Swift Metal API the runtime lacks (Metal 4's Swift overlay) loads `libswiftMetal_x86sim.dylib`,
+  copied into the app's `Frameworks/`, in place of `/usr/lib/swift/libswiftMetal.dylib`, with an rpath to it
+  (`swift_overlay_imports`). Build it with `build/mac-build-arm64-shims.sh swiftmetal`, or name one with
+  `X86SIM_SWIFTMETAL_DYLIB`.
+- a binary that loads MetalFX, which the runtime does not have, loads our own `MetalFX.framework` (host/metalfx),
+  copied into the app's `Frameworks/`, in its place, with an rpath to it (`metalfx`). A simulator build gets this step
+  too. Build it with `host/metalfx/build.sh` (or `build/mac-build-arm64-shims.sh metalfx`), or name one with
+  `X86SIM_METALFX_FRAMEWORK`.
 
 Metal libraries are not rewritten: a precompiled metallib keeps its device triple, and libsimshim gives it the
 simulator's when the app loads it, so its pipelines build (`X86SIM_METAL_RETARGET=0` off; WORKAROUNDS.md).

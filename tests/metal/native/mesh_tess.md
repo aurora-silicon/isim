@@ -1,0 +1,456 @@
+# Mesh and tessellation: Apple ABI and the native AGX import
+
+Measured from `applegpu-nt` (`-platform_version macos 27.3`) output for `applegpu_g15s`, `g16g`, `g17p`
+and `g17s`. The samples are the suite3d mesh cases, plus mesh-only, object + mesh, threadgroup-array and
+triangle-patch post-tessellation vertex probes. No Apple output is checked in. `mesh.py` reads every
+field named here, and it refuses any field it does not name.
+
+## Mesh render pipelines
+
+**Script and container.** A `mesh_render_pipelines` entry (`mesh_function`, `fragment_function`, optional
+`object_function`, attachments) compiles to a gpubin with `__TEXT,__mesh`, `__fragment` and, when there is
+an object function, `__object`. Each section holds an inner Mach-O. Mesh and object metadata live in
+`__GPU_METADATA,__compute` and `__GPU_LD_MD,__compute`: both programs are compute-class.
+
+**Mesh program text.** The text holds three pieces:
+
+- `_agc.main.constant_program` at 0. For most mesh functions it is the same trivial scoreboard-wait
+  prefix as a vertex program's (`check_preamble`), so the recipe drops it and the stage has no
+  preamble. A mesh function that samples a texture (`modern_mesh_texture*`) has a constant program
+  of another form (14 bytes on G16G) on G15S, G16G and G17P, which the recipe keeps
+  as the stage's preamble, as for a vertex or fragment stage. A driver that takes `MCP`
+  (`isim_recipe_accept`) imports it (`isim_mesh_stage`) and its gen1 mesh loader runs it ahead of the
+  main program (`hk_g17p_publish_mesh_loader`). The worker sends such a mesh on G15S, G16G and G17P
+  (`mesh.CPROG_CHIPS`) to a driver with `MCP`, and refuses it by name otherwise
+  (`check_constant_program`): on G17S, whose M5 mesh program runs no constant program, and for a
+  driver without `MCP`, which refuses the stage at import. An object stage with a kept constant
+  program is refused on every chip (`isim_object_stage` imports none).
+- An outlined `_agc.mesh.write_uvb` at 0x40. It uses `allocate_uvb` and `uvst`. `uvst` with field
+  25:1 is a primitive store; the others are vertex stores. These are the encodings of Borealis'
+  `agx3_mesh_core.c`.
+- `_agc.main` at the next 64-byte boundary (0x280 on g15s for the seed, 0x2c0 on g17s).
+
+The body is relocated like a vertex body with helpers (`relocate.move`).
+
+**Special registers.** These are Borealis' `agx3_map_sr` numbers:
+
+| SR | Meaning |
+|---|---|
+| 13 | thread_index_in_threadgroup |
+| 6 / 7 | SIMD group and lane |
+| 26 | threadgroup_position_in_grid.x (y and z were not sampled) |
+| 62 / 63 | object payload address. A mesh-only program reads `threadgroups_per_grid` here, which Apple's passthrough object writes |
+| 64 / 65 | per-primitive storage address |
+
+**Uniforms.** GPU_METADATA table 0 fields:
+
+| Field | Meaning |
+|---|---|
+| 0 | GPRs / 2 |
+| 1 | uniforms / 2 |
+| 3 | pointer table bytes |
+| 9 | driver block bytes (4) |
+| 10 | driver constants |
+| 13 | literal |
+| 14 | scratch |
+| 28 | the function's own threadgroup memory bytes |
+| 32 | 3 |
+| 33 | 1 |
+
+The ranges are:
+
+- **Kind 3:** the pointer table. Pointer sources are buffer slots.
+- **Kind 0:** the driver block. Its one constant is `ComputeLocalArgumentOffset` (enum 35): the
+  threadgroup address of the mesh object.
+- **Kind 6:** the literal.
+
+The importer puts the mesh object at `ALIGN16(field 28)`. It sends that address as a literal and sizes
+threadgroup memory to the address plus mesh table field 6 plus mesh table field 28, which the program uses
+past the object (`mesh.allocation()`): 16 bytes in every suite mesh up to 4 primitives and 32 at 8, with or
+without `[[primitive_culled]]`. The gen1 chips take that total exactly, with no rounding: kit gen9-4 on G16G
+drew primitives 4 and up of two 8-primitive meshes with all-zero records when the total (48 + 336 = 384,
+64-aligned) left field 28 out, while every mesh of up to 4 primitives, whose total happened to round up by 16
+bytes or more, drew exactly. `modern_mesh_records_aligned_total` has that layout without culling, and the
+offline precheck checks every compiled mesh reply's total against the program's own sizes.
+
+**GPU_LD_MD.** The root has fields {0, 9}. Field 0 is the LD table: blob 2 `"mesh"`, blob 7 the function
+name, 31 the maximum threads. Table 9 is the mesh table:
+
+| Field | Meaning | seed | 6 vertices / 2 primitives |
+|---|---|---|---|
+| 1 | max vertices | 3 | 6 |
+| 2 | max primitives | 1 | 2 |
+| 3 | topology (0 point, 1 line, 2 triangle) | 2 | 2 |
+| 4 | output words (position 4, user words, the primitive address word) | 5 | 9 |
+| 6 | mesh object bytes in threadgroup memory | 96 | 304 |
+| 8 | per-primitive record bytes | 16 | 16 |
+| 10, 11 | unknown; not storage sizes | 40, 40 | 60, 44 |
+| 13 | output list | | |
+| 22 | the mesh threadgroup size (`maxTotalThreadsPerMeshThreadgroup`) | | |
+| 23 | 1 when the program reads `threadgroups_per_grid` from the payload | | |
+| 14, 15, 16, 17 | `[[point_size]]`, `[[clip_distance]]`, `[[viewport_array_index]]`, `[[render_target_array_index]]` (24 with the last two) | | |
+| 18, 24 | 1, 1 with `[[primitive_culled]]` | | |
+| 25, 28 | 1, 16 | | |
+
+Apple's linker leaves out every output the fragment function does not read. A mesh whose fragment function reads none
+of them, whatever its source declares, ends at the four words of the position: field 4 is 4 and field 8 is absent
+unless records stay. The importer takes 4 to 128 words, up to 256 vertices and 256 primitives, which are the M5 mesh
+state's own limits (`agx_vdm_m5_mesh_set_output_limits()`); Metal allows 512 primitives.
+
+Output list entries have a name (4), an offset in halfs (2) and a mode (3): 0 smooth, 1 flat, 2 linear,
+3 per-primitive record field. A record field is read from memory by the fragment program; it takes no
+output word and no coefficient.
+
+The primitive address is the output `agc.per_prim.primitive_address`: one flat word after the user
+words. Apple partitions the UVS words smooth, then flat, then linear, the order of `agx_assign_uvs()`
+and of the hardware varying counts.
+
+**Fragment side.** The fragment program does three things:
+
+1. It reads two flat coefficients: the rasterizer-generated primitive coefficient (CF kind 7, Borealis
+   `AGX_COEFFICIENT_SOURCE_PRIMITIVE_ID`) and the address word.
+2. It forms `record = (page & ~0xffff) | ((primitive << 2) & 0xffff)`. With the PPP mesh primitive address
+   enabled, that is exactly Borealis' `load_primitive_record()`.
+3. It loads its per-primitive inputs from the record (`lddev`).
+
+Fragment LD table 5 field 2 maps CF user index `k` to named input `ordinals[k]`, with `-1` for unused.
+
+**threadgroups_per_grid.** A program that reads it (field 23) starts main with `rld` of SR 62 (32-bit)
+and SR 63 (16-bit), the mesh payload-entry barrier (Borealis `AGX3_BARRIER_SCOPE_MESH_PAYLOAD_ENTRY`,
+fields 24=1 30=3 40=1), then `lddev` of the grid from +0. Apple's passthrough object writes that record.
+The importer rewrites the two reads into `copy` instructions of the same width from four uniform halves
+after Apple's (`agx3_patch.grid_patch`), and the barrier into NOPs. Every rewrite keeps its size, so no
+branch moves. The driver fills the halves with the address of the draw's grid (load binding 239,
+`ISIM_LOAD_MESH_GRID`): the uploaded counts, or an indirect draw's arguments. The grid is the API grid,
+since only grids the driver publishes as one launch are imported.
+
+**`[[primitive_culled]]`.** Fields 18 and 24 are 1. The mesh object (field 6) holds a cull mask, one
+word per primitive in 16-byte rows (+48 in `modern_mesh_primitive_cull`), so it is 16 bytes larger than
+the vertices alone up to 4 primitives and 32 bytes at 8 (the four suite3d cull cases); field 28 is 16 up
+to 4 primitives and 32 at 8, as without culling. After the index store, `write_uvb` hands the mask to the hardware with one more `uvst`,
+of kind 2 (field 25; kind 0 stores a vertex, kind 1 the indices), on every chip. `allocate_uvb` is the
+same instruction with or without culling: its field 13 is operand 0's last-use hint, clear here only
+because `write_uvb` reads the primitive count again. Borealis culls in software (it compacts the index
+list) and never set the hardware's cull state: kit mesh-2 on G17P drew the culled triangle (276 pixels of
+its colour where the background belongs). A driver that takes `MSH2` (`isim_recipe_accept`) sets a cull
+state from the `MSH2` trailer, but on G16G that changes nothing: kit cullprobe1 drew the culled
+primitives of all three suite3d cull cases exactly as with no cull state, byte for byte, and so did every
+variant of the state it tried, with the state emitted once, right before the draw. The worker therefore
+never imports the cull mask (`mesh.CULL_CHIPS` is empty) and takes the cull out of the program instead.
+On G15S, G16G, G17P and G17S (`mesh.DEGENERATE_CHIPS`) it rewrites the mesh function's AIR before Apple compiles
+it (`meshcull.py`): the `[[primitive_culled]]` member goes, and each primitive marked culled ends with all
+three indices equal to the first one the function wrote for it (0 when it wrote none). A zero-area
+triangle covers no sample, so it draws nothing, as a culled primitive draws nothing. The flags and the
+written indices live in two `threadgroup` arrays, cleared before a threadgroup barrier at entry and read
+after another at the function's one return, so the fix-up's index writes come last. The compiled program
+has no fields 18 and 24 and imports as a plain `MSH1` mesh. The AIR goes out to text and back through the
+toolchain's own `metal` front end, with LLVM passes off and the module's own target triple.
+
+G17S uses the same triangle index rewrite before Apple compiles the mesh.
+Its separate object program still runs as the native task stage and supplies its payload.
+The worker checks the resulting mesh metadata for residual hardware cull fields.
+Point and line meshes (no zero-area form) and functions whose mesh reaches anything but an AIR
+mesh intrinsic stay refused by name ("mesh primitive_culled is not imported on this chip",
+with the reason the rewrite does not apply).
+
+On the earlier three targets, against the gen9-2 kit drivers' accept records, the
+three mesh-only suite3d cull cases import with `VK_SUCCESS` on all three chips through importcheck, and every
+other `modern_mesh_` and `modern_object_` reply is unchanged byte for byte (`modern_object_cull` stays
+refused as an object function); no hardware row has run them yet.
+
+**Object functions.** The object program's `_agc.object.write_childcount` uses the `uvsw` encoding of
+Borealis' `agx3_gen1_mesh_object_childcount`. Object LD table 8 is {0: 8, 1: 8, 2: payload bytes,
+3: the payload's alignment, 4: object threads}. Field 2 is absent without a payload, and is
+`payloadMemoryLength` where the pipeline sets one. Field 3 is 16 for a payload with a `float4`, 4 for one of
+`uint`s, 1 for `uchar`s or none. Field 4 is `maxTotalThreadsPerObjectThreadgroup`, absent where the pipeline
+does not set it (Metal's most is then 1,024). The object and the mesh function both address the payload at the
+start of its slot (SR 62/63), whatever its alignment. If the mesh function reads `threadgroups_per_grid`, Apple's
+linker has the object store the grid there and moves the payload 16 bytes on, and field 2 counts both. That is
+Borealis' M5 record (`AGX_M5_TASK_RECORD_PAYLOAD_BYTES`). So the slot is always 16 bytes and the payload, and
+without that read its last 16 go unused. The object stores its grid in threadgroup memory, passes the object
+payload-exit barrier, and `write_childcount` publishes the grid from lanes 0, 1 and 2, a count each. Its code does
+not depend on `maxTotalThreadsPerObjectThreadgroup`, and Apple's driver launches a threadgroup of one or two threads
+at that size, so its y or z count comes from no lane. We launch it the same way, for a driver that takes `OT1`; what
+the hardware takes for such a count is for the cases `mesh_object_*_1` and `_2` to show, which write y and z into the
+pixels. Fields 0 and 1 are 8 in every capture; the importer requires that. The object's metadata is compute-class,
+its constant program is the vertex scoreboard-wait form, and it uses 16 bytes of scratch for the `bl` to
+`write_childcount`.
+
+On M5 (G17S) the object program runs as the driver's native task stage, the same launch Borealis' own
+task shaders use (`agx_nir_lower_m5_task()`): payload slot of 16 + payload bytes
+(`agx_vdm_m5_mesh_set_task_payload()`), the kernel's task mesh storage (`hk_m5_task_record()`), object
+threads = the draw's `threadsPerObjectThreadgroup`. Gen1 chips run Borealis' own task stages in software
+(a compute kernel and a NIR rewrite of the mesh), which an Apple binary cannot join. The object and mesh
+programs are the same on G15S, G16G and G17P as on G17S (the G16G and G17P object programs are identical;
+LD table 8 is the same on all four): what gen1 lacked is the memory behind the payload address and the
+mesh state of an object draw. A trace on an M3 Pro (macOS 27.2, `object_payload_amplify` and the
+mesh-only `mesh_triangle`, both pixel-exact) shows both. The object kick's tiling stage adds one
+register, the TA mesh rendering buffer M5 binds for a task stage, which the kernel provides
+(`DRM_AURORA_FEAT_TASK_MESH_STORAGE` on gen1); its thread-context cap word also differs, which the
+kernel's render plan sets. The VDM mesh state differs only in the word that holds M5's task payload slot:
+1 for the object draw, whose slot (16 + 80 bytes) fits 1 KiB, and 0 for the mesh-only one. Every other
+difference follows from the mesh programs.
+
+The G15S implementation is a private trial, and the published driver doesn't contain it. Only a target header with
+`ISIM_G15S_OBJECT_TEST` enables the import and advertises `OBJ1`. Ordinary builds also
+reject cached GEN1 object recipes. The kernel checks apply independently. A stock G15S
+lacks the required storage contract, and the trial still needs pixel verification.
+
+On G15S (`mesh.OBJECT_CHIPS`) the trial uses the render's hardware object stage, as on
+M5: Borealis (`hk_draw_mesh_gen1_object()`) sets that payload slot
+(`agx_vdm_g15s_mesh_set_object_payload()`), names the stage `DRM_ASAHI_RENDER_PROGRAM_OBJECT | TASK` in
+the render's version-2 program list, and launches the API grid in object threadgroups. The driver
+imports it on a kernel that reports task mesh storage with version-2 program lists
+(`hk_gen1_object_stage()`) and takes `OBJ1` (`isim_recipe_accept`); the worker sends gen1 objects only
+to such a driver (`mesh.check_object()`) and with a slot of at most 1 KiB (`mesh.object_slot()`), the one
+slot size measured. Objects on G16G and G17P stay refused by name ("object functions import on G17S and
+G15S only") until a capture or hardware row of their own shows their object mesh state; the gen1 draw
+refuses a grid, draw count or predicate in GPU memory, since the hardware would launch Apple's object for
+a draw that does not execute. The object's threadgroup memory is GPU_METADATA field 28: 16 bytes in the
+suite's objects, whose functions declare none, holding the grid `write_childcount` publishes, with no
+table field past it.
+
+**Object request and reply.** The request's descriptor adds `obj: <name>` and
+`object threads <T> payload <P> grid <G>` (0: unset) after `frag:`, the state an object-constants line,
+and the third record holds `MOL1`, u32 mesh-library bytes, the mesh library, then the object library.
+The reply's buffers of the object function take slot table 2 (the runtime's object table), after the
+mesh and fragment slots. The driver blob ends with an `OBJ1` section: the object's own vertex-only ISR1
+recipe framed as a driver row (chip, u32 bytes, recipe, an empty version-2 link), its program image, then
+`OBJ1` and u32 payload slot bytes, object threads, threadgroup bytes, recipe bytes and image bytes.
+`isim_import_object_mesh()` returns the task, mesh and fragment stages, and
+`isim_create_graphics_pipeline()` takes the three.
+
+## Native import (what is exact)
+
+`mesh.py` answers a `mesh ...` compiler request with an AGX1 reply: the ISR1 recipe for the mesh and
+fragment stages, a version-2 link blob and an `MSH1` trailer (`MSH2` with `[[primitive_culled]]`:
+`MSH1`, then a cull flag and the mesh object bytes). Both cover field 28 past the object in their
+threadgroup total. The recipe is the one a render pipeline gets (`recipes.pixel_state()`, `recipes.recipe()`): every
+colour format, up to eight targets, blending, write masks, `[[color(n)]]` reads, 1 to 8 samples, alpha to coverage and
+to one, depth and stencil, and the fragment function's stores to memory. Two colours of a format CORE names stay in
+CORE. Mesa's `hk_isim_mesh.h`
+`isim_import_mesh()` builds two stages:
+
+- **The mesh stage** (`MESA_SHADER_MESH`) takes the mesh table limits, the record stride, storage of
+  records × max primitives, threadgroup memory, and the UVS layout from the link. It sets
+  `mesh_primitive_page` when the program has records. The draw-time `threadsPerMeshThreadgroup` is baked
+  into the driver's mesh state, so mtlvk keeps one imported state per size.
+- **The fragment stage** comes from the dynamic fragment import, with the version-2 coefficient bindings
+  (`hk_isim_mesh_link.h`).
+
+Mesh-only pipelines launch through the driver's own predicated (gen1) or passthrough (M5) object. That
+object publishes the API grid unchanged when it fits one launch, so `threadgroup_position_in_grid` is
+exact. Grids are checked by `isim_mesh_grid_ok()`. On M5 the passthrough (Apple's own three-thread
+object) reads the grid from memory and publishes it whole in one dispatch, so every grid within
+`maxMeshWorkGroupCount` / `maxMeshWorkGroupTotalCount` is one launch, and so is an indirect grid: the
+runtime records `vkCmdDrawMeshTasksIndirectEXT` of the draw's own arguments (render command 80). Gen1
+splits Borealis' own grids past 524,287 threadgroups into launches whose rows only Borealis' programs
+rebuild, so an imported program's draw is one launch instead: the predicated object publishes the grid
+unchanged when it fits one gen1 launch (at most 1,048,575 threadgroups, y at most 65,535;
+`HK_MESH_ONE_LAUNCH_WGS`) and nothing otherwise. A larger direct grid is refused (`NativeMeshGrid`); an
+indirect grid is imported, and one past a launch draws nothing. The one-launch bound is G17P's (a launch
+of 2^20 or more runs none), taken to hold on G15S and G16G; `modern_mesh_large_grid` (524,800) and
+`modern_mesh_indirect` are its rows.
+
+**Textures and samplers.** A mesh function's bound textures and samplers use the vertex function's
+dense tables: pointer slots 49 (textures) and 53 (samplers), with the read and sampler masks of LD
+fields 9, 10 and 13. The sampler table holds the constexpr samplers (LD vector 4) after the bound ones,
+so a function with only constexpr samplers reads slot 53 with an empty sampler mask. Borealis builds the tables for the pipeline's first stage from the resource IDs the
+draw publishes (`isim_stage_tables()`), and the runtime publishes the mesh table's IDs in the vertex
+stage's place. Texture writes, image-heap constants (`is_null_texture`) and heap mode stay refused.
+
+| Imported exactly | Refused, with the reason named |
+|---|---|
+| `drawMeshThreadgroups` | object functions on G15S, G16G and G17P: no task mesh storage for render kicks there |
+| `drawMeshThreadgroupsWithIndirectBuffer`; any grid on G17S, one launch on G15S, G16G and G17P | direct grids past one launch on G15S, G16G and G17P (`NativeMeshGrid`) |
+| | `drawMeshThreadgroupsWithIndirectBuffer` with an object function (`IndirectObjectGrid`): the driver predicates the task launch with a flag Apple's object never reads |
+| object functions on G17S, with a payload of any alignment up to 16 bytes and any size, or none, as the native task stage; threadgroups of 1 or 2 threads for a driver that takes `OT1` (hardware rows pending) | a ragged `drawMeshThreads` grid with an object |
+| `threadgroups_per_grid` in the mesh function of an object pipeline | |
+| vertices of a position alone; every colour attachment a render pipeline takes | more than 256 primitives; an explicit imageblock in the fragment function; a pipeline without a fragment function, or without rasterization |
+| triangle and line meshes | point meshes. The driver draws no point without a `[[point_size]]` output, and Metal leaves a point's size undefined without one |
+| | `[[point_size]]`, `[[clip_distance]]`, `[[viewport_array_index]]`, `[[render_target_array_index]]` |
+| `[[primitive_culled]]` triangle meshes on G15S, G16G, G17P and G17S, as degenerate triangles through the AIR rewrite (`meshcull.py`; hardware rows pending) | hardware cull masks, point and line meshes and functions the rewrite does not cover |
+| `drawMeshThreads` (whole threadgroups, Metal's measured rule) | |
+| `threadgroups_per_grid` (field 23) without an object function, through the grid patch | |
+| per-vertex smooth, flat and linear outputs | |
+| per-primitive outputs | texture writes, `is_null_texture` and heap mode in the mesh function |
+| `threadgroup` arrays | textures and samplers in the object function |
+| sampled and read textures, bound and constexpr samplers in the mesh function | a mesh function with a kept constant program on G17S |
+| buffers through `setMeshBuffer` | outputs not partitioned smooth/flat/linear |
+
+**G17S mesh textures.** For all three mesh texture variants the constant program
+is `430007024220a002 0e000000` followed by 26 two-byte NOPs. The AGX3C decoder
+gives a 16-bit register copy from half 0 to half 0 and END. Its operand fields
+match the vertex and fragment identity copies. Only fields 41 and 42 differ,
+both set in this form. There is no uniform write or live input. The worker
+recognizes the entire padded prefix for mesh stages only. It preserves the
+relocated body, the texture and sampler tables and the main program's uniforms.
+A live constant input with no preamble is still rejected in `recipes.stage`.
+Any remaining constant program still requires a loader that can run it, so
+`check_constant_program` and the driver refuse it on G17S. Hardware validation
+of these three sampling cases is pending.
+
+## Tessellation
+
+**Post-tessellation vertex functions.** These compile to a vertex program whose linker stage is
+`post-tessellation-vertex-hw`: Apple uses the hardware tessellator. Witnessed on all four chips with
+`[[patch(quad, 4)]]` and `[[patch(triangle, 3)]]` functions that read `[[patch_id]]`,
+`[[position_in_patch]]`, `[[instance_id]]`, device buffers and `[[stage_in]]` control points:
+
+| Input | Where it comes from |
+|---|---|
+| SR 47 | the patch id the tessellator hands the program (`rld` with field 21 = 47) |
+| SR 48 / 49 | the domain coordinates u / v (a triangle's w is computed as 1 - u - v) |
+| driver constant `PatchID` (enum 60, argument 3) | 32 bits in the driver block. The constant program computes `h = (PatchID == 0) ? 0 : 48` into a uniform |
+| pointer source 39 | the patch index buffer. The main program guards one `lddev` with `h`: `patch_id = h ? index[SR47] : SR47` |
+| pointer / range source 45 | the base instance, as for ordinary vertex programs (`[[instance_id]]` only) |
+
+`PatchID` and source 39 appear whenever the program needs the patch id, which includes control-point
+fetches. Apple compiles the `stage_in` control-point fetch into the program like a vertex fetch.
+
+Without a patch index buffer, the importer writes `PatchID` as a zero literal and leaves source 39 a
+null pointer word. The guarded load never runs, and `patch_id` is SR 47.
+
+**Linker metadata.** GPU_LD_MD root table 6 is the tessellation table. Field 0 is 1 for a quad patch
+and absent for a triangle patch. Fields 1, 2 and 5 held 1, 1 and 2 in every sample. `bindings.py`
+refuses other fields and values.
+
+**Descriptor.** The partition mode and the step function change only the pipeline's `__descriptor`
+section (table 3.2: field 8 = step function, field 10 = partition, omitted when 0). They never change
+the program. Quad and triangle programs have the same descriptor.
+
+**Hardware records** (`lib/agx_vdm_tessellate_core.{c,h}`, identical on G15, HAL200 and HAL300):
+
+- The VDM tessellation state, 12 bytes. Header `0x40000090` is a VDM State Update with the
+  tessellation and scale words present. Word 1: partition << 30, counterclockwise << 29,
+  (maximum factor - 1, one less again for fractional odd) << 23, fixed bit 21, quads << 20,
+  float factors << 19, step function << 17, program flag << 16. Word 2: the factor scale as a half.
+  The enum values are Metal's (`MTLTessellationPartitionMode`, `MTLTessellationFactorStepFunction`,
+  `MTLWinding`).
+- The direct VDM Tessellate record, 36 bytes: the factor buffer VA, patch count, instance count,
+  base patch, base instance, instance stride in words, and the factor buffer size in words minus one.
+
+`agx_vdm_tessellation_state_pack()` is the inverse of the unpack, and the round-trip test covers it.
+
+## Tessellation import (what is exact)
+
+- **Worker.** mtlvk appends ` tess P S F M W I E` to the render header when any
+  `MTLRenderPipelineDescriptor` tessellation field differs from Metal's defaults. `batch.py` turns it
+  into Apple's pipeline keys. `bindings.py` admits the post-tessellation stage as described above.
+  The recipe carries ISR2 record `TESS` (0x21, u8 domain: 0 triangle, 1 quad). For `[[stage_in]]` the
+  record goes on with u8 count and, per `PerPatchControlPoint` or `PerPatch` layout the function fetches
+  from, u8 dense buffer binding and u32 bytes per patch (stride times the control point count from the
+  metallib's `TESS` function tag, bits 2-7, or the stride). A layout of `MTLBufferLayoutStrideDynamic`
+  (accept `TA`) has `PATCH_BIND_STRIDE` (0xFFFFFF00) plus its elements per patch instead (1 for
+  `PerPatch`, the control point count for `PerPatchControlPoint`), which the driver multiplies by the
+  stride bound at the draw. Apple's code then reads that stride from AttributeStride words beside the
+  PatchID word (`bindings.driver_constants`). Apple's fetch indexes those layouts with the
+  patch ID and is unchecked, so the patch draw refuses a bound buffer that does not hold the last
+  drawn patch. The function has no vertex ID: there is no `VERTEX` record.
+- **Driver.** `isim_cmd_draw_patches()` (`hk_isim_tess.h`) is the only way to draw a recipe with
+  `TESS`. An ordinary draw of such a pipeline is refused. The patch draw checks the factor buffer
+  against the patches and instances the step function reads. Then it flushes the graphics state like a
+  draw, so the post-tessellation program is the hardware vertex shader. In place of an Index List, the
+  stream gets the draw-state selector after a fresh bind tail (G15, G16 and G17P), the tessellation
+  state and the direct Tessellate record.
+
+| Imported | Refused by name |
+|---|---|
+| `drawPatches` with `patchStart`, `patchCount` and `instanceCount`, without a patch index buffer | patch index buffers (`PatchID` nonzero, source 39) |
+| all four partition modes, both windings, all four step functions, `maxTessellationFactor` 1-64 | `drawIndexedPatches` (control-point index buffers) |
+| `setTessellationFactorBuffer` (offset, instance stride), `setTessellationFactorScale`; `baseInstance` with Constant or PerPatch factors (the program adds it from the draw parameters, source 45, as for HAL200 direct draws; the record's base instance stays 0) | `baseInstance` other than 0 with PerInstance or PerPatchAndPerInstance factors: whether the factor address counts from it is unwitnessed |
+| half factors | float factor formats (Metal has only Half) |
+| `[[stage_in]]` control points and per-patch data (`PerPatchControlPoint` and `PerPatch` layouts) of a function with a declared control point count, each bound buffer checked against the last drawn patch; layouts of `MTLBufferLayoutStrideDynamic` at the stride bound at the draw (accept `TA`) | a function without a control point count (`[[patch(quad)]]`: Apple adds a second driver constant), a `PerVertex` layout the function fetches from |
+| | indirect patch draws, conditional rendering, pipeline-statistics queries |
+
+What the refused forms need (witnessed with applegpu-nt 27.3, g15s, not imported):
+
+- `tessellationControlPointIndexType` UInt16 or UInt32: the program gains pointer source 41 (the
+  control-point index buffer) and an 8-byte zero literal range; the index width is compiled in.
+  The indices then address the `[[stage_in]]` buffers unchecked, so an import needs a clamp in the
+  program, like the vertex ID bound, not only a per-draw pointer.
+- `[[patch(quad)]]` without a count: a second `ConstantTypePatchID` entry (argument 5, index 2), the
+  draw's control point count, which is a per-draw value rather than a literal.
+- A patch index buffer: `PatchID` nonzero and source 39 the buffer, also per draw.
+
+The tessellator's output is triangles. The draw's primitive bound is unknown, so the control stream
+does not use the small-primitive-count path (`g17p_primitive_bound`).
+
+## The simulator client (host/simshim/compat/simshim_mesh.m)
+
+An app in the simulator reaches Metal through MTLSimDriver and MetalSerializer, and neither carries mesh
+shading: MTLSimDevice's four `newRenderPipelineStateWithMeshDescriptor:` entry points abort ("not
+supported in the simulator"), and the render encoder the client gets has no object or mesh stage binds
+and no mesh draws. libsimshim adds them (`X86SIM_METAL_MESH=0` off, `=log` logs what it installs and
+every refusal):
+
+- **Pipelines.** The four entry points run Metal's own `_MTLDevice` mesh flow. It compiles each stage with
+  the simulator's compiler and builds the variants on metalhostd, as MTLSimDevice does for vertex and
+  fragment functions. That compiler's check of the function type calls
+  `abort()` for any type past kernel, so libsimshim lets object and mesh functions through it with a
+  kernel's binding-limit checks (`simshim_meshcc.h`). Metal's flow then hands the device the render pipeline
+  descriptor it made from the app's mesh descriptor, whose serializer writes no object or mesh function, so
+  libsimshim makes the `MTLMeshRenderPipelineDescriptor` again from it with the variants' functions
+  (`maxTotalThreadgroupsPerMeshGrid` has no field there: the host gets 0, no limit). That serialized
+  descriptor goes, after the `x86sim-mesh-rpd` marker, through MetalSerializer's render pipeline operation
+  (the reference comes in metalhostd's reply, as for vertex pipelines). metalhostd builds it on its
+  VKMTL device (request 60) and the reply becomes an `MTLSimRenderPipelineState`. A pipeline metalhostd or
+  mtlvk refuses comes back as nil with the host's reason: an NSError from the sync entry points, the
+  completion handler's error from the async ones.
+- **Encoder.** The object and mesh stage binds (buffers, offsets, bytes, textures, samplers) and the three
+  mesh draws go into the render stream as commands of `simshim_meshstream.h` (types 0x584d0001 and up,
+  past Apple's last, 0x98). metalhostd decodes a render segment that holds any of them in pieces around
+  them, and applies each to its VKMTL encoder as commands 75-80 and `C_RE_TEXTURE` / `C_RE_SAMPLER`
+  with stage 2 or 3.
+- **Refused by name** (the command buffer fails, with mtlvk's log "REFUSED: <text>", and none of its
+  work runs):
+  - `setObjectThreadgroupMemoryLength:atIndex: <n> bytes at index <i> (object threadgroup memory set by
+    the encoder is not carried)` for n > 0;
+  - `set{Object,Mesh}{AccelerationStructure,IntersectionFunctionTable(s),VisibleFunctionTable(s)}...
+    (acceleration structures and function tables in object and mesh functions are not carried)`;
+  - `<draw>: a size past 32 bits`, `<draw>: indirect buffer nil` (or of another class), and a bind of a
+    resource that is not the simulator's (`<selector>: a buffer of class <c>, not the simulator's`, and
+    the same for a texture or a sampler);
+  - `set{Object,Mesh}Bytes:length:atIndex:: <n> bytes` past 16 MiB;
+  - on metalhostd, a command it cannot read or one naming an object it does not have.
+- **Pipeline state.** `requiredThreadsPerObjectThreadgroup` and `requiredThreadsPerMeshThreadgroup`, which
+  `MTLSimRenderPipelineState` lacks, answer 0 in every dimension (no size required): this runtime's
+  descriptors have no field to require one.
+
+What libsimshim carries is no gap in `tests/metal/coverage/apicov-gaps.txt` and no hidden stub in
+`simshim_respond.h`, so a user app's `respondsToSelector:` answers YES for it. apicov reads the entry
+points, device hooks and encoder methods from `simshim_mesh.m`'s tables (`IMPL_TABLES`; an
+`enc_not_carried` entry refuses by name and is not counted as carried). Metal's own `supportsMeshShaders`
+still answers NO; its mesh flow and draws do not ask it (gap line tagged `later`).
+
+Tile pipelines (`newRenderPipelineStateWithTileDescriptor:` and its async forms) still abort in
+MTLSimDevice. tests/metal/mtlprobe.m's mesh checks build both kinds of pipeline, draw a triangle with
+each, and check the refusal.
+
+## Wire (vkmtl_proto.h, linux/mtlvk/src/conn/mesh.rs and conn/tess.rs)
+
+Request 60 is `MESH_RPS_NEW`: u64 id, object, mesh and fragment function; 8 × 10 u32 colour attachments
+as in `RPS_NEW`; u32 depth, stencil, samples, alpha to coverage, alpha to one, rasterization; u32
+`maxTotalThreadsPerObjectThreadgroup`, `maxTotalThreadsPerMeshThreadgroup`,
+`maxTotalThreadgroupsPerMeshGrid`, `payloadMemoryLength`.
+
+| Command | Name | Body |
+|---|---|---|
+| 75 | `C_RE_MESH_BUFFER` | u64 buffer, offset; u32 stage (2 object, 3 mesh), index |
+| 76 | `C_RE_MESH_BUFFER_OFFSET` | u64 offset; u32 stage, index |
+| 77 | `C_RE_MESH_BYTES` | u32 stage, index, length, 0; bytes |
+| 78 | `C_RE_DRAW_MESH_THREADGROUPS` | u32 grid[3], object threads[3], mesh threads[3] |
+| 79 | `C_RE_DRAW_MESH_THREADS` | u32 grid[3], object threads[3], mesh threads[3] |
+| 80 | `C_RE_DRAW_MESH_INDIRECT` | u64 buffer, offset; u32 object threads[3], mesh threads[3] |
+| 81 | `C_RE_TESS_FACTOR_BUFFER` | u64 buffer, offset; u32 instance stride, 0 (kept for the encoder's later draws) |
+| 82 | `C_RE_DRAW_PATCHES` | u32 control points, patch start, patch count, instances, base instance, 0; u64 patch index buffer, offset (a buffer is refused) |
+| 83 | `C_RE_DRAW_INDEXED_PATCHES` | as 82, then u64 control-point index buffer, offset (refused) |
+| 84 | `C_RE_TESS_FACTOR_SCALE` | f32 scale, u32 0 (1.0 until set; used only by a pipeline with the scale enabled) |
+| 94 | `C_RE_REFUSE` | u32 length, text: a render encoder call that is not carried; mtlvk fails the command buffer with the text |
+
+`RPS_NEW` (request 19) may end with a tessellation block after the vertex descriptor: u32 `'TESS'`
+(0x53534554), partition, step function, factor format, `maxTessellationFactor`, winding,
+control-point index type, factor scale enabled, each the Metal enum value. Without the block a pipeline
+has Metal's defaults (Pow2, Constant, Half, 16, Clockwise, None, disabled). The shim always sends it.
+
+Requests 61–69 stay free for this lane.

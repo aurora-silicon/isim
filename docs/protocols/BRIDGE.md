@@ -44,6 +44,14 @@ the other simctl operations call CoreSimulator.framework's `host_support_mig_*` 
 `install` / `uninstall` / URL lines) keep their names and answers, and `{"cmd": "bridge", "routine": R, "strings": [],
 "ints": [], "object": {}}` is a raw call. `host/pairsimhost` relays a paired watch's `ids_relay_*` requests.
 
+Its clients on the host (core `openurl.rs`, `tools/native/phonequeue.py`) share one queue file, `<data>/tmp/x86sim-openurl`,
+which holds one request at a time: the job reads it, removes it and does it before the next. A client never replaces a
+request that is still there. It waits its turn, says so every 15 s, and gives up when the queue has not moved for as long
+as an install may take. While it waits for an answer it holds a lock on its request's file, so a request whose client was
+killed is known and is emptied by the next client. An x86sim from before this waits 10 s and then replaces the request;
+the client of the lost one then sees its file gone, says "taken by the phone" and ends without an answer. A file that
+is no UTF-8 text is never removed by the job: delete it by hand.
+
 What is written below comes from three sources, marked where it matters: **verified** (read from the Bridge's binary:
 its MIG subsystem table, server stubs, constants, selectors and strings; RE for interoperability only, nothing of it is
 in the repo), **observed** (on a phone, through `bridge.m`, since PR #116), **inferred** (from names and call shapes,

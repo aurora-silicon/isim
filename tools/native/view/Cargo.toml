@@ -25,6 +25,7 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 # the probe's virtual keyboard
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 libc = "0.2"
+ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 
 [profile.release]
 opt-level = 3

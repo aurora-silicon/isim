@@ -1,0 +1,54 @@
+Silence the game: drop the six sound effects (the .wav files are not bundled).
+
+diff --git a/Asteroid.swiftpm/Scene/GameScene.swift b/Asteroid.swiftpm/Scene/GameScene.swift
+index faef0ee..d138ef3 100644
+--- a/Asteroid.swiftpm/Scene/GameScene.swift
++++ b/Asteroid.swiftpm/Scene/GameScene.swift
+@@ -126,7 +126,6 @@ extension GameScene {
+         timeOfLastFire = systemTime
+         ship.fillColor = kShipUnloadedColor
+         
+-        run(SKAction.playSoundFileNamed("Fire.wav", waitForCompletion: false))
+     }
+     
+     func controlFireRate(forUpdate currentTime: CFTimeInterval) {
+@@ -175,7 +174,6 @@ extension GameScene: SKPhysicsContactDelegate {
+             
+             updateAsteroidLeft()
+             
+-            run(SKAction.playSoundFileNamed("AsteroidHit.wav", waitForCompletion: false))
+             
+         // Hit Fast Fire Item
+         } else if nodeNames.contains(kGunItemName) && nodeNames.contains(kBulletName) {
+@@ -185,7 +183,6 @@ extension GameScene: SKPhysicsContactDelegate {
+             contact.bodyA.node?.removeFromParent()
+             contact.bodyB.node?.removeFromParent()
+             
+-            run(SKAction.playSoundFileNamed("BulletUp.wav", waitForCompletion: false))
+             
+         
+         // Hit Life Item
+@@ -196,7 +193,6 @@ extension GameScene: SKPhysicsContactDelegate {
+             contact.bodyA.node?.removeFromParent()
+             contact.bodyB.node?.removeFromParent()
+             
+-            run(SKAction.playSoundFileNamed("LifeUp.wav", waitForCompletion: false))
+             
+         // Ship Hit
+         } else if nodeNames.contains(kShipName) && nodeNames.contains(kAsteroidName) {
+@@ -210,7 +206,6 @@ extension GameScene: SKPhysicsContactDelegate {
+             
+             asteroidNode.removeFromParent()
+             
+-            run(SKAction.playSoundFileNamed("ShipHit.wav", waitForCompletion: false))
+         }
+     }
+     
+@@ -505,7 +500,6 @@ extension GameScene {
+         }
+         updateAsteroidLeft()
+         
+-        run(SKAction.playSoundFileNamed("WaveStart.wav", waitForCompletion: false))
+         
+     }
+     

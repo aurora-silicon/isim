@@ -1,5 +1,6 @@
 // x86Sim MetalCoverage: render passes, draws, fixed-function state, blending, MSAA, depth/stencil, layered rendering.
 #import "mtlcov.h"
+#include <objc/message.h>
 
 static NSString* const SRC = MC_MSL
 	"struct VO { float4 p [[position]]; float4 c; float ps [[point_size]]; };\n"
@@ -591,6 +592,177 @@ MC_TEST(render, occlusion_query, "MTLRenderPassDescriptor visibilityResultBuffer
 	return MC_PASS;
 }
 
+// One query a cell of an 8x8 grid: cell k of `frame` is drawn over (k + frame) % 9 of its rows, 8 samples each (0: a draw
+// that hits nothing), and the odd cells of an odd frame set their mode and draw nothing at all.
+static NSUInteger oq_want(NSUInteger k, NSUInteger frame) { return (k & 1) && (frame & 1) ? 0 : (k + frame) % 9 * 8; }
+static void oq_cells(id<MTLRenderCommandEncoder> re, NSUInteger from, NSUInteger to, NSUInteger frame)
+{
+	for (NSUInteger k = from; k < to; k++) {
+		NSUInteger rows = oq_want(k, frame) / 8;
+		[re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * k];
+		if ((k & 1) && (frame & 1)) continue;
+		[re setScissorRect:rows ? (MTLScissorRect){ k % 8 * 8, k / 8 * 8, 8, rows } : (MTLScissorRect){ 0, 0, 1, 1 }];
+		[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:rows ? 4 : 0];
+	}
+	[re setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+}
+
+// What an occlusion culler does: every frame writes its queries into one of three buffers it uses in turn and reads
+// them in the completion handler. A result left from an earlier frame, or read before the GPU wrote it, is a wrong
+// count here (in RealityKit it made meshes vanish at random).
+MC_TEST(render, occlusion_frames, "MTLRenderCommandEncoder setVisibilityResultMode:offset:;MTLCommandBuffer addCompletedHandler:") {
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLCommandQueue> q = mc_queue(dev);
+	id<MTLTexture> t = rt(dev);
+	id<MTLBuffer> vis[3];
+	for (int i = 0; i < 3; i++) memset((vis[i] = mc_buf(dev, 65 * 8)).contents, 0xcc, 65 * 8);
+	dispatch_semaphore_t room = dispatch_semaphore_create(0);  // from 0: one freed below its first value traps
+	for (int i = 0; i < 3; i++) dispatch_semaphore_signal(room);
+	__block NSUInteger wrong = 0;
+	__block NSString* first = nil;
+	NSObject* lock = [NSObject new];
+	const NSUInteger frames = 90;
+	for (NSUInteger f = 0; f < frames; f++) {
+		MC_CHECK(!dispatch_semaphore_wait(room, dispatch_time(DISPATCH_TIME_NOW, 20ll * NSEC_PER_SEC)), @"frame %lu: no completion", (unsigned long)f);
+		id<MTLBuffer> v = vis[f % 3];
+		MTLRenderPassDescriptor* rp = pass(t, MTLClearColorMake(0, 0, 0, 1));
+		rp.visibilityResultBuffer = v;
+		float c[4] = { 1, 1, 1, 1 };
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+		[re setRenderPipelineState:p]; [re setVertexBytes:c length:16 atIndex:0];
+		oq_cells(re, 0, 64, f);
+		[re endEncoding];
+		[cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+			const uint64_t* r = v.contents;
+			@synchronized (lock) {
+				if (done.error && !first) first = [NSString stringWithFormat:@"frame %lu: %@", (unsigned long)f, done.error];
+				for (NSUInteger k = 0; k < 64; k++)
+					if (r[k] != oq_want(k, f) && !wrong++ && !first)
+						first = [NSString stringWithFormat:@"frame %lu query %lu: %llu, want %lu", (unsigned long)f, (unsigned long)k, r[k],
+							(unsigned long)oq_want(k, f)];
+				if (r[64] != 0xccccccccccccccccull && !first) first = [NSString stringWithFormat:@"frame %lu wrote past its queries", (unsigned long)f];
+			}
+			dispatch_semaphore_signal(room);
+		}];
+		[cb commit];
+	}
+	for (int i = 0; i < 3; i++)
+		MC_CHECK(!dispatch_semaphore_wait(room, dispatch_time(DISPATCH_TIME_NOW, 20ll * NSEC_PER_SEC)), @"no completion at the end");
+	@synchronized (lock) { MC_CHECK(!first, @"%lu results wrong; %@", (unsigned long)wrong, first); }
+	return MC_PASS;
+}
+
+// The results on the GPU: a Private buffer written by the two encoders of a parallel encoder and, at another offset, by
+// a later pass, copied by the same command buffer.
+MC_TEST(render, occlusion_parallel_private, "MTLParallelRenderCommandEncoder renderCommandEncoder;MTLRenderPassDescriptor visibilityResultBuffer") {
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLBuffer> vis = [dev newBufferWithLength:65 * 8 options:MTLResourceStorageModePrivate], out = mc_buf(dev, 65 * 8);
+	MC_CHECK(vis, @"no private buffer");
+	id<MTLTexture> t = rt(dev);
+	MTLRenderPassDescriptor* rp = pass(t, MTLClearColorMake(0, 0, 0, 1));
+	rp.visibilityResultBuffer = vis;
+	float c[4] = { 1, 1, 1, 1 };
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:rp];
+	MC_NOTNIL(pe, nil);
+	id<MTLRenderCommandEncoder> a = [pe renderCommandEncoder], b = [pe renderCommandEncoder];
+	for (id<MTLRenderCommandEncoder> re in @[ a, b ]) { [re setRenderPipelineState:p]; [re setVertexBytes:c length:16 atIndex:0]; }
+	oq_cells(b, 32, 64, 5);
+	oq_cells(a, 0, 32, 5);
+	[a endEncoding]; [b endEncoding]; [pe endEncoding];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+	[re setRenderPipelineState:p]; [re setVertexBytes:c length:16 atIndex:0];
+	[re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:64 * 8];
+	[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[re endEncoding];
+	id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+	[be copyFromBuffer:vis sourceOffset:0 toBuffer:out destinationOffset:0 size:65 * 8];
+	[be endEncoding];
+	NSString* e = mc_run(cb);
+	MC_CHECK(!e, @"%@", e);
+	const uint64_t* r = out.contents;
+	for (NSUInteger k = 0; k < 64; k++) MC_CHECK(r[k] == oq_want(k, 5), @"query %lu: %llu, want %lu", (unsigned long)k, r[k], (unsigned long)oq_want(k, 5));
+	MC_CHECK(r[64] == 4096, @"the later pass: %llu, want 4096", r[64]);
+	return MC_PASS;
+}
+
+// The two encoders of a parallel encoder count at the same offset: one pass, so the answer is their sum or more (not
+// counted: visible), never the last encoder's own, here none.
+MC_TEST(render, occlusion_parallel_same, "MTLParallelRenderCommandEncoder renderCommandEncoder;MTLRenderPassDescriptor visibilityResultBuffer") {
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLBuffer> vis = mc_buf(dev, 16);
+	MTLRenderPassDescriptor* rp = pass(rt(dev), MTLClearColorMake(0, 0, 0, 1));
+	rp.visibilityResultBuffer = vis;
+	float c[4] = { 1, 1, 1, 1 };
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:rp];
+	MC_NOTNIL(pe, nil);
+	id<MTLRenderCommandEncoder> es[2] = { [pe renderCommandEncoder], [pe renderCommandEncoder] };
+	for (int i = 0; i < 2; i++) {
+		[es[i] setRenderPipelineState:p]; [es[i] setVertexBytes:c length:16 atIndex:0];
+		for (int at = 0; at < 2; at++) {  // offset 0: 100 then none; offset 8: 100 each
+			[es[i] setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * at];
+			[es[i] setScissorRect:(MTLScissorRect){ 0, 0, 10, 10 }];
+			[es[i] drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:i && !at ? 0 : 4];
+		}
+		[es[i] endEncoding];
+	}
+	[pe endEncoding];
+	NSString* e = mc_run(cb);
+	MC_CHECK(!e, @"%@", e);
+	const uint64_t* v = vis.contents;
+	[detail appendFormat:@"%llu %llu", v[0], v[1]];
+	MC_CHECK(v[0] >= 100 && v[1] >= 200, @": want 100 and 200 or more");
+	return MC_PASS;
+}
+
+// Results that cannot be counted answer more than was drawn, never less: an offset taken twice in a pass (Metal adds the
+// two up), and a pass that accumulates.
+MC_TEST(render, occlusion_not_less, "MTLRenderCommandEncoder setVisibilityResultMode:offset:;MTLRenderPassDescriptor visibilityResultType") {
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLBuffer> vis = mc_buf(dev, 32);
+	memset(vis.contents, 0, 32);
+	((uint64_t*)vis.contents)[3] = 7;
+	id<MTLTexture> t = rt(dev);
+	MTLRenderPassDescriptor* rp = pass(t, MTLClearColorMake(0, 0, 0, 1));
+	rp.visibilityResultBuffer = vis;
+	float c[4] = { 1, 1, 1, 1 };
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	BOOL accumulates = NO;
+	for (int i = 0; i < 2; i++) {
+		if (i) {
+			SEL type = sel_registerName("setVisibilityResultType:");  // iOS 26: not in every SDK this builds against
+			if (![rp respondsToSelector:type]) break;
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(rp, type, 1);  // MTLVisibilityResultTypeAccumulate
+			accumulates = YES;
+		}
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+		[re setRenderPipelineState:p]; [re setVertexBytes:c length:16 atIndex:0];
+		[re setScissorRect:(MTLScissorRect){ 0, 0, 10, 10 }];
+		for (int k = 0; k < (i ? 1 : 3); k++) {
+			[re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:i ? 24 : k == 1 ? 8 : 0];
+			[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		}
+		[re endEncoding];
+	}
+	NSString* e = mc_run(cb);
+	MC_CHECK(!e, @"%@", e);
+	const uint64_t* v = vis.contents;
+	[detail appendFormat:@"twice %llu once %llu accumulated %llu%s", v[0], v[1], v[3], accumulates ? "" : " (no visibilityResultType here)"];
+	MC_CHECK(v[0] >= 200 && v[1] == 100, @"twice %llu, want 200 or more; once %llu, want 100", v[0], v[1]);
+	MC_CHECK(!accumulates || v[3] >= 107, @"accumulated %llu, want 107 or more", v[3]);
+	return MC_PASS;
+}
+
 MC_TEST(render, parallel_encoder, "MTLCommandBuffer parallelRenderCommandEncoderWithDescriptor:;MTLParallelRenderCommandEncoder renderCommandEncoder") {
 	NSError* err = nil;
 	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
@@ -663,5 +835,459 @@ MC_TEST(render, depth_plane_3d, "MTLRenderPassAttachmentDescriptor depthPlane") 
 		for (int i = 0; i < W * W; i++) wrong += texels[z * W * W + i] != want;
 		MC_CHECK(wrong == 0, @"plane %d: %lu texels wrong, first %08x (want %08x)", z, (unsigned long)wrong, texels[z * W * W], want);
 	}
+	return MC_PASS;
+}
+
+// MTLBufferLayoutStrideDynamic: the stride comes with each bind. Apple's simulator client raises for any stride but
+// MTLAttributeStrideStatic, so on x86Sim libsimshim carries it to metalhostd (host/simshim/compat/simshim_carry.m).
+// Six vertices STRIDE bytes apart after LEAD bytes of filler, which a wrong stride or offset fetches: a red
+// bottom-left triangle and a blue top-right one. `form`: 0 the buffer bind, 1 the offset form after a bind at another
+// offset and stride, 2 the bytes form, 3 the array form.
+static NSString* vertex_stride(id<MTLDevice> dev, int form) {
+	enum { STRIDE = 20, LEAD = 40 };
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, SRC, &err);
+	if (!l) return [NSString stringWithFormat:@"library: %@", err];
+	MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [l newFunctionWithName:@"vdesc"];
+	d.fragmentFunction = [l newFunctionWithName:@"color"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	MTLVertexDescriptor* vd = [MTLVertexDescriptor vertexDescriptor];
+	vd.attributes[0].format = MTLVertexFormatFloat2; vd.attributes[0].offset = 0; vd.attributes[0].bufferIndex = 1;
+	vd.attributes[1].format = MTLVertexFormatUChar4Normalized; vd.attributes[1].offset = 8; vd.attributes[1].bufferIndex = 1;
+	vd.layouts[1].stride = MTLBufferLayoutStrideDynamic;
+	d.vertexDescriptor = vd;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+	if (!p) return [NSString stringWithFormat:@"pipeline: %@", err];
+	struct V { float x, y; uint8_t c[4]; } q[6] = {
+		{ -1, -1, { 255, 0, 0, 255 } }, { 1, -1, { 255, 0, 0, 255 } }, { -1, 1, { 255, 0, 0, 255 } },
+		{ 1, -1, { 0, 0, 255, 255 } }, { 1, 1, { 0, 0, 255, 255 } }, { -1, 1, { 0, 0, 255, 255 } } };
+	uint8_t data[LEAD + 6 * STRIDE];
+	memset(data, 0x3c, sizeof data);
+	for (int k = 0; k < 6; k++) memcpy(data + LEAD + k * STRIDE, &q[k], sizeof q[k]);
+	id<MTLBuffer> vb = [dev newBufferWithBytes:data length:sizeof data options:0];
+	id<MTLTexture> t = rt(dev);
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))];
+	[re setRenderPipelineState:p];
+	switch (form) {
+	case 0: [re setVertexBuffer:vb offset:LEAD attributeStride:STRIDE atIndex:1]; break;
+	case 1:
+		[re setVertexBuffer:vb offset:0 attributeStride:12 atIndex:1];
+		[re setVertexBufferOffset:LEAD attributeStride:STRIDE atIndex:1];
+		break;
+	case 2: [re setVertexBytes:data + LEAD length:6 * STRIDE attributeStride:STRIDE atIndex:1]; break;
+	default: {
+		__unsafe_unretained id<MTLBuffer> bs[1] = { vb };
+		NSUInteger os[1] = { LEAD }, ss[1] = { STRIDE };
+		[re setVertexBuffers:bs offsets:os attributeStrides:ss withRange:NSMakeRange(1, 1)];
+	}
+	}
+	[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+	[re endEncoding];
+	NSString* e = mc_run(cb);
+	if (e) return e;
+	uint32_t a = mc_texel_rgba8(t, 4, 60), b = mc_texel_rgba8(t, 60, 4);
+	if (a != RGBA(255, 0, 0, 255) || b != RGBA(0, 0, 255, 255))
+		return [NSString stringWithFormat:@"bottom-left %08x (want red) top-right %08x (want blue)", a, b];
+	return nil;
+}
+MC_TEST(render, vertex_attribute_stride_dynamic, "MTLRenderCommandEncoder setVertexBuffer:offset:attributeStride:atIndex:;"
+        "MTLBufferLayoutStrideDynamic") {
+	NSString* e = vertex_stride(dev, 0); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+MC_TEST(render, vertex_offset_attribute_stride, "MTLRenderCommandEncoder setVertexBufferOffset:attributeStride:atIndex:") {
+	NSString* e = vertex_stride(dev, 1); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+MC_TEST(render, vertex_bytes_attribute_stride, "MTLRenderCommandEncoder setVertexBytes:length:attributeStride:atIndex:") {
+	NSString* e = vertex_stride(dev, 2); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+MC_TEST(render, vertex_buffers_attribute_strides, "MTLRenderCommandEncoder setVertexBuffers:offsets:attributeStrides:withRange:") {
+	NSString* e = vertex_stride(dev, 3); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+
+// Fragment visible function tables: a fragment function that links two [[visible]] functions calls them through a
+// fragment table (left half entry 0, right half entry 1), whose entries swap between two command buffers. Plain mtlvk
+// refuses fragment function tables by name (the native path builds them): skipped there.
+static NSString* const SRC_FVFT = MC_MSL
+	"struct FO { float4 p [[position]]; };\n"
+	"vertex FO fv_quad(uint v [[vertex_id]]) {\n"
+	"  FO o; o.p = float4((v & 1) ? 1.0 : -1.0, (v & 2) ? 1.0 : -1.0, 0.5, 1); return o; }\n"
+	"[[visible]] float4 fv_red(float2 p) { return float4(1, 0, 0, 1); }\n"
+	"[[visible]] float4 fv_blue(float2 p) { return float4(0, 0, 1, 1); }\n"
+	"fragment float4 fv_frag(FO i [[stage_in]], visible_function_table<float4(float2)> t [[buffer(0)]]) {\n"
+	"  return t[i.p.x < 32.0 ? 0 : 1](i.p.xy); }\n";
+
+// pixels of `t` (64x64 RGBA8) that are not `left` in its left half or `right` in its right half
+static NSUInteger fvft_wrong(id<MTLTexture> t, uint32_t left, uint32_t right, uint32_t* first)
+{
+	uint32_t px[64 * 64];
+	[t getBytes:px bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	NSUInteger wrong = 0;
+	for (int i = 0; i < 64 * 64; i++)
+		if (px[i] != (i % 64 < 32 ? left : right) && !wrong++) *first = px[i];
+	return wrong;
+}
+
+static NSString* fvft_draw(id<MTLDevice> dev, id<MTLRenderPipelineState> p, id<MTLVisibleFunctionTable> vt, uint32_t left,
+                           uint32_t right)
+{
+	id<MTLTexture> t = rt(dev);
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 1))];
+	[re setRenderPipelineState:p];
+	[re setFragmentVisibleFunctionTable:vt atBufferIndex:0];
+	[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[re endEncoding];
+	NSString* e = mc_run(cb);
+	if (e) return e;
+	uint32_t first = 0;
+	NSUInteger w = fvft_wrong(t, left, right, &first);
+	return w ? [NSString stringWithFormat:@"%lu of 4096 pixels wrong, the first %08x", (unsigned long)w, first] : nil;
+}
+
+MC_TEST(render, fragment_function_table, "MTLRenderPipelineDescriptor setFragmentLinkedFunctions:;"
+        "MTLRenderPipelineState newVisibleFunctionTableWithDescriptor:stage:;"
+        "MTLRenderPipelineState functionHandleWithFunction:stage:;"
+        "MTLRenderCommandEncoder setFragmentVisibleFunctionTable:atBufferIndex:") {
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, SRC_FVFT, &err);
+	MC_NOTNIL(l, err);
+	id<MTLFunction> red = [l newFunctionWithName:@"fv_red"], blue = [l newFunctionWithName:@"fv_blue"];
+	MC_CHECK(red && blue, @"visible functions %@ %@", red, blue);
+	MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [l newFunctionWithName:@"fv_quad"];
+	d.fragmentFunction = [l newFunctionWithName:@"fv_frag"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+	lf.functions = @[ red, blue ];
+	d.fragmentLinkedFunctions = lf;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+	if (!p && [err.localizedDescription containsString:@"need the native path"])
+		MC_SKIPF(@"%@", err.localizedDescription);
+	MC_NOTNIL(p, err);
+	MTLVisibleFunctionTableDescriptor* vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+	vd.functionCount = 2;
+	id<MTLVisibleFunctionTable> vt = [p newVisibleFunctionTableWithDescriptor:vd stage:MTLRenderStageFragment];
+	MC_CHECK(vt, @"no fragment visible function table");
+	id<MTLFunctionHandle> hr = [p functionHandleWithFunction:red stage:MTLRenderStageFragment];
+	id<MTLFunctionHandle> hb = [p functionHandleWithFunction:blue stage:MTLRenderStageFragment];
+	MC_CHECK(hr && hb, @"function handles %@ %@", hr, hb);
+	[vt setFunction:hr atIndex:0];
+	[vt setFunction:hb atIndex:1];
+	NSString* e = fvft_draw(dev, p, vt, RGBA(255, 0, 0, 255), RGBA(0, 0, 255, 255));
+	MC_CHECK(!e, @"first entries: %@", e);
+	[vt setFunction:hb atIndex:0];
+	[vt setFunction:hr atIndex:1];
+	e = fvft_draw(dev, p, vt, RGBA(0, 0, 255, 255), RGBA(255, 0, 0, 255));
+	MC_CHECK(!e, @"swapped entries: %@", e);
+	return MC_PASS;
+}
+
+// fv_red linked with the pipeline, fv_blue (compiled to binary) added to it later: the new pipeline state's fragment
+// table holds both. Vertex binary functions link nothing: refused by name (nil).
+MC_TEST(render, fragment_add_binary_functions, "MTLRenderPipelineState newRenderPipelineStateWithAdditionalBinaryFunctions:error:;"
+        "MTLRenderPipelineState newVisibleFunctionTableWithDescriptor:stage:;"
+        "MTLRenderPipelineState functionHandleWithFunction:stage:") {
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, SRC_FVFT, &err);
+	MC_NOTNIL(l, err);
+	id<MTLFunction> red = [l newFunctionWithName:@"fv_red"];
+	MTLFunctionDescriptor* fd = [MTLFunctionDescriptor functionDescriptor];
+	fd.name = @"fv_blue";
+	fd.options = MTLFunctionOptionCompileToBinary;
+	id<MTLFunction> blue = [l newFunctionWithDescriptor:fd error:&err];
+	MC_NOTNIL(blue, err);
+	MC_CHECK(red, @"no fv_red");
+	MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [l newFunctionWithName:@"fv_quad"];
+	d.fragmentFunction = [l newFunctionWithName:@"fv_frag"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.supportAddingFragmentBinaryFunctions = YES;
+	MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+	lf.functions = @[ red ];
+	d.fragmentLinkedFunctions = lf;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+	if (!p && [err.localizedDescription containsString:@"need the native path"])
+		MC_SKIPF(@"%@", err.localizedDescription);
+	MC_NOTNIL(p, err);
+	MTLRenderPipelineFunctionsDescriptor* vadd = [MTLRenderPipelineFunctionsDescriptor new];
+	vadd.vertexAdditionalBinaryFunctions = @[ blue ];
+	MC_CHECK(![p newRenderPipelineStateWithAdditionalBinaryFunctions:vadd error:&err],
+	         @"a pipeline state with a vertex binary function added");
+	MTLRenderPipelineFunctionsDescriptor* add = [MTLRenderPipelineFunctionsDescriptor new];
+	add.fragmentAdditionalBinaryFunctions = @[ blue ];
+	err = nil;
+	id<MTLRenderPipelineState> q = [p newRenderPipelineStateWithAdditionalBinaryFunctions:add error:&err];
+	MC_NOTNIL(q, err);
+	MTLVisibleFunctionTableDescriptor* vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+	vd.functionCount = 2;
+	id<MTLVisibleFunctionTable> vt = [q newVisibleFunctionTableWithDescriptor:vd stage:MTLRenderStageFragment];
+	MC_CHECK(vt, @"no fragment visible function table");
+	id<MTLFunctionHandle> hr = [q functionHandleWithFunction:red stage:MTLRenderStageFragment];
+	id<MTLFunctionHandle> hb = [q functionHandleWithFunction:blue stage:MTLRenderStageFragment];
+	MC_CHECK(hr && hb, @"function handles %@ %@", hr, hb);
+	[vt setFunction:hr atIndex:0];
+	[vt setFunction:hb atIndex:1];
+	NSString* e = fvft_draw(dev, q, vt, RGBA(255, 0, 0, 255), RGBA(0, 0, 255, 255));
+	MC_CHECK(!e, @"added binary function: %@", e);
+	return MC_PASS;
+}
+
+// a mesh pipeline this stack refuses is nil with the reason, and the app goes on: mtlvk used to quit, or to hand out a
+// state whose draws were skipped
+static NSString* const MESH_SRC = MC_MSL
+	"struct V { float4 p [[position]]; };\n"
+	"using M = mesh<V, void, 3, 1, topology::triangle>;\n"
+	"[[mesh]] void one(M m, uint t [[thread_index_in_threadgroup]]) {\n"
+	"  V v; v.p = float4(t == 1 ? 3 : -1, t == 2 ? 3 : -1, 0.5, 1); m.set_vertex(t, v); m.set_index(t, t);\n"
+	"  if (t == 0) m.set_primitive_count(1); }\n"
+	"fragment float4 green() { return float4(0, 1, 0, 1); }\n";
+
+MC_TEST(render, refused_mesh_pipeline, "MTLDevice newRenderPipelineStateWithMeshDescriptor:options:reflection:error:") {
+	NSError* err = nil;
+	id<MTLLibrary> lib = mc_lib(dev, MESH_SRC, &err);
+	MC_NOTNIL(lib, err);
+	MTLMeshRenderPipelineDescriptor* d = [MTLMeshRenderPipelineDescriptor new];
+	d.meshFunction = [lib newFunctionWithName:@"one"];
+	d.fragmentFunction = [lib newFunctionWithName:@"green"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	d.rasterSampleCount = 3;	// no GPU has it
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+	MC_CHECK(!p, @"a state with 3 samples");
+	MC_CHECK(err.localizedDescription.length, @"no reason");
+	// the process behind the device still answers
+	id<MTLTexture> t = rt(dev);
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	[[cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 1, 0, 1))] endEncoding];
+	NSString* e = mc_run(cb);
+	MC_CHECK(!e, @"%@", e);
+	NSUInteger w = mc_count_wrong_rgba8(t, RGBA(0, 255, 0, 255), 0);
+	MC_CHECK(w == 0, @"%lu texels wrong", (unsigned long)w);
+	return MC_PASS;
+}
+
+// a mesh draw under 2 views, which this stack does not repeat for each, fails the command buffer; under 1 it draws
+MC_TEST(render, mesh_draw_amplified, "MTLRenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:") {
+	NSError* err = nil;
+	id<MTLLibrary> lib = mc_lib(dev, MESH_SRC, &err);
+	MC_NOTNIL(lib, err);
+	MTLMeshRenderPipelineDescriptor* d = [MTLMeshRenderPipelineDescriptor new];
+	d.meshFunction = [lib newFunctionWithName:@"one"];
+	d.fragmentFunction = [lib newFunctionWithName:@"green"];
+	d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+	MC_NOTNIL(p, err);
+	for (int views = 1; views <= 2; views++) {
+		id<MTLTexture> t = rt(dev);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(1, 0, 0, 1))];
+		[re setRenderPipelineState:p];
+		[re setVertexAmplificationCount:views viewMappings:NULL];
+		[re drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3, 1, 1)];
+		[re endEncoding];
+		NSString* e = mc_run(cb);
+		if (views == 2) { MC_CHECK(e, @"a mesh draw for 2 views completed"); break; }
+		MC_CHECK(!e, @"%@", e);
+		NSUInteger w = mc_count_wrong_rgba8(t, RGBA(0, 255, 0, 255), 0);
+		MC_CHECK(w == 0, @"%lu texels wrong", (unsigned long)w);
+	}
+	return MC_PASS;
+}
+
+// The encoder's own tile size is the one its pass has: a tile function dispatched over it covers every pixel once, and
+// each thread's position in the grid is the one of its tile and its place there. Over a plain and a parallel encoder,
+// for passes that name no size and hold 4 to 48 bytes a pixel, reserve 40, or name 16 x 16. The sizes are checked before
+// anything needs a tile function, so a renderer without them fails with the sizes in its detail.
+static NSString* const TILE_SRC = MC_MSL
+	"kernel void at(imageblock<COLORS, imageblock_layout_implicit> img, ushort2 l [[thread_position_in_threadgroup]],\n"
+	"  uint2 g [[threadgroup_position_in_grid]], constant uint2& size [[buffer(0)]]) {\n"
+	"  COLORS v = img.read(l); uint2 p = g * size + uint2(l); v.a += float4(p.x, p.y, g.x, g.y); img.write(v, l); }\n";
+
+typedef struct { int colours; NSUInteger sample, named, want; } TileRow;
+
+static MTLRenderPassDescriptor* tile_pass(id<MTLDevice> dev, TileRow row, id<MTLTexture> __strong* t) {
+	MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
+	for (int i = 0; i < row.colours; i++) {
+		t[i] = mc_tex(dev, MTLPixelFormatRGBA32Float, 80, 48, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		p.colorAttachments[i].texture = t[i];
+		p.colorAttachments[i].loadAction = MTLLoadActionClear;
+		p.colorAttachments[i].clearColor = MTLClearColorMake(1000, 2000, 3000, 4000);
+		p.colorAttachments[i].storeAction = MTLStoreActionStore;
+	}
+	p.imageblockSampleLength = row.sample;
+	p.tileWidth = p.tileHeight = row.named;
+	return p;
+}
+
+MC_TEST(render, tile_size, "MTLRenderCommandEncoder tileWidth;MTLRenderCommandEncoder tileHeight;MTLRenderCommandEncoder dispatchThreadsPerTile:") {
+	static const TileRow rows[] = {
+		{ 1, 0, 0, 32 }, { 2, 0, 0, 32 }, { 3, 0, 0, 16 }, { 1, 40, 0, 16 }, { 1, 0, 16, 16 },
+	};
+	const int count = sizeof rows / sizeof *rows;
+	for (int k = 0; k < 2 * count; k++) {
+		id<MTLTexture> t[3] = { nil };
+		MTLRenderPassDescriptor* p = tile_pass(dev, rows[k / 2], t);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLParallelRenderCommandEncoder> pe = k % 2 ? [cb parallelRenderCommandEncoderWithDescriptor:p] : nil;
+		id<MTLRenderCommandEncoder> re = pe ? [pe renderCommandEncoder] : [cb renderCommandEncoderWithDescriptor:p];
+		NSUInteger w = re.tileWidth, h = re.tileHeight;
+		[re endEncoding]; [pe endEncoding];
+		[detail appendFormat:@"%lux%lu ", (unsigned long)w, (unsigned long)h];
+		MC_CHECK(w == rows[k / 2].want && h == w, @"pass %d: not %lu", k / 2, (unsigned long)rows[k / 2].want);
+	}
+	id<MTLRenderPipelineState> made[4] = { nil };
+	for (int colours = 1; colours <= 3; colours++) {
+		NSString* fields = colours == 1 ? @"float4 a [[color(0)]];" : colours == 2 ? @"float4 a [[color(0)]]; float4 b [[color(1)]];"
+			: @"float4 a [[color(0)]]; float4 b [[color(1)]]; float4 c [[color(2)]];";
+		NSError* err = nil;
+		NSString* src = [NSString stringWithFormat:@"struct COLORS { %@ };\n%@", fields, TILE_SRC];
+		src = [@"#include <metal_stdlib>\nusing namespace metal;\n" stringByAppendingString:src];
+		id<MTLLibrary> lib = mc_lib(dev, src, &err);
+		MC_NOTNIL(lib, err);
+		MTLTileRenderPipelineDescriptor* d = [MTLTileRenderPipelineDescriptor new];
+		d.tileFunction = [lib newFunctionWithName:@"at"];
+		for (int i = 0; i < colours; i++) d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA32Float;
+		d.threadgroupSizeMatchesTileSize = YES;
+		made[colours] = [dev newRenderPipelineStateWithTileDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+		MC_NOTNIL(made[colours], err);
+	}
+	for (int k = 0; k < 2 * count; k++) {
+		int row = k / 2;
+		id<MTLTexture> t[3] = { nil };
+		MTLRenderPassDescriptor* p = tile_pass(dev, rows[row], t);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLParallelRenderCommandEncoder> pe = k % 2 ? [cb parallelRenderCommandEncoderWithDescriptor:p] : nil;
+		id<MTLRenderCommandEncoder> re = pe ? [pe renderCommandEncoder] : [cb renderCommandEncoderWithDescriptor:p];
+		NSUInteger w = re.tileWidth, h = re.tileHeight;
+		uint32_t size[2] = { (uint32_t)w, (uint32_t)h };
+		[re setRenderPipelineState:made[rows[row].colours]];
+		[re setTileBytes:size length:sizeof size atIndex:0];
+		[re dispatchThreadsPerTile:MTLSizeMake(w, h, 1)];
+		[re endEncoding]; [pe endEncoding];
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"pass %d: %@", row, e);
+		float px[80 * 4];
+		for (int y = 0; y < 48; y++) {
+			[t[0] getBytes:px bytesPerRow:sizeof px fromRegion:MTLRegionMake2D(0, y, 80, 1) mipmapLevel:0];
+			for (int x = 0; x < 80; x++) {
+				const float want[4] = { 1000 + x, 2000 + y, 3000 + (int)(x / w), 4000 + (int)(y / h) };
+				MC_CHECK(!memcmp(px + 4 * x, want, sizeof want), @"pass %d: (%d, %d) is %g %g %g %g", row, x, y,
+				         px[4 * x], px[4 * x + 1], px[4 * x + 2], px[4 * x + 3]);
+			}
+		}
+	}
+	return MC_PASS;
+}
+
+// an app that ignores the error and draws with the nil state: its command buffer may fail or the app may end, but Metal goes
+// on for every other app (the test after this one runs in a new process and needs it)
+MC_TEST(render, draw_with_nil_pipeline, "MTLRenderCommandEncoder setRenderPipelineState:") {
+	id<MTLRenderPipelineState> none = nil;
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(rt(dev), MTLClearColorMake(0, 0, 0, 1))];
+	[re setRenderPipelineState:none];
+	[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[re endEncoding];
+	NSString* e = mc_run(cb);
+	MC_CHECK(e, @"a command buffer that draws with no pipeline completed");
+	return MC_PASS;
+}
+
+// MTLCOV_STEADY=<s>: a frame every 16 ms for so long, each of its own colour and read back, while another process does what
+// it must not be hurt by (tools/nildraw.m). Any failed or wrong frame fails the test; it says each gap
+// over 200 ms, and the longest.
+MC_TEST(render, steady_frames, "MTLCommandBuffer waitUntilCompleted") {
+	const char* secs = getenv("MTLCOV_STEADY");
+	if (!secs) MC_SKIPF(@"MTLCOV_STEADY is not set");
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLTexture> t = rt(dev);
+	double t0 = CFAbsoluteTimeGetCurrent(), last = t0, gap = 0, at = 0;
+	int n = 0, bad = 0;
+	NSString* first = nil;
+	for (; last - t0 < atof(secs); n++) @autoreleasepool {
+		if (n == 30) { printf("MTLCOV STEADY drawing at %.3f\n", last + kCFAbsoluteTimeIntervalSince1970); fflush(stdout); }
+		int g = n % 250 + 1;
+		float c[4] = { 0, g / 255.0f, 0, 1 };
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(1, 0, 0, 1))];
+		[re setRenderPipelineState:p];
+		[re setVertexBytes:c length:16 atIndex:0];
+		[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[re endEncoding];
+		NSString* e = mc_run(cb);
+		if (!e && mc_count_wrong_rgba8(t, RGBA(0, g, 0, 255), 0)) e = @"wrong pixels";
+		double now = CFAbsoluteTimeGetCurrent();
+		if (now - last > gap) { gap = now - last; at = last; }
+		if (now - last > 0.2) printf("MTLCOV STEADY gap %.0f ms from %.3f\n", (now - last) * 1000, last + kCFAbsoluteTimeIntervalSince1970);
+		last = now;
+		if (e) {
+			if (!bad++) first = [NSString stringWithFormat:@"frame %d at %.3f: %@", n, now + kCFAbsoluteTimeIntervalSince1970, e];
+			if (bad > 20) break;
+		}
+		usleep(16000);
+	}
+	printf("MTLCOV STEADY %d frames, %d bad, longest gap %.0f ms at %.3f\n", n, bad, gap * 1000, at + kCFAbsoluteTimeIntervalSince1970);
+	fflush(stdout);
+	MC_CHECK(!bad, @"%d of %d frames, first %@", bad, n, first);
+	return MC_PASS;
+}
+
+// two views draw everything twice: added up, twice the colour. (A program that reads [[amplification_id]] needs Apple's
+// compiler; the native suite has those: modern_amplification_*.)
+// The simulator's device answers NO to supportsVertexAmplificationCount:2, as Apple's, and Metal ends an app that makes a
+// pipeline for 2; one that sets 2 on another pipeline gets 2.
+MC_TEST(render, vertex_amplification, "MTLRenderCommandEncoder setVertexAmplificationCount:viewMappings:") {
+	NSError* err = nil;
+	id<MTLLibrary> lib = mc_lib(dev, SRC, &err);
+	MC_NOTNIL(lib, err);
+	MTLRenderPipelineDescriptor* d = [MTLRenderPipelineDescriptor new];
+	d.vertexFunction = [lib newFunctionWithName:@"vquad"];
+	d.fragmentFunction = [lib newFunctionWithName:@"color"];
+	MTLRenderPipelineColorAttachmentDescriptor* a = d.colorAttachments[0];
+	a.pixelFormat = MTLPixelFormatRGBA8Unorm;
+	a.blendingEnabled = YES;
+	a.sourceRGBBlendFactor = a.destinationRGBBlendFactor = MTLBlendFactorOne;
+	a.sourceAlphaBlendFactor = a.destinationAlphaBlendFactor = MTLBlendFactorOne;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+	MC_NOTNIL(p, err);
+	MTLVertexAmplificationViewMapping none[2] = { { 0, 0 }, { 0, 0 } };
+	for (int k = 0; k < 4; k++) {	// 1 view, 2, 2 with mappings, and 2 then back to 1
+		float c[4] = { 0.2, 0.4, 0, 0.2 };
+		id<MTLTexture> t = rt(dev);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(0, 0, 0, 0))];
+		[re setRenderPipelineState:p];
+		[re setVertexBytes:c length:16 atIndex:0];
+		if (k) [re setVertexAmplificationCount:2 viewMappings:k == 2 ? none : NULL];
+		if (k == 3) [re setVertexAmplificationCount:1 viewMappings:NULL];
+		[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		[re endEncoding];
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"pass %d: %@", k, e);
+		int n = k == 1 || k == 2 ? 2 : 1;
+		NSUInteger w = mc_count_wrong_rgba8(t, RGBA(51 * n, 102 * n, 0, 51 * n), 1);
+		MC_CHECK(w == 0, @"pass %d: %lu texels wrong for %d views", k, (unsigned long)w, n);
+	}
+	return MC_PASS;
+}
+
+// Apple GPUs amplify at most 2 views: a third fails the command buffer, where the draws after it went on with the count
+// set before
+MC_TEST(render, refused_vertex_amplification, "MTLRenderCommandEncoder setVertexAmplificationCount:viewMappings:") {
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	float c[4] = { 0, 1, 0, 1 };
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(rt(dev), MTLClearColorMake(0, 0, 0, 1))];
+	[re setRenderPipelineState:p];
+	[re setVertexBytes:c length:16 atIndex:0];
+	[re setVertexAmplificationCount:3 viewMappings:NULL];
+	[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[re endEncoding];
+	MC_CHECK(mc_run(cb), @"a command buffer with 3 views completed");
 	return MC_PASS;
 }

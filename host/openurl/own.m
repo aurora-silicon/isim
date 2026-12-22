@@ -99,7 +99,7 @@ static void ownInstall(NSString* path) {
 	// installTargetType 1 = an app (IXSimpleInstaller refuses anything else: "This SPI can only install apps")
 	MSG(void, id, SEL, unsigned long)(opts, sel_getUid("setInstallTargetType:"), 1);
 	dispatch_semaphore_t done = dispatch_semaphore_create(0);
-	__block NSString* result = @"failed (no answer in 120 s)";
+	__block NSString* result = [NSString stringWithFormat:@"failed (no answer in %d s)", INSTALL_S];
 	void (^completion)(id, NSError*) = ^(id rec, NSError* err) {
 		(void)rec;
 		result = err ? [NSString stringWithFormat:@"failed %@", err] : @"ok";
@@ -107,7 +107,7 @@ static void ownInstall(NSString* path) {
 	};
 	MSG(void, id, SEL, id, BOOL, id, id)(NSClassFromString(@"IXAppInstallCoordinator"),
 		sel_getUid("installApplication:consumeSource:options:completion:"), url, NO, opts, completion);
-	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_SEC));
+	dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, INSTALL_S * NSEC_PER_SEC));
 	fprintf(logf_, "install %s (%s): %s\n", path.UTF8String, bid.UTF8String ?: "?", result.UTF8String); fflush(logf_);
 }
 

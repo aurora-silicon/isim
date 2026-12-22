@@ -1,5 +1,6 @@
 // x86Sim MetalCoverage: buffers and blit encoders.
 #import "mtlcov.h"
+#include <objc/runtime.h>
 #include <sys/mman.h>
 #include <mach/mach.h>
 
@@ -19,6 +20,111 @@ MC_TEST(buffer, storage_modes, "MTLDevice newBufferWithLength:options:;MTLDevice
 	a.label = @"a";
 	MC_CHECK([a.label isEqual:@"a"], @"label %@", a.label);
 	MC_CLIENT_CHECK(a.allocatedSize >= a.length, @"allocatedSize %lu (MTLSimResource answers 0)", (unsigned long)a.allocatedSize);
+	return MC_PASS;
+}
+
+// Private buffers up to the longest the device states, written and read at their ends by the GPU; a longer one is nil, and
+// the device works on. Only sizes a third of the working set holds are made: the phone needs memory for the rest. Nor is
+// one that leaves the host under 4 GB, where the app's runner says what the host has free (MTLCOV_FREE_MB).
+MC_TEST(buffer, largest, "MTLDevice maxBufferLength;MTLDevice newBufferWithLength:options:") {
+	const NSUInteger max = dev.maxBufferLength, room = (NSUInteger)(dev.recommendedMaxWorkingSetSize / 3);
+	const NSUInteger ns[] = { 64ul << 20, 300ul << 20, 1ul << 30, max - 4096, max };
+	const char* mb = getenv("MTLCOV_FREE_MB");
+	const NSUInteger free = mb ? strtoul(mb, NULL, 10) << 20 : 0;
+	[detail appendFormat:@"longest %lu MB, made", (unsigned long)(max >> 20)];
+	for (int i = 0; i < 6; i++) @autoreleasepool {  // each gone before the next
+		const BOOL over = i == 5;
+		const NSUInteger n = over ? max + 4096 : ns[i];
+		if (!over && (n > max || n > room || (mb && n + (4ul << 30) > free))) {
+			[detail appendFormat:@" (not %lu MB)", (unsigned long)(n >> 20)];
+			continue;
+		}
+		id<MTLBuffer> b = [dev newBufferWithLength:n options:MTLResourceStorageModePrivate], r = mc_buf(dev, 32);
+		if (over) { MC_CHECK(!b, @"a buffer of %lu bytes, past the longest", (unsigned long)n); break; }
+		MC_CHECK(b && b.length == n, @"no buffer of %lu bytes", (unsigned long)n);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+		[be fillBuffer:b range:NSMakeRange(0, 16) value:0x11 + i];
+		[be fillBuffer:b range:NSMakeRange(n - 16, 16) value:0x51 + i];
+		[be copyFromBuffer:b sourceOffset:0 toBuffer:r destinationOffset:0 size:16];
+		[be copyFromBuffer:b sourceOffset:n - 16 toBuffer:r destinationOffset:16 size:16];
+		[be endEncoding];
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"%lu bytes: %@", (unsigned long)n, e);
+		for (int k = 0; k < 32; k++) MC_CHECK(((uint8_t*)r.contents)[k] == (k < 16 ? 0x11 : 0x51) + i, @"%lu bytes: byte %d is %#x", (unsigned long)n, k, ((uint8_t*)r.contents)[k]);
+		[detail appendFormat:@" %lu MB", (unsigned long)(n >> 20)];
+	}
+	id<MTLBuffer> after = [dev newBufferWithBytes:"after" length:6 options:MTLResourceStorageModeShared];
+	MC_CHECK(after && !strcmp(after.contents, "after"), @"no buffer after the refused one");
+	return MC_PASS;
+}
+
+// currentAllocatedSize while a heap's answer is slow (its size comes from metalhostd): another thread still frees a buffer.
+// The slow answer is played here: -size waits until the other thread's buffer is gone.
+static dispatch_semaphore_t g_freed;
+static BOOL g_stuck;
+static IMP g_heap_size;
+static NSUInteger slow_size(id self, SEL s) {
+	if (g_freed) {
+		dispatch_semaphore_t freed = g_freed;
+		g_freed = nil;
+		id<MTLDevice> dev = [(id<MTLHeap>)self device];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			@autoreleasepool { __unused id<MTLBuffer> b = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared]; }
+			dispatch_semaphore_signal(freed);
+		});
+		g_stuck = dispatch_semaphore_wait(freed, dispatch_time(DISPATCH_TIME_NOW, 5ll * NSEC_PER_SEC)) != 0;
+	}
+	return ((NSUInteger (*)(id, SEL))g_heap_size)(self, s);
+}
+MC_TEST(buffer, allocated_slow_heap, "MTLDevice currentAllocatedSize") {
+	MTLHeapDescriptor* d = [MTLHeapDescriptor new];
+	d.size = 1 << 20; d.storageMode = MTLStorageModePrivate;
+	id<MTLHeap> h = [dev newHeapWithDescriptor:d];
+	MC_CHECK(h, @"no heap");
+	Method m = class_getInstanceMethod(object_getClass(h), @selector(size));
+	g_heap_size = method_setImplementation(m, (IMP)slow_size);
+	g_freed = dispatch_semaphore_create(0);
+	NSUInteger total = dev.currentAllocatedSize;
+	g_freed = nil;
+	method_setImplementation(m, g_heap_size);
+	MC_CHECK(!g_stuck, @"no thread could free a buffer while currentAllocatedSize waited for a heap");
+	MC_CHECK(total >= h.size, @"total %lu, heap %lu", (unsigned long)total, (unsigned long)h.size);
+	return MC_PASS;
+}
+
+// What the device says is allocated, which an app that streams its textures reads against recommendedMaxWorkingSetSize:
+// it follows buffers, textures and heaps as they come and go, and counts a view or a heap's resource once.
+MC_TEST(buffer, allocated_total, "MTLDevice currentAllocatedSize;MTLResource allocatedSize;MTLHeap size") {
+	const NSUInteger mb = 1 << 20;
+	NSUInteger before = dev.currentAllocatedSize, with, views, heaped;
+	@autoreleasepool {
+		id<MTLBuffer> b = [dev newBufferWithLength:4 * mb options:MTLResourceStorageModePrivate];
+		MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:1024 height:1024 mipmapped:NO];
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> t = [dev newTextureWithDescriptor:td];
+		MC_CHECK(b.allocatedSize >= 4 * mb && b.allocatedSize < 5 * mb && t.allocatedSize >= 4 * mb && t.allocatedSize < 6 * mb,
+			@"buffer %lu texture %lu", (unsigned long)b.allocatedSize, (unsigned long)t.allocatedSize);
+		with = dev.currentAllocatedSize;
+		id<MTLTexture> v = [t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
+		MC_NOTNIL(v, nil);
+		views = dev.currentAllocatedSize;
+		MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
+		hd.size = 8 * mb; hd.storageMode = MTLStorageModePrivate;
+		id<MTLHeap> h = [dev newHeapWithDescriptor:hd];
+		id<MTLBuffer> hb = [h newBufferWithLength:mb options:MTLResourceStorageModePrivate];
+		MC_NOTNIL(hb, nil);
+		heaped = dev.currentAllocatedSize;
+		b = nil; t = nil; v = nil; hb = nil; h = nil;
+	}
+	NSUInteger after = dev.currentAllocatedSize;
+	[detail appendFormat:@"before %lu, buffer and texture %lu, view %lu, heap %lu, after %lu", (unsigned long)before, (unsigned long)with,
+		(unsigned long)views, (unsigned long)heaped, (unsigned long)after];
+	MC_CHECK(with >= before + 7 * mb && with < before + 11 * mb,  // earlier tests' objects may go meanwhile
+		 @": buffer and texture not counted");
+	MC_CHECK(views < with + mb, @": the view is counted");
+	MC_CHECK(heaped + 64 * 1024 >= views + 8 * mb && heaped < views + 9 * mb, @": the heap is not counted once");
+	MC_CHECK(after < before + mb, @": freed objects are still counted");
 	return MC_PASS;
 }
 

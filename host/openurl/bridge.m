@@ -356,16 +356,17 @@ static NSDictionary* bridgePush(NSString* bid, NSDictionary* payload) {
 	return bridgeError(r) ? bridgeFail(r) : @{ @"ok": @YES };
 }
 
-// install / uninstall: the log lines core apps.rs waits for
+// install / uninstall: the log lines core apps.rs waits for, 30 s longer than these limits (INSTALL, UNINSTALL there)
+enum { INSTALL_S = 300, UNINSTALL_S = 120 };
 static void bridgeInstall(NSString* path) {
 	NSString* bid = [[NSBundle bundleWithPath:path] bundleIdentifier];
-	NSDictionary* r = bridgeCall(@{ @"routine": @"install_app", @"strings": @[ path ], @"object": @{}, @"timeout": @300 });
+	NSDictionary* r = bridgeCall(@{ @"routine": @"install_app", @"strings": @[ path ], @"object": @{}, @"timeout": @(INSTALL_S) });
 	NSString* e = bridgeError(r);
 	fprintf(logf_, "install %s (%s): %s\n", path.UTF8String, bid.UTF8String ?: "?", e ? [@"failed " stringByAppendingString:e].UTF8String : "ok");
 	fflush(logf_);
 }
 static void bridgeUninstall(NSString* bid) {
-	NSDictionary* r = bridgeCall(@{ @"routine": @"uninstall_app", @"strings": @[ bid ], @"object": @{}, @"timeout": @120 });
+	NSDictionary* r = bridgeCall(@{ @"routine": @"uninstall_app", @"strings": @[ bid ], @"object": @{}, @"timeout": @(UNINSTALL_S) });
 	NSString* e = bridgeError(r);
 	fprintf(logf_, "uninstall %s: %s %s\n", bid.UTF8String, e ? "failed" : "ok", e.UTF8String ?: "");
 	fflush(logf_);

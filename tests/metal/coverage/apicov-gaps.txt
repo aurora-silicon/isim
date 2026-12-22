@@ -1,0 +1,99 @@
+# x86Sim apicov (tests/metal/coverage/apicov.py): the Metal methods an app can call that the simulator's live classes
+# lack or that raise or abort there, and the features of a GPU family we claim that Metal itself refuses, with what we
+# do about each. Our own list; nothing in it is read from Apple's binaries. tests/metal/native/test_apicov.py fails on
+# a gap this list does not have, and on a line that is no longer a gap.
+# runtime: 27.3 (24C64)
+#
+# <protocol> <selector> <tag> <reason>: a required method of the protocol (or one it inherits) that the class the app
+#   gets lacks (missing), only raises -doesNotRecognizeSelector: (raises) or always ends in MTLReportFailure (aborts).
+#   Each raises and aborts line is an entry of libsimshim's host/simshim/compat/simshim_respond.h too: in a user app
+#   respondsToSelector: answers NO for it while the stub is what runs (apicov shows it as hidden). Closing one needs no
+#   edit there; tests/metal/native/test_respond.py keeps the two in step.
+# feature:<name> <selector> <tag> <reason>: a feature of apicov-features.txt that a mode claims by its family, with no
+#   public query an app asks first, whose Metal query (the selector) answers NO, so Metal refuses it
+#   refuse  refused by name on purpose: the reason says why (a method line's state "refuses": libsimshim answers it
+#           only to refuse its feature by name, apicov.py TABLES)
+#   fixing  being fixed now: drop the line when the fix lands
+#   must    an engine calls it: open, to implement
+#   later   to implement: nothing known calls it yet
+
+# mesh: mesh shaders (Apple7, Mac2, Metal3: every mode claims them). libsimshim carries the entry points, the
+# object and mesh stage binds and draws, and the pipeline's required threads (simshim_mesh.m)
+feature:mesh-shaders supportsMeshShaders later Metal answers NO on MTLSimDevice: mesh shaders (Apple7, Mac2, Metal3: every mode claims them): Metal's own mesh pipeline flow and mesh draws do not ask it (mtl3-meshlod on the x86 loop); a simshim_features.h row waits for mesh suite cases in each mode
+
+# tile: tile shading and imageblocks (Apple4: every mode claims them); an engine that goes by the family calls them.
+# libsimshim (host/simshim/compat/simshim_tile.m) carries tile render pipelines, the tile stage's binds and
+# dispatchThreadsPerTile: to metalhostd and mtlvk, which run them on native AGX and refuse them by name on the plain
+# build (linux/mtlvk/src/conn/tile.rs, TILE_RPS_NEW). Still refused by name: tile threadgroup memory, and the
+# feature queries (tests/metal/native/tile.md)
+MTLRenderCommandEncoder setThreadgroupMemoryLength:offset:atIndex: refuse refuses on MTLSimRenderCommandEncoder: tile shading and imageblocks (Apple4: every mode claims them): recorded by metalhostd and sent with the next tile dispatch, where mtlvk refuses it by name (C_RE_TGMEM: "tile threadgroup memory is not imported": Borealis's render command has no tile threadgroup memory size)
+feature:imageblocks supportsImageBlocks refuse Metal answers NO on MTLSimDevice: tile shading and imageblocks (Apple4: every mode claims them): kept NO, the API's own answer: explicit imageblock layouts and tile threadgroup memory are refused by name on native AGX, and the plain build makes no tile render pipeline (TILE_RPS_NEW: "tile render pipelines run only on native AGX")
+feature:tile-shaders supportsTileShaders refuse Metal answers NO on MTLSimDevice: tile shading and imageblocks (Apple4: every mode claims them): kept NO, the API's own answer: tile render pipelines run on native AGX only (TILE_RPS_NEW: "tile render pipelines run only on native AGX"), without threadgroup memory, explicit imageblocks or multisampling
+
+# barrier: the iOS 26 stage barrier every encoder has: an app that checks the OS version or respondsToSelector: calls it
+
+# sparse: sparse textures (Apple6): Metal's own -supportsSparseTextures answers NO; no engine known to need it here
+feature:sparse-textures supportsSparseTextures later Metal answers NO on MTLSimDevice: sparse textures (Apple6): Metal's own -supportsSparseTextures answers NO
+
+# rt: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal; the entry point should still not raise or abort
+MTL4ComputeCommandEncoder buildAccelerationStructure:descriptor:scratchBuffer: later missing on X86SimMTL4ComputeEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTL4ComputeCommandEncoder copyAccelerationStructure:toAccelerationStructure: later missing on X86SimMTL4ComputeEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTL4ComputeCommandEncoder copyAndCompactAccelerationStructure:toAccelerationStructure: later missing on X86SimMTL4ComputeEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTL4ComputeCommandEncoder refitAccelerationStructure:descriptor:destination:scratchBuffer: later missing on X86SimMTL4ComputeEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTL4ComputeCommandEncoder refitAccelerationStructure:descriptor:destination:scratchBuffer:options: later missing on X86SimMTL4ComputeEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTL4ComputeCommandEncoder writeCompactedAccelerationStructureSize:toBuffer: later missing on X86SimMTL4ComputeEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLArgumentEncoder setIntersectionFunctionTable:atIndex: later raises on MTLSimArgumentEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLArgumentEncoder setIntersectionFunctionTables:withRange: later raises on MTLSimArgumentEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLComputeCommandEncoder setAccelerationStructure:atBufferIndex: later aborts on MTLSerializerComputeCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLComputeCommandEncoder setIntersectionFunctionTable:atBufferIndex: later aborts on MTLSerializerComputeCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLComputeCommandEncoder setIntersectionFunctionTables:withBufferRange: later aborts on MTLSerializerComputeCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLDevice newAccelerationStructureWithSize: later raises on _MTLDevice: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLHeap newAccelerationStructureWithDescriptor: later raises on _MTLHeap: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLHeap newAccelerationStructureWithDescriptor:offset: later raises on _MTLHeap: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLHeap newAccelerationStructureWithSize: later raises on _MTLHeap: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLHeap newAccelerationStructureWithSize:offset: later raises on _MTLHeap: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setFragmentAccelerationStructure:atBufferIndex: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setFragmentIntersectionFunctionTable:atBufferIndex: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setFragmentIntersectionFunctionTables:withBufferRange: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setTileAccelerationStructure:atBufferIndex: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setTileIntersectionFunctionTable:atBufferIndex: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setTileIntersectionFunctionTables:withBufferRange: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setVertexAccelerationStructure:atBufferIndex: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setVertexIntersectionFunctionTable:atBufferIndex: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+MTLRenderCommandEncoder setVertexIntersectionFunctionTables:withBufferRange: later aborts on MTLSerializerRenderCommandEncoder: ray tracing: -supportsRaytracing answers NO (Metal's software path needs function pointers), the API's own refusal
+
+# fp: function pointers: -supportsFunctionPointers answers YES where simshim_link.m carries compute tables, and -supportsFunctionPointersFromRender natively, where it carries fragment tables; the entry point should still not raise or abort
+MTLArgumentEncoder setVisibleFunctionTable:atIndex: later raises on MTLSimArgumentEncoder: function pointers: libsimshim refuses a visible function table in an argument buffer by name (simshim_link.m)
+MTLArgumentEncoder setVisibleFunctionTables:withRange: later raises on MTLSimArgumentEncoder: function pointers: libsimshim refuses a visible function table in an argument buffer by name (simshim_link.m)
+
+# tensor: should refuse by name (nil and an NSError), as the device's tensor maker does
+MTLBuffer newTensorWithDescriptor:offset:error: later missing on MTLSimBuffer: should refuse by name (nil and an NSError), as the device's tensor maker does
+
+# new: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLArgumentEncoder setDepthStencilState:atIndex: later missing on MTLSimArgumentEncoder: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLArgumentEncoder setDepthStencilStates:withRange: later missing on MTLSimArgumentEncoder: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLCaptureScope mtl4CommandQueue later missing on MTLCaptureScope: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLComputePipelineState forwardProgressUsage later missing on MTLSimComputePipelineState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLComputePipelineState recommendedPersistentThreadgroupsPerGridForThreadsPerThreadgroup: later aborts on _MTLComputePipelineState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLComputePipelineState requiredThreadsPerThreadgroup later missing on MTLSimComputePipelineState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLDepthStencilState gpuResourceID later missing on MTLSimDepthStencilState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLDevice newTextureViewPoolWithDescriptor:error: later missing on MTLSimDevice: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLLibrary reflectionForFunctionWithName: later missing on _MTLLibrary: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLRenderCommandEncoder setColorAttachmentMap: later missing on MTLSimRenderCommandEncoder: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLRenderCommandEncoder setDepthTestMinBound:maxBound: later missing on MTLSimRenderCommandEncoder: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLRenderPipelineState newRenderPipelineDescriptorForSpecialization later missing on MTLSimRenderPipelineState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLTexture minLOD later missing on MTLSimTexture: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+MTLTexture newTextureViewWithDescriptor: later missing on MTLSimTexture: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
+
+# share: cross-process texture sharing; nothing known calls it here yet
+MTLDevice newSharedTextureWithDescriptor: later missing on MTLSimDevice: cross-process texture sharing; nothing known calls it here yet
+MTLDevice newSharedTextureWithHandle: later missing on MTLSimDevice: cross-process texture sharing; nothing known calls it here yet
+MTLTexture newSharedTextureHandle later missing on MTLSimTexture: cross-process texture sharing; nothing known calls it here yet
+
+# tensor-refuse: takes an MTLTensor, which this runtime never makes (libsimshim refuses -newTensorWithDescriptor:error: by name)
+MTL4ComputeCommandEncoder copyFromTensor:sourceOrigin:sourceDimensions:sourcePlane:toTensor:destinationOrigin:destinationDimensions:destinationPlane: refuse missing on X86SimMTL4ComputeEncoder: takes an MTLTensor, which this runtime never makes (libsimshim refuses -newTensorWithDescriptor:error: by name)
+MTL4ComputeCommandEncoder copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions: refuse missing on X86SimMTL4ComputeEncoder: takes an MTLTensor, which this runtime never makes (libsimshim refuses -newTensorWithDescriptor:error: by name)
+MTLBlitCommandEncoder copyFromTensor:sourceOrigin:sourceDimensions:sourcePlane:toTensor:destinationOrigin:destinationDimensions:destinationPlane: refuse missing on MTLSimBlitCommandEncoder: takes an MTLTensor, which this runtime never makes (libsimshim refuses -newTensorWithDescriptor:error: by name)
+MTLBlitCommandEncoder copyFromTensor:sourceOrigin:sourceDimensions:toTensor:destinationOrigin:destinationDimensions: refuse missing on MTLSimBlitCommandEncoder: takes an MTLTensor, which this runtime never makes (libsimshim refuses -newTensorWithDescriptor:error: by name)
+
+# counter: takes an MTL4CounterHeap, which libsimshim refuses to make by name

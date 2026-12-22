@@ -1,0 +1,249 @@
+# x86Sim apicov (tests/metal/coverage/apicov.py): the GPU families an app process is told it has, and Metal's
+# features by family. Our own table, from Apple's public Metal feature set tables and the API reference: nothing in it
+# is read from Apple's binaries. apicov checks each claimed feature's queries and entry points on the live classes,
+# and mtlprobe features (tests/metal/mtlprobe.m) runs them on a device.
+#
+# mode <name> <feature profile> <chips> <families>: what libsimshim claims (simshim.c shim_fam_*, mtlvk's profile)
+#   AppleN-M: AppleN to AppleM
+mode native-10 10 g15s,g16g,g17p Apple1-9 Metal3
+mode native-12 12 g17s Apple1-10
+mode plain 10001 any Apple1-7 Mac2 Metal3
+#
+# feature <name> <families>: in a process that claims any of them (AppleN: AppleN and later)
+#   query <selector>               the public MTLDevice query an app asks first; none: apps go by the family alone
+#   metal <selector>               the _MTLDevice query Metal asks itself before it takes the feature
+#   calls <protocol> <selector>    an entry point
+#   probe <name>                   the mtlprobe features check that runs it
+#   no <mode>[,<mode>...]|every <why>
+#                                  a narrowing: the modes that claim the feature but whose public query answers NO
+#                                  (the API's own refusal), and why. apicov reports a refusal with no "no" line, and a
+#                                  "no" line for a mode that does not claim the feature or answers YES.
+# libsimshim answers Metal's own queries (and the public one a row names) from simshim_features.h, per mode: YES where
+# the stack implements the feature in that mode, NO elsewhere, with the reason in each row.
+
+feature bc-textures Apple7 Mac2
+  query supportsBCTextureCompression
+
+feature lossy-compression Apple8
+  metal supportsLossyCompression
+  calls MTLDevice newTextureWithDescriptor:
+  probe lossy-texture
+
+feature float32-filtering Apple7 Mac2
+  query supports32BitFloatFiltering
+  metal isFloat32FilteringSupported
+
+feature mesh-shaders Apple7 Mac2 Metal3
+  metal supportsMeshShaders
+  calls MTLDevice newRenderPipelineStateWithMeshDescriptor:options:reflection:error:
+  calls MTLDevice newRenderPipelineStateWithMeshDescriptor:options:completionHandler:
+  calls MTLRenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+  calls MTLRenderCommandEncoder drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+  calls MTLRenderCommandEncoder drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:
+  calls MTLRenderCommandEncoder setObjectBuffer:offset:atIndex:
+  calls MTLRenderCommandEncoder setObjectBytes:length:atIndex:
+  calls MTLRenderCommandEncoder setObjectThreadgroupMemoryLength:atIndex:
+  calls MTLRenderCommandEncoder setMeshBuffer:offset:atIndex:
+  calls MTLRenderCommandEncoder setMeshBytes:length:atIndex:
+  probe mesh-pipeline
+
+feature tile-shaders Apple4
+  metal supportsTileShaders
+  calls MTLDevice newRenderPipelineStateWithTileDescriptor:options:reflection:error:
+  calls MTLDevice newRenderPipelineStateWithTileDescriptor:options:completionHandler:
+  calls MTLRenderCommandEncoder dispatchThreadsPerTile:
+  calls MTLRenderCommandEncoder setTileBuffer:offset:atIndex:
+  calls MTLRenderCommandEncoder setTileBytes:length:atIndex:
+  calls MTLRenderCommandEncoder setTileTexture:atIndex:
+  calls MTLRenderCommandEncoder setTileSamplerState:atIndex:
+  calls MTLRenderCommandEncoder setThreadgroupMemoryLength:offset:atIndex:
+  calls MTLRenderCommandEncoder tileWidth
+  calls MTLRenderCommandEncoder tileHeight
+  probe tile-pipeline
+
+feature imageblocks Apple4
+  metal supportsImageBlocks
+  calls MTLRenderPipelineState imageblockSampleLength
+  calls MTLRenderPipelineState imageblockMemoryLengthForDimensions:
+
+feature raster-order-groups Apple4 Mac2
+  query areRasterOrderGroupsSupported
+  metal supportsRasterOrderGroups
+  probe raster-order-groups
+
+feature nonuniform-threadgroups Apple4 Mac2
+  metal supportsNonUniformThreadgroupSize
+  calls MTLComputeCommandEncoder dispatchThreads:threadsPerThreadgroup:
+  probe dispatch-threads
+
+feature read-write-textures-tier2 Apple4 Mac2
+  query readWriteTextureSupport
+
+feature indirect-command-buffers Apple3 Mac2
+  metal supportsGFXIndirectCommandBuffers
+  calls MTLDevice newIndirectCommandBufferWithDescriptor:maxCommandCount:options:
+  calls MTLRenderCommandEncoder executeCommandsInBuffer:withRange:
+  calls MTLRenderCommandEncoder executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:
+  calls MTLArgumentEncoder setIndirectCommandBuffer:atIndex:
+  calls MTLArgumentEncoder setRenderPipelineState:atIndex:
+  probe icb
+
+feature compute-indirect-command-buffers Apple3 Mac2
+  metal supportsCMPIndirectCommandBuffers
+  calls MTLComputeCommandEncoder executeCommandsInBuffer:withRange:
+  calls MTLComputeCommandEncoder executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:
+  calls MTLArgumentEncoder setComputePipelineState:atIndex:
+
+feature msaa-depth-resolve Apple3 Mac2
+  metal supportsMSAADepthResolve
+  probe msaa-depth-resolve
+
+feature msaa-stencil-resolve Apple5 Mac2
+  metal supportsMSAAStencilResolve
+
+feature texture-cube-array Apple3 Mac2
+  metal supportsTextureCubeArray
+  probe cube-array
+
+feature texture-swizzle Apple3 Mac2
+  metal supportsTextureSwizzle
+
+feature tessellation Apple3 Mac2
+  metal supportsTessellation
+  # translation draws no patches: libsimshim answers YES there so that the host refuses the pipeline or the draw by
+  # name; Metal's render pipeline validation would stop the process on a NO (simshim_features.h)
+  calls MTLRenderCommandEncoder setTessellationFactorBuffer:offset:instanceStride:
+  calls MTLRenderCommandEncoder drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:
+
+feature layered-rendering Apple5 Mac2
+  metal supportsLayeredRendering
+  probe layered-rendering
+
+feature viewport-arrays Apple5 Mac2
+  metal supportsViewportAndScissorArray
+  calls MTLRenderCommandEncoder setViewports:count:
+  calls MTLRenderCommandEncoder setScissorRects:count:
+  probe viewport-arrays
+
+feature stencil-feedback Apple5 Mac2
+  metal supportsStencilFeedback
+
+feature sparse-textures Apple6
+  metal supportsSparseTextures
+  calls MTLDevice sparseTileSizeWithTextureType:pixelFormat:sampleCount:
+  calls MTLDevice sparseTileSizeInBytes
+  calls MTLCommandBuffer resourceStateCommandEncoder
+  calls MTLTexture firstMipmapInTail
+  calls MTLTexture tailSizeInBytes
+  calls MTLTexture isSparse
+  probe sparse
+
+feature argument-buffers-tier2 Apple6 Mac2
+  query argumentBuffersSupport
+
+feature function-pointers Apple6 Mac2
+  query supportsFunctionPointers
+  metal supportsFunctionPointers
+  calls MTLComputePipelineState functionHandleWithFunction:
+  calls MTLComputePipelineState newVisibleFunctionTableWithDescriptor:
+  calls MTLComputePipelineState newComputePipelineStateWithAdditionalBinaryFunctions:error:
+  calls MTLComputeCommandEncoder setVisibleFunctionTable:atBufferIndex:
+  calls MTLComputeCommandEncoder setVisibleFunctionTables:withBufferRange:
+  probe function-pointers
+
+feature function-pointers-render Apple6 Mac2
+  query supportsFunctionPointersFromRender
+  metal supportsFunctionPointersFromRender
+  calls MTLRenderPipelineState functionHandleWithFunction:stage:
+  calls MTLRenderPipelineState newVisibleFunctionTableWithDescriptor:stage:
+  calls MTLRenderPipelineState newRenderPipelineStateWithAdditionalBinaryFunctions:error:
+  calls MTLRenderCommandEncoder setVertexVisibleFunctionTable:atBufferIndex:
+  calls MTLRenderCommandEncoder setFragmentVisibleFunctionTable:atBufferIndex:
+  no plain fragment visible function tables and linked fragment functions are native only: mtlvk refuses them on the translating build (VFT_NEW_RENDER)
+
+feature ray-tracing Apple6 Mac2 Metal3
+  query supportsRaytracing
+  calls MTLDevice newAccelerationStructureWithSize:
+  calls MTLDevice newAccelerationStructureWithDescriptor:
+  calls MTLDevice accelerationStructureSizesWithDescriptor:
+  calls MTLDevice heapAccelerationStructureSizeAndAlignWithSize:
+  calls MTLCommandBuffer accelerationStructureCommandEncoder
+  calls MTLComputeCommandEncoder setAccelerationStructure:atBufferIndex:
+  calls MTLComputeCommandEncoder setIntersectionFunctionTable:atBufferIndex:
+  calls MTLComputePipelineState newIntersectionFunctionTableWithDescriptor:
+  calls MTLHeap newAccelerationStructureWithSize:
+  probe ray-tracing
+  no every The simulator client cannot create acceleration structures. App profiles explicitly answer NO even when the test renderer supports ray tracing.
+
+feature ray-tracing-render Apple6 Mac2 Metal3
+  query supportsRaytracingFromRender
+  metal supportsRaytracingFromRender
+  calls MTLRenderCommandEncoder setVertexAccelerationStructure:atBufferIndex:
+  calls MTLRenderCommandEncoder setFragmentAccelerationStructure:atBufferIndex:
+  calls MTLRenderCommandEncoder setFragmentIntersectionFunctionTable:atBufferIndex:
+  calls MTLRenderPipelineState newIntersectionFunctionTableWithDescriptor:stage:
+  no every Metal's own NO, as ray-tracing, which it builds on
+
+feature dynamic-libraries Apple6 Mac2
+  query supportsDynamicLibraries
+  calls MTLDevice newDynamicLibrary:error:
+  calls MTLDevice newDynamicLibraryWithURL:error:
+  no every Metal's own NO: dylib kernels pass on the wire, on translation and natively (modern_dylib_kernel), but are not yet proved through the client
+
+feature render-dynamic-libraries Apple6 Mac2
+  query supportsRenderDynamicLibraries
+  no every Metal's own NO: render-stage dylibs pass on the wire on translation (modern_dylib_render) but fail on g15s
+
+feature vertex-amplification Apple6 Mac2
+  query supportsVertexAmplificationCount:
+  calls MTLRenderCommandEncoder setVertexAmplificationCount:viewMappings:
+  probe vertex-amplification
+  no every MTLSimDriver's -supportsVertexAmplificationCount: is YES for a count of 1 only; amplified draws are exact natively on the wire (modern_amplification_layers, _viewports) and fail on translation, so native is a widening candidate
+
+feature rasterization-rate-maps Apple6 Mac2
+  query supportsRasterizationRateMapWithLayerCount:
+  calls MTLDevice newRasterizationRateMapWithDescriptor:
+  no every the device's own NO, kept: metalhostd makes one-layer rate maps and modern_vrr_two_zone passes in both modes on the wire, but no device has run them through the client yet
+
+feature residency-sets Apple6 Mac2
+  calls MTLDevice newResidencySetWithDescriptor:error:
+  calls MTLCommandQueue addResidencySet:
+  calls MTLCommandBuffer useResidencySet:
+  probe residency-set
+
+feature barycentric-coordinates Apple7 Mac2
+  query supportsShaderBarycentricCoordinates
+
+feature pull-model-interpolation Apple7 Mac2
+  query supportsPullModelInterpolation
+
+feature query-texture-lod Apple7 Mac2
+  query supportsQueryTextureLOD
+
+feature msaa-32bit Apple7 Mac2
+  query supports32BitMSAA
+  metal isMsaa32bSupported
+
+feature float-atomics Apple7 Mac2
+  metal supportsAtomicFloat
+
+feature simdgroup-matrix Apple7 Mac2
+  metal supportsSIMDGroupMatrix
+
+feature atomics-64bit Apple9
+  metal supportsAtomicUlongVoidMinMax
+
+feature fast-resource-loading Metal3
+  calls MTLDevice newIOCommandQueueWithDescriptor:error:
+  calls MTLDevice newIOHandleWithURL:compressionMethod:error:
+  calls MTLDevice newIOFileHandleWithURL:error:
+  calls MTLDevice newIOFileHandleWithURL:compressionMethod:error:
+  calls MTLIOCommandQueue commandBuffer
+  calls MTLIOCommandBuffer loadBuffer:offset:size:sourceHandle:sourceHandleOffset:
+  calls MTLIOCommandBuffer loadTexture:slice:level:size:sourceBytesPerRow:sourceBytesPerImage:destinationOrigin:sourceHandle:sourceHandleOffset:
+  calls MTLIOCommandBuffer signalEvent:value:
+  probe mtlio
+
+feature memoryless-render-targets Apple2
+  metal supportsMemorylessRenderTargets
+  probe memoryless

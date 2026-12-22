@@ -4,10 +4,9 @@
 	branch = isim-native
 [submodule "external/metal2vulkan"]
 	path = external/metal2vulkan
-	url = https://github.com/x86sim/metal2vulkan.git
-	branch = x86sim
-	sync = merge
+	url = https://github.com/aurora-silicon/isim-metal2vulkan.git
+	branch = isim-native
 [submodule "external/dynarmic"]
 	path = external/dynarmic
-	url = git@github.com:x86sim/dynarmic.git
+	url = https://github.com/x86sim/dynarmic.git
 	branch = x86sim

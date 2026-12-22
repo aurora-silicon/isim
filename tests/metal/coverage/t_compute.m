@@ -264,3 +264,232 @@ MC_TEST(compute, concurrent_dispatch_and_barrier, "MTLCommandBuffer computeComma
 	MC_CHECK(((float*)x.contents)[100] == 16, @"x = %f after 4 barriered doublings", ((float*)x.contents)[100]);
 	return MC_PASS;
 }
+
+// A kernel's stage_in with MTLBufferLayoutStrideDynamic: the stride comes with each bind, which Apple's simulator
+// client raises for, so libsimshim carries it (host/simshim/compat/simshim_carry.m). N records STRIDE bytes apart
+// after LEAD bytes of -1: each has its value at byte 4, which the kernel doubles. `form`: 0 the buffer bind, 1 the
+// offset form after a bind at another offset and stride, 2 the bytes form, 3 the array form.
+static NSString* const KSTAGE = MC_MSL
+	"struct KI { float v [[attribute(0)]]; };\n"
+	"kernel void kstage(KI i [[stage_in]], device float* o [[buffer(1)]], uint g [[thread_position_in_grid]]) {\n"
+	"  o[g] = i.v * 2; }\n";
+static NSString* kernel_stride(id<MTLDevice> dev, int form) {
+	enum { N = 16, STRIDE = 12, LEAD = 24 };
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, KSTAGE, &err);
+	if (!l) return [NSString stringWithFormat:@"library: %@", err];
+	MTLComputePipelineDescriptor* d = [MTLComputePipelineDescriptor new];
+	d.computeFunction = [l newFunctionWithName:@"kstage"];
+	MTLStageInputOutputDescriptor* s = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+	s.attributes[0].format = MTLAttributeFormatFloat; s.attributes[0].offset = 4; s.attributes[0].bufferIndex = 0;
+	s.layouts[0].stride = MTLBufferLayoutStrideDynamic;
+	s.layouts[0].stepFunction = MTLStepFunctionThreadPositionInGridX;
+	d.stageInputDescriptor = s;
+	id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone
+	                                                                reflection:nil error:&err];
+	if (!p) return [NSString stringWithFormat:@"pipeline: %@", err];
+	float data[(LEAD + N * STRIDE) / 4];
+	for (unsigned k = 0; k < sizeof data / 4; k++) data[k] = -1;
+	for (int k = 0; k < N; k++) data[(LEAD + k * STRIDE + 4) / 4] = k + 1;
+	id<MTLBuffer> in = [dev newBufferWithBytes:data length:sizeof data options:0], out = mc_buf(dev, N * 4);
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+	[ce setComputePipelineState:p];
+	[ce setBuffer:out offset:0 atIndex:1];
+	switch (form) {
+	case 0: [ce setBuffer:in offset:LEAD attributeStride:STRIDE atIndex:0]; break;
+	case 1:
+		[ce setBuffer:in offset:0 attributeStride:8 atIndex:0];
+		[ce setBufferOffset:LEAD attributeStride:STRIDE atIndex:0];
+		break;
+	case 2: [ce setBytes:(const uint8_t*)data + LEAD length:N * STRIDE attributeStride:STRIDE atIndex:0]; break;
+	default: {
+		__unsafe_unretained id<MTLBuffer> bs[1] = { in };
+		NSUInteger os[1] = { LEAD }, ss[1] = { STRIDE };
+		[ce setBuffers:bs offsets:os attributeStrides:ss withRange:NSMakeRange(0, 1)];
+	}
+	}
+	[ce dispatchThreads:MTLSizeMake(N, 1, 1) threadsPerThreadgroup:MTLSizeMake(N, 1, 1)];
+	[ce endEncoding];
+	NSString* e = mc_run(cb);
+	if (e) return e;
+	const float* o = out.contents;
+	for (int k = 0; k < N; k++)
+		if (o[k] != 2.0f * (k + 1)) return [NSString stringWithFormat:@"out[%d] = %g, want %g", k, o[k], 2.0f * (k + 1)];
+	return nil;
+}
+MC_TEST(compute, stage_in_attribute_stride_dynamic, "MTLComputeCommandEncoder setBuffer:offset:attributeStride:atIndex:;"
+        "MTLComputePipelineDescriptor stageInputDescriptor;MTLBufferLayoutStrideDynamic") {
+	NSString* e = kernel_stride(dev, 0); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+MC_TEST(compute, stage_in_offset_attribute_stride, "MTLComputeCommandEncoder setBufferOffset:attributeStride:atIndex:") {
+	NSString* e = kernel_stride(dev, 1); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+MC_TEST(compute, stage_in_bytes_attribute_stride, "MTLComputeCommandEncoder setBytes:length:attributeStride:atIndex:") {
+	NSString* e = kernel_stride(dev, 2); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+MC_TEST(compute, stage_in_buffers_attribute_strides, "MTLComputeCommandEncoder setBuffers:offsets:attributeStrides:withRange:") {
+	NSString* e = kernel_stride(dev, 3); MC_CHECK(!e, @"%@", e); return MC_PASS;
+}
+
+// Visible function tables (Metal 3): a kernel that links two [[visible]] functions calls them through a table, whose
+// entries change between two command buffers; each dispatch sees the entries of its bind.
+static NSString* const SRC_VFT = MC_MSL
+	@"[[visible]] int vf_twice(int x) { return 2 * x; }\n"
+	@"[[visible]] int vf_plus9(int x) { return x + 9; }\n"
+	@"kernel void vf_call(device int* a [[buffer(0)]], visible_function_table<int(int)> t [[buffer(1)]],\n"
+	@"                    uint i [[thread_position_in_grid]]) { a[i] = t[i & 1](a[i]); }\n";
+
+static NSString* vft_dispatch(id<MTLDevice> dev, id<MTLComputePipelineState> p, id<MTLVisibleFunctionTable> t,
+                              int (^want)(int))
+{
+	const int n = 256;
+	id<MTLBuffer> a = mc_buf(dev, n * 4);
+	for (int i = 0; i < n; i++) ((int32_t*)a.contents)[i] = i;
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+	[ce setComputePipelineState:p];
+	[ce setBuffer:a offset:0 atIndex:0];
+	[ce setVisibleFunctionTable:t atBufferIndex:1];
+	[ce dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[ce endEncoding];
+	NSString* e = mc_run(cb);
+	if (e) return e;
+	for (int i = 0; i < n; i++)
+		if (((int32_t*)a.contents)[i] != want(i))
+			return [NSString stringWithFormat:@"a[%d] = %d, want %d", i, ((int32_t*)a.contents)[i], want(i)];
+	return nil;
+}
+
+MC_TEST(compute, visible_function_table, "MTLComputePipelineDescriptor setLinkedFunctions:;"
+        "MTLComputePipelineState functionHandleWithFunction:;MTLComputePipelineState newVisibleFunctionTableWithDescriptor:;"
+        "MTLVisibleFunctionTable setFunction:atIndex:;MTLComputeCommandEncoder setVisibleFunctionTable:atBufferIndex:") {
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, SRC_VFT, &err);
+	MC_NOTNIL(l, err);
+	id<MTLFunction> twice = [l newFunctionWithName:@"vf_twice"], plus9 = [l newFunctionWithName:@"vf_plus9"];
+	MC_CHECK(twice && plus9, @"visible functions %@ %@", twice, plus9);
+	MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
+	pd.computeFunction = [l newFunctionWithName:@"vf_call"];
+	MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+	lf.functions = @[ twice, plus9 ];
+	pd.linkedFunctions = lf;
+	id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
+	                                                                reflection:nil error:&err];
+	MC_NOTNIL(p, err);
+	MTLVisibleFunctionTableDescriptor* vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+	vd.functionCount = 2;
+	id<MTLVisibleFunctionTable> t = [p newVisibleFunctionTableWithDescriptor:vd];
+	MC_CHECK(t, @"no visible function table");
+	id<MTLFunctionHandle> ht = [p functionHandleWithFunction:twice], hp = [p functionHandleWithFunction:plus9];
+	MC_CHECK(ht && hp, @"function handles %@ %@", ht, hp);
+	[t setFunction:ht atIndex:0];
+	[t setFunction:hp atIndex:1];
+	NSString* e = vft_dispatch(dev, p, t, ^int(int i) { return i & 1 ? i + 9 : 2 * i; });
+	MC_CHECK(!e, @"first entries: %@", e);
+	[t setFunction:hp atIndex:0];
+	[t setFunction:ht atIndex:1];
+	e = vft_dispatch(dev, p, t, ^int(int i) { return i & 1 ? 2 * i : i + 9; });
+	MC_CHECK(!e, @"swapped entries: %@", e);
+	return MC_PASS;
+}
+
+// Pipeline-independent function handles (Metal 3): one handle of vf_twice, made with
+// MTLFunctionOptionPipelineIndependent, from the device, in the tables of two pipeline states that link it in different
+// places; vf_plus9, made without the option, has none.
+static MCStatus independent_handle(id<MTLDevice> dev, NSMutableString* detail) API_AVAILABLE(ios(26.0)) {
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, SRC_VFT, &err);
+	MC_NOTNIL(l, err);
+	MTLFunctionDescriptor* fd = [MTLFunctionDescriptor functionDescriptor];
+	fd.name = @"vf_twice";
+	fd.options = MTLFunctionOptionCompileToBinary | MTLFunctionOptionPipelineIndependent;
+	id<MTLFunction> twice = [l newFunctionWithDescriptor:fd error:&err];
+	MC_NOTNIL(twice, err);
+	id<MTLFunction> plus9 = [l newFunctionWithName:@"vf_plus9"];
+	MC_CHECK(plus9, @"no vf_plus9");
+	id<MTLFunctionHandle> h = [dev functionHandleWithFunction:twice];
+	MC_CHECK(h, @"no pipeline-independent handle of vf_twice (options %lu)", (unsigned long)twice.options);
+	MC_CHECK(![dev functionHandleWithFunction:plus9],
+	         @"a pipeline-independent handle of vf_plus9, made without the option");
+	NSArray* orders = @[ @[ twice, plus9 ], @[ plus9, twice ] ];
+	for (NSArray* fs in orders) {
+		MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
+		pd.computeFunction = [l newFunctionWithName:@"vf_call"];
+		MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+		lf.functions = fs;
+		pd.linkedFunctions = lf;
+		id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
+		                                                                reflection:nil error:&err];
+		MC_NOTNIL(p, err);
+		MTLVisibleFunctionTableDescriptor* vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+		vd.functionCount = 2;
+		id<MTLVisibleFunctionTable> t = [p newVisibleFunctionTableWithDescriptor:vd];
+		MC_CHECK(t, @"no visible function table");
+		id<MTLFunctionHandle> hp = [p functionHandleWithFunction:plus9];
+		MC_CHECK(hp, @"no handle of vf_plus9");
+		[t setFunction:h atIndex:0];
+		[t setFunction:hp atIndex:1];
+		NSString* e = vft_dispatch(dev, p, t, ^int(int i) { return i & 1 ? i + 9 : 2 * i; });
+		MC_CHECK(!e, @"vf_twice linked at %lu: %@", (unsigned long)[fs indexOfObject:twice], e);
+	}
+	return MC_PASS;
+}
+
+MC_TEST(compute, independent_function_handle, "MTLDevice functionHandleWithFunction:") {
+	if (@available(iOS 26.0, *)) return independent_handle(dev, detail);
+	MC_SKIPF(@"iOS before 26");
+}
+
+// A stitched function: combo(x, y) = st_mul(st_add(x, y), y), from a graph over two [[stitchable]] functions, called
+// through a visible function table of a kernel that links it.
+static NSString* const SRC_STITCH = MC_MSL
+	@"[[stitchable]] int st_add(int a, int b) { return a + b; }\n"
+	@"[[stitchable]] int st_mul(int a, int b) { return a * b; }\n"
+	@"kernel void st_call(device int* a [[buffer(0)]], visible_function_table<int(int, int)> t [[buffer(1)]],\n"
+	@"                    uint i [[thread_position_in_grid]]) { a[i] = t[0](a[i], 7); }\n";
+
+MC_TEST(compute, stitched_library, "MTLDevice newLibraryWithStitchedDescriptor:error:") {
+	NSError* err = nil;
+	id<MTLLibrary> l = mc_lib(dev, SRC_STITCH, &err);
+	MC_NOTNIL(l, err);
+	id<MTLFunction> add = [l newFunctionWithName:@"st_add"], mul = [l newFunctionWithName:@"st_mul"];
+	MC_CHECK(add && mul, @"stitchable functions %@ %@", add, mul);
+	MTLFunctionStitchingInputNode* x = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:0];
+	MTLFunctionStitchingInputNode* y = [[MTLFunctionStitchingInputNode alloc] initWithArgumentIndex:1];
+	MTLFunctionStitchingFunctionNode* sum = [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"st_add"
+	                                                                                    arguments:@[ x, y ]
+	                                                                          controlDependencies:@[]];
+	MTLFunctionStitchingFunctionNode* prod = [[MTLFunctionStitchingFunctionNode alloc] initWithName:@"st_mul"
+	                                                                                     arguments:@[ sum, y ]
+	                                                                           controlDependencies:@[]];
+	MTLFunctionStitchingGraph* g = [[MTLFunctionStitchingGraph alloc] initWithFunctionName:@"combo"
+	                                                                                  nodes:@[ sum ]
+	                                                                             outputNode:prod
+	                                                                             attributes:@[]];
+	MTLStitchedLibraryDescriptor* sd = [MTLStitchedLibraryDescriptor new];
+	sd.functions = @[ add, mul ];
+	sd.functionGraphs = @[ g ];
+	id<MTLLibrary> sl = [dev newLibraryWithStitchedDescriptor:sd error:&err];
+	MC_NOTNIL(sl, err);
+	id<MTLFunction> combo = [sl newFunctionWithName:@"combo"];
+	MC_CHECK(combo, @"no combo in %@", sl.functionNames);
+	MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
+	pd.computeFunction = [l newFunctionWithName:@"st_call"];
+	MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+	lf.functions = @[ combo ];
+	pd.linkedFunctions = lf;
+	id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone
+	                                                                reflection:nil error:&err];
+	MC_NOTNIL(p, err);
+	MTLVisibleFunctionTableDescriptor* vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+	vd.functionCount = 1;
+	id<MTLVisibleFunctionTable> t = [p newVisibleFunctionTableWithDescriptor:vd];
+	MC_CHECK(t, @"no visible function table");
+	id<MTLFunctionHandle> h = [p functionHandleWithFunction:combo];
+	MC_CHECK(h, @"no function handle for combo");
+	[t setFunction:h atIndex:0];
+	NSString* e = vft_dispatch(dev, p, t, ^int(int i) { return (i + 7) * 7; });
+	MC_CHECK(!e, @"%@", e);
+	return MC_PASS;
+}
