@@ -4717,7 +4717,7 @@ int VKMTLTileSample(uint64_t ask, uint64_t* sample) {
 // imageblocks, unknown selectors) are sent as VKMTL_C_ICB_REFUSE: executing that command fails the command buffer,
 // it is never skipped. GPU encoding (a kernel writing a command_buffer: the native build) goes through gpuResourceID
 // (VKMTL_ICB_GPU) and the argument encoder's pipeline state and buffer setters (VKICB below); mtlvk refuses it at
-// pipeline creation where it cannot, and for a buffer with commands encoded on the CPU.
+// pipeline creation where it cannot, and the plain build for a buffer with commands encoded on the CPU.
 
 static pthread_mutex_t g_icb_lock = PTHREAD_MUTEX_INITIALIZER;
 static wbuf g_icb_pending;       // {u64 icb, u32 index, u32 kind, u32 size, body} entries
@@ -4766,6 +4766,8 @@ static BOOL vk_is_icb(id r) { return [r isKindOfClass:[VKMTLIndirectCommandBuffe
 	NSUInteger _index;
 }
 - (void)vkRefuse:(const char*)what;
+- (void)setBarrier;
+- (void)clearBarrier;
 @end
 
 @implementation VKMTLIndirectCommandBuffer
@@ -4821,6 +4823,8 @@ static BOOL vk_is_icb(id r) { return [r isKindOfClass:[VKMTLIndirectCommandBuffe
 	free(b.p);
 }
 - (void)reset { [self vkPut:VKMTL_C_ICB_RESET_CMD data:NULL size:0]; }
+- (void)setBarrier { [self vkPut:VKMTL_C_CS_BARRIER data:NULL size:0]; }
+- (void)clearBarrier { [self vkPut:VKMTL_C_ICB_CLEAR_BARRIER data:NULL size:0]; }
 // anything else Metal's command protocols have: refused, never a silent no-op
 - (NSMethodSignature*)methodSignatureForSelector:(SEL)sel {
 	NSMethodSignature* s = [super methodSignatureForSelector:sel];
@@ -4919,8 +4923,6 @@ static BOOL vk_is_icb(id r) { return [r isKindOfClass:[VKMTLIndirectCommandBuffe
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self vkDispatch:1 grid:g group:t]; }
 - (void)concurrentDispatchThreads:(MTLSize)g threadsPerThreadgroup:(MTLSize)t { [self vkDispatch:0 grid:g group:t]; }
-- (void)setBarrier { [self vkPut:VKMTL_C_CS_BARRIER data:NULL size:0]; }
-- (void)clearBarrier { [self vkPut:VKMTL_C_ICB_CLEAR_BARRIER data:NULL size:0]; }
 @end
 
 // A buffer of `n` commands as `ds` describes (+1), or nil and mtlvk's reason in *err
@@ -5308,8 +5310,8 @@ static void vk_xi_call(VKMTLIndirectCommandBuffer* icb, id deser, uint32_t index
 		else [ce concurrentDispatchThreadgroups:g threadsPerThreadgroup:t];
 		return;
 	}
-	case XI_BARRIER: [ce setBarrier]; return;
-	case XI_CLEAR_BARRIER: [ce clearBarrier]; return;
+	case XI_BARRIER: [cmd setBarrier]; return;  // of either kind of command
+	case XI_CLEAR_BARRIER: [cmd clearBarrier]; return;
 	case XI_RESET: [cmd reset]; return;
 	case XI_REFUSE: {
 		uint32_t len;
@@ -5980,6 +5982,16 @@ static void vk_tile_apply(VKMTLRenderCommandEncoder* e, id deser, uint32_t type,
 		vk_tile_refuse(e, t);
 		return;
 	}
+	case XT_PASS: {
+		struct xt_pass c;
+		memcpy(&c, p, sizeof c);
+		// the pass goes to mtlvk as the encoder ends (vkmtl_tile_pass)
+		e->_tileWidth = c.tile_width;
+		e->_tileHeight = c.tile_height;
+		e->_imageblockSampleLength = c.sample_length;
+		e->_threadgroupMemoryLength = c.threadgroup_length;
+		return;
+	}
 	case XT_REFUSE: {
 		uint32_t len;
 		memcpy(&len, p, 4);
@@ -6208,6 +6220,16 @@ int VKMTLRebind(const char* image_name_part, void* real, void* ours) {
 		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorInternal, "no function", 11);
 		return nil;
 	}
+	// up to 2 views, as an ordinary pipeline: mtlvk repeats a mesh draw for the second (conn/amplify.rs). A pipeline
+	// for more is refused here, not by the command buffer of its draws
+	if (d.maxVertexAmplificationCount > 2) {
+		char t[160];
+		int n = snprintf(t, sizeof(t), "a mesh pipeline for %lu views (maxVertexAmplificationCount): Apple GPUs amplify at most 2 views",
+		                 (unsigned long)d.maxVertexAmplificationCount);
+		VKLOG("REFUSED mesh render pipeline %s: %s", [mf name].UTF8String, t);
+		if (error) *error = vk_error(MTLLibraryErrorDomain, MTLLibraryErrorCompileFailure, t, (uint32_t)n);
+		return nil;
+	}
 	vkmtl_meshdesc md;
 	memset(&md, 0, sizeof(md));
 	md.objectFunction = vid(of); md.meshFunction = vid(mf); md.fragmentFunction = vid(ff);
@@ -6381,13 +6403,9 @@ VK_STAGE_TEXTURES(Mesh, VKMTL_MESH_STAGE_MESH)
 	[_cb keep:ib];
 	[self cmd:VKMTL_C_RE_DRAW_MESH_INDIRECT data:&c size:sizeof(c)];
 }
-// threadgroup memory the encoder sets for object functions: metal2vulkan's encoder has none (zero bytes asks nothing)
 - (void)setObjectThreadgroupMemoryLength:(NSUInteger)n atIndex:(NSUInteger)i {
-	if (!n) return;
-	char t[160];
-	snprintf(t, sizeof t, "setObjectThreadgroupMemoryLength:%lu atIndex:%lu (object threadgroup memory set by the encoder is "
-		"not carried)", (unsigned long)n, (unsigned long)i);
-	[self vkRefuse:t];
+	uint32_t c[4] = { VKMTL_MESH_STAGE_OBJECT, (uint32_t)i, (uint32_t)MIN(n, UINT32_MAX), 0 };
+	[self cmd:VKMTL_C_RE_TGMEM data:c size:sizeof(c)];
 }
 // what the encoder cannot carry: the command buffer fails with the reason (VKMTL_C_RE_REFUSE), never draws without it
 - (void)vkRefuse:(const char*)text {
@@ -6543,6 +6561,12 @@ static void vk_mesh_apply(VKMTLRenderCommandEncoder* e, id deser, uint32_t type,
 		[e drawMeshThreadgroupsWithIndirectBuffer:b indirectBufferOffset:c.offset
 			threadsPerObjectThreadgroup:MTLSizeMake(c.object[0], c.object[1], c.object[2])
 			threadsPerMeshThreadgroup:MTLSizeMake(c.mesh[0], c.mesh[1], c.mesh[2])];
+		return;
+	}
+	case XMS_OBJECT_MEMORY: {
+		struct xms_object_memory c;
+		memcpy(&c, p, sizeof c);
+		[e setObjectThreadgroupMemoryLength:c.length atIndex:c.index];
 		return;
 	}
 	case XMS_REFUSE: {

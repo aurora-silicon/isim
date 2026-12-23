@@ -17,7 +17,11 @@
 //!
 //! Buffers encoded by kernels on the GPU (`ICB_GPU`) keep their commands in GPU memory instead, in Apple's layout
 //! on the native build (icbgpu.rs) and in metal2vulkan's records on the plain one (icbm2v.rs); an execution
-//! decodes them into the same `Cmd`s.
+//! decodes them into the same `Cmd`s. On the native build the CPU encodes into such a buffer too: each call writes
+//! that memory as a kernel's call would, so the last writer of a field wins, whichever side it is on.
+//!
+//! A command's `setBarrier` waits for everything before it: a dispatch's as the encoder's memoryBarrier, a draw's as
+//! the render encoder's (`C_RE_BARRIER`).
 //!
 //! Refused loudly (the command buffer fails, the native build stops): GPU encoding in a render function, or with
 //! a call the build's read-back does not decode; executions with a GPU-held range (`indirectBuffer:`), patch and mesh
@@ -54,6 +58,10 @@ pub(super) const FLAG_DYNAMIC_STRIDE: u32 = 1 << 1;
 pub(super) const FLAG_COLOR_MAP: u32 = 1 << 2;
 pub(super) const FLAG_MESH_BINDS: u32 = 1 << 3;
 
+/// Every MTLBarrierScope (buffers, textures, render targets) and MTLRenderStages (vertex, fragment, tile, object, mesh).
+const BARRIER_SCOPES: u64 = 0x7;
+const RENDER_STAGES: u32 = 0x1f;
+
 /// Metal's limit of buffer bind slots per stage.
 pub(super) const MAX_BINDS: u32 = 31;
 /// The most commands one buffer may hold here (Metal states no limit; 2^24 commands is far beyond any app's).
@@ -71,7 +79,7 @@ const RENDER_STATE: [(u32, u32, &[u8]); 6] = [
 ];
 
 /// Binding slot "stage" of a kernel buffer (render buffers use the wire's 0 vertex / 1 fragment).
-const KERNEL: u32 = 2;
+pub(super) const KERNEL: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Desc {
@@ -171,11 +179,44 @@ pub(super) struct Cmd {
     pub refused: Option<String>,
 }
 
+impl Cmd {
+    /// The encoding calls that make this command, but for its render state and stage-in region: what a buffer that
+    /// kernels encode holds in its memory (`Gpu::put`).
+    pub(super) fn calls(&self, render: bool) -> Vec<(u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        if let Some(p) = self.pipeline {
+            out.push((if render { C_RE_PIPELINE } else { C_CS_PIPELINE }, p.to_le_bytes().to_vec()));
+        }
+        for (&(stage, index), &(b, off)) in &self.buffers {
+            out.push(bind_cmd(stage, index, Some(&Bind::Buf(b, off))));
+        }
+        for (&index, &len) in &self.tgmem {
+            let mut w = Wr::default();
+            w.u32(len).u32(index);
+            out.push((C_CS_TGMEM, w.0));
+        }
+        if self.barrier {
+            out.push((C_CS_BARRIER, Vec::new()));
+        }
+        out.extend(self.work.clone());
+        out
+    }
+}
+
+/// The GPU's names of what a CPU encoding sets in a buffer that kernels encode too.
+pub(super) trait Names {
+    /// What a kernel's `set_*_pipeline_state` stores for pipeline `id`.
+    fn pipeline(&mut self, id: u64, render: bool) -> Res<u64>;
+    /// The address of buffer `id`.
+    fn buffer(&self, id: u64) -> Res<u64>;
+}
+
 pub(super) struct Icb {
     pub desc: Desc,
-    /// encoded commands by index; a missing one is a reset command
+    /// Commands the CPU encoded, by index; a missing one is a reset command. Of a buffer with `gpu`, what the CPU set
+    /// last: only what no kernel writes is read from here (`Gpu::put`).
     pub cmds: BTreeMap<u32, Cmd>,
-    /// encoded on the GPU (ICB_GPU): the commands are in this memory, `cmds` holds only a buffer-wide refusal
+    /// encoded on the GPU (ICB_GPU): the commands are in this memory
     pub gpu: Option<super::icbgpu::Gpu>,
 }
 
@@ -184,7 +225,7 @@ impl Icb {
         Icb { desc, cmds: BTreeMap::new(), gpu: None }
     }
 
-    fn range(&self, location: u64, length: u64) -> Res<std::ops::Range<u32>> {
+    pub(super) fn range(&self, location: u64, length: u64) -> Res<std::ops::Range<u32>> {
         match location.checked_add(length) {
             Some(end) if end <= self.desc.count as u64 => Ok(location as u32..end as u32),
             _ => Err(format!("command range {location}+{length} past the buffer's {} commands", self.desc.count)),
@@ -194,7 +235,7 @@ impl Icb {
     pub fn reset(&mut self, location: u64, length: u64) -> Res<()> {
         let r = self.range(location, length)?;
         if let Some(g) = &self.gpu {
-            return g.reset(r);
+            g.reset(r.clone())?;
         }
         let doomed: Vec<u32> = self.cmds.range(r).map(|(k, _)| *k).collect();
         for k in doomed {
@@ -205,25 +246,23 @@ impl Icb {
 
     /// One encoding call on command `index`. An invalid call does not fail here (the request has no reply): the
     /// command is marked refused and executing it fails the command buffer.
-    pub fn encode(&mut self, index: u32, kind: u32, body: &[u8]) {
+    pub fn encode(&mut self, index: u32, kind: u32, body: &[u8], names: &mut dyn Names) {
         if index >= self.desc.count {
             // out of range: Metal's validation; nothing to mark, so the whole buffer refuses its executions
             self.cmds.entry(u32::MAX).or_default().refused =
                 Some(format!("encoding of command {index} past the buffer's {} commands", self.desc.count));
             return;
         }
-        if self.gpu.is_some() {
-            self.cmds.entry(u32::MAX).or_default().refused =
-                Some("CPU encoding into a GPU-encoded indirect command buffer is not implemented".into());
-            return;
-        }
         if kind == C_ICB_RESET_CMD {
-            self.cmds.remove(&index);
+            if let Err(e) = self.reset(index as u64, 1) {
+                self.cmds.entry(index).or_default().refused = Some(e);
+            }
             return;
         }
         let d = self.desc;
         let cmd = self.cmds.entry(index).or_default();
-        if let Err(e) = apply(&d, cmd, kind, body) {
+        let put = |g: &super::icbgpu::Gpu| g.put(&d, index, kind, body, names);
+        if let Err(e) = apply(&d, cmd, kind, body).and_then(|()| self.gpu.as_ref().map_or(Ok(()), put)) {
             cmd.refused.get_or_insert(e);
         }
     }
@@ -313,9 +352,6 @@ fn apply(d: &Desc, cmd: &mut Cmd, kind: u32, body: &[u8]) -> Res<()> {
             Ok(())
         }
         C_CS_BARRIER | C_ICB_CLEAR_BARRIER => {
-            if render {
-                return Err("barrier in a render command".into());
-            }
             cmd.barrier = kind == C_CS_BARRIER;
             Ok(())
         }
@@ -341,7 +377,7 @@ fn apply(d: &Desc, cmd: &mut Cmd, kind: u32, body: &[u8]) -> Res<()> {
 
 /// The `ICB_ENCODE` batch: each entry is applied to its buffer; an entry for a buffer that does not exist is an
 /// error of the request (logged by the caller).
-pub(super) fn encode_batch(icbs: &mut HashMap<u64, Icb>, r: &mut Rd) -> Res<()> {
+pub(super) fn encode_batch(icbs: &mut HashMap<u64, Icb>, r: &mut Rd, names: &mut dyn Names) -> Res<()> {
     let n = r.u32();
     r.u32();
     let mut missing = None;
@@ -352,7 +388,7 @@ pub(super) fn encode_batch(icbs: &mut HashMap<u64, Icb>, r: &mut Rd) -> Res<()> 
             return Err("truncated ICB_ENCODE".into());
         }
         match icbs.get_mut(&icb) {
-            Some(b) => b.encode(index, kind, body),
+            Some(b) => b.encode(index, kind, body, names),
             None => missing = Some(icb),
         }
     }
@@ -554,8 +590,16 @@ impl State {
         Ok(0)
     }
 
+    /// Runs `f` on the indirect command buffers, with the rest of the state beside them.
+    pub(super) fn with_icbs<T>(&mut self, f: impl FnOnce(&mut HashMap<u64, Icb>, &mut State) -> T) -> T {
+        let mut icbs = std::mem::take(&mut self.icbs);
+        let out = f(&mut icbs, self);
+        self.icbs = icbs;
+        out
+    }
+
     pub(super) fn icb_encode(&mut self, r: &mut Rd) -> Res<()> {
-        encode_batch(&mut self.icbs, r)
+        self.with_icbs(|icbs, names| encode_batch(icbs, r, names))
     }
 
     pub(super) fn icb_reset(&mut self, r: &mut Rd) -> Res<()> {
@@ -637,6 +681,11 @@ impl State {
                 return Err(format!("indirect command {i} of {id:#x}: {why}"));
             }
             let Some((work, body)) = &cmd.work else { continue };
+            if cmd.barrier {
+                let mut w = Wr::default();
+                w.u64(BARRIER_SCOPES).u32(RENDER_STAGES).u32(RENDER_STAGES);
+                run(C_RE_BARRIER, &w.0)?;
+            }
             if d.inherits(INHERIT_PIPELINE) {
                 if sh.pipeline.is_none() {
                     return Err(format!("indirect command {i} of {id:#x} inherits the pipeline state; the encoder set none"));
@@ -787,27 +836,41 @@ impl State {
         }
         let s = self.icbs.get(&src).ok_or_else(|| format!("no indirect command buffer {src:#x}"))?;
         let r = s.range(loc, len)?;
-        let sd = s.desc;
-        if let Some(d) = self.icbs.get(&dst) {
-            if s.gpu.is_some() || d.gpu.is_some() {
-                d.range(at, len)?;
-                if (Desc { count: 0, ..d.desc }) != (Desc { count: 0, ..sd }) {
-                    return Err("copy between indirect command buffers of different descriptors".into());
-                }
-                return State::icb_gpu_copy(s, r, d, at as u32);
-            }
-        }
-        let moved: Vec<(u32, Option<Cmd>)> = r.clone().map(|i| (i - r.start, s.cmds.get(&i).cloned())).collect();
-        let d = self.icbs.get_mut(&dst).ok_or_else(|| format!("no indirect command buffer {dst:#x}"))?;
-        d.range(at, len)?;
+        let d = self.icbs.get(&dst).ok_or_else(|| format!("no indirect command buffer {dst:#x}"))?;
+        let to = d.range(at, len)?;
         // compatible descriptors: everything but the command count
-        if (Desc { count: 0, ..d.desc }) != (Desc { count: 0, ..sd }) {
+        if (Desc { count: 0, ..d.desc }) != (Desc { count: 0, ..s.desc }) {
             return Err("copy between indirect command buffers of different descriptors".into());
         }
-        for (k, cmd) in moved {
+        // The commands `cmds` holds go along; where a buffer is encoded on the GPU, its memory does (icbgpu.rs).
+        let mut moved: Vec<Option<Cmd>> = match (&s.gpu, &d.gpu) {
+            (Some(_), None) => {
+                super::icbgpu::mixes()?;
+                let mut decoded = self.icb_decode(src, s, r.clone())?;
+                r.clone().map(|i| decoded.remove(&i)).collect()
+            }
+            _ => r.clone().map(|i| s.cmds.get(&i).cloned()).collect(),
+        };
+        match (&s.gpu, &d.gpu) {
+            (Some(from), Some(gpu)) => gpu.copy_from(from, r, to.start)?,
+            (None, Some(_)) => self.with_icbs(|icbs, names| {
+                let d = icbs.get_mut(&dst).unwrap();
+                d.reset(at, len)?;
+                let gpu = d.gpu.as_ref().unwrap();
+                for (i, cmd) in to.clone().zip(&mut moved) {
+                    if let Some(cmd) = cmd {
+                        gpu.put_command(&d.desc, i, cmd, names);
+                    }
+                }
+                Ok::<(), String>(())
+            })?,
+            _ => {}
+        }
+        let d = self.icbs.get_mut(&dst).unwrap();
+        for (i, cmd) in to.zip(moved) {
             match cmd {
-                Some(cmd) => d.cmds.insert(at as u32 + k, cmd),
-                None => d.cmds.remove(&(at as u32 + k)),
+                Some(cmd) => d.cmds.insert(i, cmd),
+                None => d.cmds.remove(&i),
             };
         }
         Ok(())
@@ -820,6 +883,18 @@ mod tests {
 
     fn desc(types: u32, inherit: u32) -> Desc {
         Desc { types, inherit, max_vertex: 4, max_fragment: 4, max_kernel: 4, max_tgmem: 1, count: 8, flags: 0 }
+    }
+
+    /// No buffer here is encoded on the GPU: nothing asks for a name.
+    struct NoNames;
+
+    impl Names for NoNames {
+        fn pipeline(&mut self, id: u64, _: bool) -> Res<u64> {
+            Err(format!("pipeline {id:#x}"))
+        }
+        fn buffer(&self, id: u64) -> Res<u64> {
+            Err(format!("buffer {id:#x}"))
+        }
     }
 
     fn entry(w: &mut Wr, icb: u64, index: u32, kind: u32, body: &[u8]) {
@@ -858,7 +933,7 @@ mod tests {
         b5.u64(0x55).u64(0).u32(1).u32(4);
         entry(&mut e, 7, 4, C_RE_BUFFER, &b5.0);
         w.u32(4).u32(0).bytes(&e.0);
-        encode_batch(&mut icbs, &mut Rd::new(&w.0)).unwrap();
+        encode_batch(&mut icbs, &mut Rd::new(&w.0), &mut NoNames).unwrap();
         let icb = &icbs[&7];
         let c2 = &icb.cmds[&2];
         assert_eq!(c2.buffers.get(&(0, 1)), Some(&(0x55, 16)));
@@ -866,9 +941,14 @@ mod tests {
         assert!(c2.refused.is_none());
         assert!(icb.cmds[&3].refused.is_some());
         assert!(icb.cmds[&4].refused.is_some());
-        // reset of one command and of a range
+        // a barrier, set and cleared
         let mut icb = icbs.remove(&7).unwrap();
-        icb.encode(2, C_ICB_RESET_CMD, &[]);
+        icb.encode(2, C_CS_BARRIER, &[], &mut NoNames);
+        assert!(icb.cmds[&2].barrier && icb.cmds[&2].refused.is_none());
+        icb.encode(2, C_ICB_CLEAR_BARRIER, &[], &mut NoNames);
+        assert!(!icb.cmds[&2].barrier);
+        // reset of one command and of a range
+        icb.encode(2, C_ICB_RESET_CMD, &[], &mut NoNames);
         assert!(!icb.cmds.contains_key(&2));
         icb.reset(3, 2).unwrap();
         assert!(icb.cmds.is_empty());
@@ -880,23 +960,23 @@ mod tests {
         let mut icb = Icb::new(desc(T_DISPATCH, 0));
         let mut d = Wr::default();
         d.u32(0).u32(0).u64(64).u64(1).u64(1).u64(32).u64(1).u64(1);
-        icb.encode(0, C_CS_DISPATCH, &d.0); // dispatchThreads: not in the types
+        icb.encode(0, C_CS_DISPATCH, &d.0, &mut NoNames); // dispatchThreads: not in the types
         assert!(icb.cmds[&0].refused.is_some());
         let mut d = Wr::default();
         d.u32(1).u32(0).u64(2).u64(1).u64(1).u64(32).u64(1).u64(1);
-        icb.encode(1, C_CS_DISPATCH, &d.0);
-        icb.encode(1, C_CS_PIPELINE, &5u64.to_le_bytes());
-        icb.encode(1, C_CS_BARRIER, &[]);
+        icb.encode(1, C_CS_DISPATCH, &d.0, &mut NoNames);
+        icb.encode(1, C_CS_PIPELINE, &5u64.to_le_bytes(), &mut NoNames);
+        icb.encode(1, C_CS_BARRIER, &[], &mut NoNames);
         let mut t = Wr::default();
         t.u32(256).u32(0);
-        icb.encode(1, C_CS_TGMEM, &t.0);
+        icb.encode(1, C_CS_TGMEM, &t.0, &mut NoNames);
         let c = &icb.cmds[&1];
         assert!(c.refused.is_none() && c.barrier && c.pipeline == Some(5) && c.tgmem[&0] == 256);
-        icb.encode(1, C_ICB_CLEAR_BARRIER, &[]);
+        icb.encode(1, C_ICB_CLEAR_BARRIER, &[], &mut NoNames);
         assert!(!icb.cmds[&1].barrier);
-        icb.encode(1, C_RE_CULL, &[0; 8]);
+        icb.encode(1, C_RE_CULL, &[0; 8], &mut NoNames);
         assert!(icb.cmds[&1].refused.is_some());
-        icb.encode(9, C_CS_BARRIER, &[]);
+        icb.encode(9, C_CS_BARRIER, &[], &mut NoNames);
         assert!(icb.broken().is_some());
     }
 

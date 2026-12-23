@@ -7,17 +7,16 @@ the MTL4 render encoder's `dispatchThreadsPerTile:`, which libsimshim replays as
 is compiled with Apple's compiler and Borealis runs it as the fragment program of one full-screen
 triangle at the pass's tile size (`isim_cmd_dispatch_tile`) or a four-vertex strip with DISPATCH v2.
 
-On G15S a driver advertising `TQ` accepts the strip. The compiler emits the four corners
-of the padded viewport in strip order. Version 1 lost 115 stores in the padded rows of
+A driver advertising `TQ` accepts the strip on G15S, and on every other chip only if it also
+advertises `TQ3`: drivers from before one build for all chips named `TQ` where they lacked the
+passes behind it. The compiler emits the four corners of the padded viewport in strip order. Version 1 lost 115 stores in the padded rows of
 a 64×48 surface even when the visible colour matched. The driver requires v2 for stores
 on partial tiles and checks the attachment and render area before drawing. The extra
 `tile_edges` family checks every thread of the padded grid and two guard bands.
 
-A private G17S correctness build can additionally advertise `TQ3` with `TQ` and DISPATCH.
-It requires `ISIM_G17S_TILE_TEST` in the generated G17S target header. Only that combination
-selects strips and permits the private R32Uint attachment on G17S. The AIR, instruction,
-attachment, dispatch and pixel ordering checks are identical. This path awaits hardware validation.
-Threadgroup memory and barrier programs remain refused.
+The same two words permit the private attachments of an explicit imageblock. The AIR,
+instruction, attachment, dispatch and pixel ordering checks are the same on all four chips.
+All four have run these cases: G15S, G16G, G17P and G17S.
 
 ## What a tile dispatch is
 
@@ -153,7 +152,7 @@ the earlier render's 3D) is unaffected.
 | `threadgroup_barrier` in a tile function, on a driver without `TC` and `TG1`/`TG2` | worker | `tile function with a threadgroup barrier: ...` |
 | an explicit imageblock on a driver without record 15; one that is multisampled, has no colour attachment, is over the size limit, or needs more than eight attachments with the colours; one beside other than one opaque BGRA8 target or with 16-byte aligned members, on a driver without `IBC` | worker | `explicit imageblock ...`, `N colours and an explicit imageblock of ...` |
 | `threadsPerTile` other than the pass's tile | Borealis | `threadsPerTile is not the pass's tile size`. The pass's tile is the largest of 32x32, 32x16 and 16x16 that fits the device's tile budget (`agx_select_tile_size`); one BGRA8Unorm attachment at one sample is 32x32. The simulator client's render encoder answers 0 for both |
-| a storing tile function over a framebuffer with partial tiles | Borealis | Requires the G15S strip on a full single-sample BGRA8Unorm surface, 32×32 tiles, no depth or stencil |
+| a storing tile function over a framebuffer with partial tiles | Borealis | Requires the strip (DISPATCH v2) on a full single-sample BGRA8Unorm surface, 32×32 tiles, no depth or stencil |
 | layered or multiview passes, multisampled passes | Borealis | `a layered or multiview render pass`, `a multisampled render pass` |
 | conditional rendering, a counted visibility result, pipeline statistics or primitives-generated queries | Borealis | named in `isim_tile_dispatch_check` |
 | `dispatchThreadsPerTile` under vertex amplification or a rasterization rate map | mtlvk | `REFUSED: dispatchThreadsPerTile under vertex amplification or a rate map` |
@@ -189,15 +188,16 @@ are exact. Filter `^modern_(mtl4_)?tile_`.
 | `modern_tile_bytes_twice` | two dispatches with draws between: `setTileBytes`, then `setTileBuffer` + `setTileBufferOffset` | PASS expected | FAIL (named) |
 | `modern_mtl4_tile_bytes` | the same through the tile argument table | PASS expected | FAIL (named) |
 | `modern_tile_store_pixels` | 64x64: the tile function stores every pixel to a device buffer and rewrites colour | PASS expected | FAIL (named) |
-| `modern_tile_store_partial` | the same on 64x48 | PASS on G15S with TQ and DISPATCH v2 | FAIL (named) |
-| `modern_tile_reduce_tgmem` | per-tile max in threadgroup memory | FAIL: worker refuses (threadgroup memory) | FAIL (named) |
-| `modern_tile_imageblock_explicit` | explicit imageblock written by fragments, read by the tile function | PASS on G15S with the private uint attachment | FAIL (named) |
+| `modern_tile_store_partial` | the same on 64x48 | PASS on G15S with TQ and DISPATCH v2, on G16G and G17P with TQ3 | FAIL (named) |
+| `modern_tile_reduce_tgmem` | per-tile max in threadgroup memory | PASS on G15S as a kernel between two passes (`TC`), on G16G and G17P with TQ3 and `TC` | FAIL (named) |
+| `modern_tile_imageblock_explicit` | explicit imageblock written by fragments, read by the tile function | PASS on G15S with the private uint attachment, on G16G and G17P with TQ3 | FAIL (named) |
 
-g17s (M5) builds and prechecks the same as the other chips but has no hardware row.
+On g17s (M5 Pro) all of them passed, in the row of 22 December.
 
 `modern_tile_average` and `modern_tile_imageblock_sum` (`modern_render.py`) use 16x16 tiles and threadgroup
-memory. Their streams include the allocation, binds and dispatch. The worker refuses the
-tile pipeline before the encoder starts. `modern_imageblock_fragment` requests 16x16 tiles
+memory. Their streams include the allocation, binds and dispatch. With `TC` their functions run as
+kernels between two passes; without it the worker refuses the tile pipeline before the encoder
+starts. `modern_imageblock_fragment` requests 16x16 tiles
 and eight bytes per sample with no tile dispatch.
 
 ## Partial tile barrier control

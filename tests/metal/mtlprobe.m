@@ -334,6 +334,12 @@ static const char kMeshSource[] =
 	"	uint t [[thread_index_in_threadgroup]]) {\n"
 	"	if (t == 0) { p.scale = s; g.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
 	"}\n"
+	"[[object]] void probe_osm(object_data Payload& p [[payload]], mesh_grid_properties g, constant float& s [[buffer(0)]],\n"
+	"	threadgroup float* m [[threadgroup(0)]], uint t [[thread_index_in_threadgroup]], uint n [[threads_per_threadgroup]]) {\n"
+	"	m[t] = t + 1 == n ? s : 0;\n"
+	"	threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+	"	if (t == 0) { p.scale = m[n - 1]; g.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
+	"}\n"
 	"[[mesh]] void probe_ms(M m, const object_data Payload& p [[payload]], constant float4* pos [[buffer(0)]],\n"
 	"	device const float4* col [[buffer(1)]], uint t [[thread_index_in_threadgroup]]) {\n"
 	"	if (t < 3) { V v; v.pos = float4(pos[t].xy * p.scale, pos[t].zw); v.col = col[t]; m.set_vertex(t, v); m.set_index(t, t); }\n"
@@ -355,7 +361,8 @@ static MTLMeshRenderPipelineDescriptor* mesh_desc(id<MTLLibrary> lib, NSString* 
 	return d;
 }
 
-// one triangle drawn with p (as draw_tri's): the command buffer, waited for
+// one triangle drawn with p (as draw_tri's): the command buffer, waited for. tgmem: bytes of threadgroup memory for the
+// object function, a float for each of its threads
 static id<MTLCommandBuffer> mesh_draw(id<MTLCommandQueue> q, id<MTLRenderPipelineState> p, id<MTLTexture> t, id<MTLBuffer> col,
 	BOOL object, NSUInteger tgmem) {
 	id<MTLCommandBuffer> cb = [q commandBuffer];
@@ -366,7 +373,8 @@ static id<MTLCommandBuffer> mesh_draw(id<MTLCommandQueue> q, id<MTLRenderPipelin
 	if (tgmem) [re setObjectThreadgroupMemoryLength:tgmem atIndex:0];
 	[re setMeshBytes:kTriPos length:sizeof(kTriPos) atIndex:0];
 	[re setMeshBuffer:col offset:0 atIndex:1];
-	[re drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3, 1, 1)];
+	[re drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(tgmem ? tgmem / sizeof one : 1, 1, 1)
+		threadsPerMeshThreadgroup:MTLSizeMake(3, 1, 1)];
 	[re endEncoding];
 	[cb commit];
 	[cb waitUntilCompleted];
@@ -382,10 +390,15 @@ static void mesh_tests(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 	CHECK(lib != nil, "mesh: library: %s", lib ? "ok" : err.description.UTF8String);
 	if (!lib) return;
 	id<MTLBuffer> col = [dev newBufferWithBytes:kTriCol length:sizeof(kTriCol) options:MTLResourceStorageModeShared];
-	struct { NSString* os; NSString* ms; const char* what; } cases[] = {
-		{ @"probe_os", @"probe_ms", "object+mesh" }, { nil, @"probe_ms_only", "mesh only" } };
-	for (int i = 0; i < 2; i++) {
+	struct { NSString* os; NSString* ms; const char* what; NSUInteger tgmem; } cases[] = {
+		{ @"probe_os", @"probe_ms", "object+mesh", 0 }, { @"probe_osm", @"probe_ms", "object with threadgroup memory+mesh", 16 },
+		{ nil, @"probe_ms_only", "mesh only", 0 } };
+	for (int i = 0; i < 3; i++) {
 		printf("INFO mesh: newRenderPipelineStateWithMeshDescriptor:options:reflection:error: (%s)\n", cases[i].what);
+		// the plain path makes no pipeline of an object function with a threadgroup memory argument
+		if (cases[i].tgmem) printf("EXPECT-REFUSAL plain mesh probe_osm\n");
+		// what this chip, its kernel or the compiler does not carry is refused here (mtlvk's MESH_RPS_NEW), as nil
+		printf("EXPECT-REFUSAL native mesh native mesh state\n");
 		err = nil;
 		double t0 = now();
 		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithMeshDescriptor:mesh_desc(lib, cases[i].os, cases[i].ms)
@@ -395,24 +408,14 @@ static void mesh_tests(id<MTLDevice> dev, id<MTLCommandQueue> q) {
 		if (!p) continue;
 		printf("INFO mesh: drawMeshThreadgroups, one triangle (%s)\n", cases[i].what);
 		id<MTLTexture> t = rtex(dev, MTLPixelFormatBGRA8Unorm, 64, 64, 1, MTLStorageModeShared);
-		// a native draw the chip's mesh state is not carried for fails its command buffer (mtlvk's refusal)
-		printf("EXPECT-REFUSAL native mesh native mesh state\n");
-		id<MTLCommandBuffer> cb = mesh_draw(q, p, t, col, cases[i].os != nil, 0);
+		id<MTLCommandBuffer> cb = mesh_draw(q, p, t, col, cases[i].os != nil, cases[i].tgmem);
 		uint8_t px[64 * 64 * 4];
 		[t getBytes:px bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
 		int inside = 0, bad = tri_wrong(px, 256, 1, &inside);
-		// a draw that is not carried fails its command buffer; a completed one must be right
-		CHECK(cb.status == MTLCommandBufferStatusCompleted ? bad == 0 : cb.status == MTLCommandBufferStatusError,
+		// a pipeline that was made draws: a refusal is its nil, never this command buffer's error
+		CHECK(cb.status == MTLCommandBufferStatusCompleted && bad == 0,
 			"mesh: draw (%s): status %lu error %s, %d of %d inside pixels wrong", cases[i].what, (unsigned long)cb.status,
 			cb.error ? cb.error.localizedDescription.UTF8String : "none", bad, inside);
-		if (cases[i].os) {
-			printf("INFO mesh: setObjectThreadgroupMemoryLength:16 (not carried: the command buffer fails)\n");
-			id<MTLTexture> t2 = rtex(dev, MTLPixelFormatBGRA8Unorm, 64, 64, 1, MTLStorageModeShared);
-			printf("EXPECT-REFUSAL any mesh setObjectThreadgroupMemoryLength:atIndex:\n");
-			id<MTLCommandBuffer> cb2 = mesh_draw(q, p, t2, col, YES, 16);
-			CHECK(cb2.status == MTLCommandBufferStatusError, "mesh: refused encoder call fails the command buffer: status %lu error %s",
-				(unsigned long)cb2.status, cb2.error ? cb2.error.localizedDescription.UTF8String : "none");
-		}
 	}
 	printf("INFO mesh: newRenderPipelineStateWithMeshDescriptor:options:completionHandler: (object+mesh)\n");
 	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -2799,22 +2802,31 @@ static void feat_icb_compute_cpu(struct feat_icbs* s) {
 		feat_step(s, "reset-range", bad ? "wrong" : "ok", "the reset buffer wrote %d of 128 words", bad);
 	}
 
-	// refused: a kernel cannot encode into a buffer with commands encoded on the CPU (its gpuResourceID is 0 and every
-	// later execution fails by name)
+	// a buffer with commands encoded on the CPU has a gpuResourceID for kernels to encode it too, and the CPU encodes on
+	// after it: both of its commands run. The plain build refuses it (its gpuResourceID is 0 and every later execution
+	// fails by name)
 	feat_icb_encode_fill(s, dst, 0, out);
 	feat_calling(s->name, dst, "gpuResourceID (of a buffer encoded on the CPU)");
-	printf("EXPECT-REFUSAL any icb mixing CPU and GPU encoding is not implemented\n");
+	printf("EXPECT-REFUSAL plain icb mixing CPU and GPU encoding is not implemented\n");
 	uint64_t rid = dst.gpuResourceID._impl;
+	if (rid) {
+		id<MTLIndirectComputeCommand> k = [dst indirectComputeCommandAtIndex:1];
+		feat_calling(s->name, k, "setKernelBuffer:offset:atIndex: (after gpuResourceID)");
+		[k setComputePipelineState:s->fill];
+		[k setKernelBuffer:out offset:64 * 4 atIndex:0];
+		[k concurrentDispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+	}
 	feat_icb_fill_sentinel(out);
 	cb = [s->c->q commandBuffer];
 	feat_icb_execute(cb, dst, 2, out);
-	int done = feat_icb_run(s, "refusal-mixing", cb, 1);
+	int done = feat_icb_run(s, "mixing", cb, 1);
 	NSString* why = cb.error.localizedDescription;
-	int bad = feat_icb_words_wrong(out, 0, 1);
-	if (!rid && !done && [why containsString:@"mixing CPU and GPU encoding"] && !bad)
-		feat_step(s, "refusal-mixing", "ok", "gpuResourceID %llu, the command buffer failed: %s", (unsigned long long)rid, why.UTF8String);
+	int bad = feat_icb_words_wrong(out, rid ? 128 : 0, 64);
+	if (!bad && ((rid && done) || (!rid && !done && [why containsString:@"mixing CPU and GPU encoding"])))
+		feat_step(s, "mixing", "ok", "gpuResourceID %llu, %s", (unsigned long long)rid,
+			done ? "both commands ran" : why.UTF8String);
 	else
-		feat_step(s, "refusal-mixing", "wrong", "gpuResourceID %llu, status %lu, %d words written, error: %s", (unsigned long long)rid,
+		feat_step(s, "mixing", "wrong", "gpuResourceID %llu, status %lu, %d of 128 words wrong, error: %s", (unsigned long long)rid,
 			(unsigned long)cb.status, bad, feat_err(cb.error));
 }
 
@@ -2900,7 +2912,24 @@ static void feat_icb_render_gpu(struct feat_icbs* s, id<MTLLibrary> lib) {
 	feat_icb_draw(s, step, icb, 2, NO, cb);
 }
 
-// refused: a call that is not carried (a render command's barrier) fails the command buffer that executes it, with
+// a render command that waits for the commands before it
+static void feat_icb_barrier(struct feat_icbs* s) {
+	id<MTLIndirectCommandBuffer> icb = feat_icb_new(s, "render-barrier", MTLIndirectCommandTypeDraw, NO, NO, 2, 0, 2);
+	if (!icb) return;
+	for (int i = 0; i < 2; i++) {
+		id<MTLIndirectRenderCommand> rc = [icb indirectRenderCommandAtIndex:i];
+		[rc setRenderPipelineState:s->rp];
+		[rc setVertexBuffer:s->pos offset:0 atIndex:0];
+		[rc setVertexBuffer:s->col offset:0 atIndex:1];
+		feat_calling(s->name, rc, "setBarrier");
+		[rc setBarrier];
+		if (!i) [rc clearBarrier];
+		[rc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+	}
+	feat_icb_draw(s, "render-barrier", icb, 2, NO, [s->c->q commandBuffer]);
+}
+
+// refused: a call that is not carried (a render command's mesh buffer) fails the command buffer that executes it, with
 // an error naming it
 static void feat_icb_refusal_command(struct feat_icbs* s) {
 	const char* step = "refusal-command";
@@ -2910,9 +2939,9 @@ static void feat_icb_refusal_command(struct feat_icbs* s) {
 	[rc setRenderPipelineState:s->rp];
 	[rc setVertexBuffer:s->pos offset:0 atIndex:0];
 	[rc setVertexBuffer:s->col offset:0 atIndex:1];
-	feat_calling(s->name, rc, "setBarrier");
-	printf("EXPECT-REFUSAL native icb setBarrier of a render command in an indirect command buffer is not implemented\n");
-	[rc setBarrier];
+	feat_calling(s->name, rc, "setMeshBuffer:offset:atIndex:");
+	printf("EXPECT-REFUSAL native icb setMeshBuffer:offset:atIndex: (mesh shading) in an indirect command buffer is not implemented\n");
+	[rc setMeshBuffer:s->pos offset:0 atIndex:0];
 	[rc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
 	id<MTLTexture> t = feat_target(s->c->dev, MTLStorageModeShared);
 	id<MTLCommandBuffer> cb = [s->c->q commandBuffer];
@@ -2923,7 +2952,7 @@ static void feat_icb_refusal_command(struct feat_icbs* s) {
 	[re endEncoding];
 	int done = feat_icb_run(s, step, cb, 1);
 	NSString* why = cb.error.localizedDescription;
-	if (!done && [why containsString:@"setBarrier"])
+	if (!done && [why containsString:@"setMeshBuffer"])
 		feat_step(s, step, "ok", "the command buffer failed: %s", why.UTF8String);
 	else
 		feat_step(s, step, "wrong", "status %lu, error: %s", (unsigned long)cb.status, feat_err(cb.error));
@@ -2954,7 +2983,7 @@ static void feat_icb(struct feat_ctx* c, const char* name) {
 	if (!s.fill) { c->icb_wrong++; feat_say(name, "refused: compute pipeline: %s", feat_err(err)); return; }
 	s.pos = [c->dev newBufferWithBytes:kTriPos length:sizeof(kTriPos) options:MTLResourceStorageModeShared];
 	s.col = [c->dev newBufferWithBytes:kTriCol length:sizeof(kTriCol) options:MTLResourceStorageModeShared];
-	void (*cpu[])(struct feat_icbs*) = { feat_icb_compute_cpu, feat_icb_refusal_command };
+	void (*cpu[])(struct feat_icbs*) = { feat_icb_compute_cpu, feat_icb_barrier, feat_icb_refusal_command };
 	@autoreleasepool { feat_icb_render_cpu(&s, NO); }
 	@autoreleasepool { feat_icb_render_cpu(&s, YES); }
 	for (int i = 0; i < 2; i++)

@@ -129,10 +129,10 @@ class SimshimHooks(unittest.TestCase):
         self.assertGreaterEqual(len(lines), 2)
         for line in lines:
             self.assertRegex(line, r'^EXPECT-REFUSAL (native|plain|any) [\w-]+ \S.*$')
-        self.assertIn('EXPECT-REFUSAL any mesh setObjectThreadgroupMemoryLength:atIndex:', lines)
+        self.assertIn('EXPECT-REFUSAL plain mesh probe_osm', lines)
         self.assertIn('EXPECT-REFUSAL native mesh native mesh state', lines)
-        self.assertIn('EXPECT-REFUSAL any icb mixing CPU and GPU encoding is not implemented', lines)
-        self.assertIn('EXPECT-REFUSAL native icb setBarrier of a render command in an indirect command buffer is not implemented', lines)
+        self.assertIn('EXPECT-REFUSAL plain icb mixing CPU and GPU encoding is not implemented', lines)
+        self.assertIn('EXPECT-REFUSAL native icb setMeshBuffer:offset:atIndex: (mesh shading) in an indirect command buffer is not implemented', lines)
         self.assertIn('EXPECT-REFUSAL any tile-pipeline dispatchThreadsPerTile:{16, 16, 1}: no tile render pipeline is bound', lines)
         self.assertIn('EXPECT-REFUSAL plain tile-pipeline tile render pipeline feat_tile: mtlvk refused: tile render pipelines run only on native AGX', lines)
         self.assertNotIn('EXPECT-REFUSAL native tile-pipeline', probe)

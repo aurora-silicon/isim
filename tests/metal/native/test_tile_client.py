@@ -116,12 +116,12 @@ int main(void)
 			xt_tile_size(f, samples, length, &tw, &th);
 			printf("%llux%llu\n", (unsigned long long)tw, (unsigned long long)th);
 		} else if (!strcmp(w, "consts")) {
-			printf("%#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", XT_FIRST, XT_BUFFER, XT_BUFFER_OFFSET, XT_BYTES,
-				XT_TEXTURE, XT_SAMPLER, XT_TGMEM, XT_DISPATCH, XT_REFUSE, XT_LAST, XT_RESERVED_LAST);
-			printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %d %s %d %d\n", sizeof(struct xt_buffer),
+			printf("%#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", XT_FIRST, XT_BUFFER, XT_BUFFER_OFFSET, XT_BYTES,
+				XT_TEXTURE, XT_SAMPLER, XT_TGMEM, XT_DISPATCH, XT_REFUSE, XT_PASS, XT_LAST, XT_RESERVED_LAST);
+			printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %zu %d %s %d %d\n", sizeof(struct xt_buffer),
 				sizeof(struct xt_buffer_offset), sizeof(struct xt_bytes), sizeof(struct xt_texture),
 				sizeof(struct xt_sampler), sizeof(struct xt_tgmem), sizeof(struct xt_dispatch), sizeof(struct xt_refuse),
-				sizeof(struct xt_tile_rpd), XT_TILE_RPD_MARKER_LEN, XT_TILE_RPD_MARKER, XT_TILE_RPD_VERSION,
+				sizeof(struct xt_pass), sizeof(struct xt_tile_rpd), XT_TILE_RPD_MARKER_LEN, XT_TILE_RPD_MARKER, XT_TILE_RPD_VERSION,
 				XT_TILE_RPD_COLORS);
 		}
 	}
@@ -131,6 +131,7 @@ int main(void)
 
 XT_BUFFER, XT_BUFFER_OFFSET, XT_BYTES, XT_TEXTURE = 0x58540001, 0x58540002, 0x58540003, 0x58540004
 XT_SAMPLER, XT_TGMEM, XT_DISPATCH, XT_REFUSE = 0x58540005, 0x58540006, 0x58540007, 0x58540008
+XT_PASS = 0x58540009
 # MetalSerializer's own render command types end at 0x98 (its decoder's jump table): two of them
 APPLE_DRAW, APPLE_BUFFER = 0x10, 0x98
 # the mesh client's range (simshim_meshstream.h): another client stream in the same segments
@@ -221,10 +222,10 @@ class TileStream(unittest.TestCase):
         types, sizes = self.ask("consts")
         # modern's WIRE-NUMBERS.md gives tile-client 0x58540001-0x585400ff ("XT")
         self.assertEqual(types.split(), ["0x58540001", "0x58540001", "0x58540002", "0x58540003", "0x58540004",
-                                         "0x58540005", "0x58540006", "0x58540007", "0x58540008", "0x58540008",
-                                         "0x585400ff"])
+                                         "0x58540005", "0x58540006", "0x58540007", "0x58540008", "0x58540009",
+                                         "0x58540009", "0x585400ff"])
         # the payload layouts the header documents, which metalhostd reads with memcpy
-        self.assertEqual(sizes.split(), ["16", "16", "8", "8", "20", "12", "12", "4", "68", "16", "x86sim-tile-rpd",
+        self.assertEqual(sizes.split(), ["16", "16", "8", "8", "20", "12", "12", "4", "32", "68", "16", "x86sim-tile-rpd",
                                          "3", "8"])
 
     def test_find(self):
@@ -274,8 +275,10 @@ class TileStream(unittest.TestCase):
         self.assertTrue(self.ok(XT_REFUSE, struct.pack("<I", 0)))
         self.assertFalse(self.ok(XT_REFUSE, struct.pack("<I", 4) + b"why"))
         self.assertFalse(self.ok(XT_REFUSE, b""))
+        self.assertTrue(self.ok(XT_PASS, struct.pack("<4Q", 16, 16, 40, 1024)))
+        self.assertFalse(self.ok(XT_PASS, struct.pack("<3Q", 16, 16, 40)))
         # a type a newer libsimshim might write: not read
-        self.assertFalse(self.ok(XT_REFUSE + 1, struct.pack("<I", 0) * 16))
+        self.assertFalse(self.ok(XT_PASS + 1, struct.pack("<I", 0) * 16))
         self.assertFalse(self.ok(APPLE_DRAW, struct.pack("<I", 0) * 16))
 
     def test_sizes(self):
@@ -485,6 +488,23 @@ class TileInstall(unittest.TestCase):
         mtl4 = read("host", "simshim", "compat", "simshim_mtl4.m")
         self.assertIn("shim_tile_size(p, &_tileWidth, &_tileHeight);", mtl4)
 
+    def test_a_pass_sends_what_it_names_before_its_first_tile_dispatch(self):
+        """MetalSerializer's copy of a render pass descriptor has no tileWidth, tileHeight, imageblockSampleLength or
+        threadgroupMemoryLength: the encoder keeps them, and sends them once, only if it dispatches tiles."""
+        src = read("host", "simshim", "compat", "simshim_tile.m")
+        encoder = body(src, "cb_render_encoder")
+        self.assertIn("{ [d tileWidth], [d tileHeight], [d imageblockSampleLength], [d threadgroupMemoryLength] }", encoder,
+                      "in the order of struct xt_pass")
+        self.assertIn("if (c.tile_width || c.tile_height || c.sample_length || c.threadgroup_length)", encoder)
+        self.assertIn("objc_setAssociatedObject(enc, &k_pass, ", encoder)
+        self.assertNotIn("xt_cmd(", encoder, "a pass with no tile dispatch sends nothing new")
+        send = body(src, "xt_send_pass")
+        self.assertLess(send.index("if (!pass) return;"), send.index("xt_cmd(enc, XT_PASS, "))
+        self.assertLess(send.index("xt_cmd(enc, XT_PASS, "), send.index("&k_pass, nil, "), "once an encoder")
+        dispatch = body(src, "enc_dispatch")
+        self.assertLess(dispatch.index("xt_send_pass(self);"), dispatch.index("s_splits"), "in front of the dispatch")
+        self.assertEqual(src.count("xt_send_pass(self);"), 1)
+
     def test_no_runtime_switch(self):
         """merged code takes no environment switch: the refusal is the behaviour"""
         self.assertNotIn("getenv", read("host", "simshim", "compat", "simshim_tile.m"))
@@ -600,7 +620,7 @@ class TileHost(unittest.TestCase):
         vk = read("host", "metalhostd", "vkmtl.m")
         apply = body(vk, "vk_tile_apply")
         for t in ("XT_BUFFER", "XT_BUFFER_OFFSET", "XT_BYTES", "XT_TEXTURE", "XT_SAMPLER", "XT_TGMEM", "XT_DISPATCH",
-                  "XT_REFUSE"):
+                  "XT_REFUSE", "XT_PASS"):
             self.assertRegex(apply, r"case %s:" % t, t)
         self.assertIn("xt_payload_ok(type, p, n)", apply, "a payload is checked before it is read")
         # each bind and threadgroup memory length is recorded on the encoder; a dispatch with a tile render pipeline
@@ -614,6 +634,10 @@ class TileHost(unittest.TestCase):
         off = cases["XT_BUFFER_OFFSET"]
         self.assertIn('vk_tile_record(e, "buffer", c.index, @[ was[0], @(c.offset) ])', off)
         self.assertIn('vk_tile_record(e, "buffer offset", c.index, @(c.offset))', off)
+        # what the pass names goes to mtlvk with it, as the encoder ends
+        for field, sent in (("tile_width", "_tileWidth"), ("tile_height", "_tileHeight"),
+                            ("sample_length", "_imageblockSampleLength"), ("threadgroup_length", "_threadgroupMemoryLength")):
+            self.assertIn("e->%s = c.%s;" % (sent, field), cases["XT_PASS"])
         d = cases["XT_DISPATCH"]
         self.assertIn("!e->_bound || !e->_bound->_tile", d)
         self.assertIn("no tile render pipeline is bound", d)

@@ -597,4 +597,4 @@ def check_dispatch(accept, strip=False, chip=None):
     if DISPATCH not in accept[1]:
         raise ValueError("driver accepts no tile dispatch (ISR2 record 14)")
     if strip and not tile_strip(chip, accept):
-        raise ValueError("driver accepts no tile strip (TQ, plus TQ3 on G17S)")
+        raise ValueError("driver accepts no tile strip (TQ, plus TQ3 on every chip but G15S)")

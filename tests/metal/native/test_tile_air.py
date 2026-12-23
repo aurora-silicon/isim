@@ -663,14 +663,17 @@ class ReplyTests(unittest.TestCase):
     def test_every_other_request_is_left_alone(self):
         for kwargs in (dict(name="plain"),                                      # nothing to wait for
                        dict(name="average", accept=ACCEPT),                     # a driver without the form
-                       dict(name="average", accept=ACCEPT.replace(" TQ3", "") + " TC"),
-                       dict(name="average", chip="g16g"), dict(name="average", chip="g17p"),
+                       *(dict(name="average", accept=ACCEPT.replace(" TQ3", "") + " TC", chip=chip)
+                         for chip in ("g16g", "g17p", "g17s")),
                        dict(name="average", files=["1.helper"]), dict(name="average", files=["1-frag.metallib"]),
                        dict(name="average", head=self.HEAD.replace("samples 1", "samples 4"))):
             with self.subTest(**kwargs):
                 self.assertEqual(self.reply(**kwargs), (None, []))
                 self.assertEqual(self.disassembled, kwargs == {"name": "plain"})
         self.assertIsNotNone(self.reply("average", accept=ACCEPT.replace(" TQ3", "") + " TC", chip="g15s")[0])
+        for chip in ("g15s", "g16g", "g17p", "g17s"):
+            with self.subTest(chip=chip):
+                self.assertIsNotNone(self.reply("average", chip=chip)[0])
 
     def test_a_format_the_attachment_cannot_keep(self):
         # Whatever the function reads or writes: the pass is split around it.

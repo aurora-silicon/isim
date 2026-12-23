@@ -23,10 +23,10 @@
 //   async ones);
 // - MTLSimRenderCommandEncoder gets the object and mesh stage binds and the mesh draws, each written into its
 //   command stream as a command of simshim_meshstream.h; metalhostd applies them to its VKMTL render encoder. What
-//   cannot be carried (object threadgroup memory set by the encoder, acceleration structures and function tables in
-//   these stages, sizes past 32 bits) is refused there: the encoder writes XMS_REFUSE with the reason, and mtlvk fails
-//   the command buffer with it (none of its work runs), never drawing without it. MetalSerializer's own acceleration
-//   structure and function table binds of these stages (MTLReportFailure "Not implemented") are replaced by that refusal;
+//   cannot be carried (acceleration structures and function tables in these stages, sizes past 32 bits) is refused
+//   there: the encoder writes XMS_REFUSE with the reason, and mtlvk fails the command buffer with it (none of its work
+//   runs), never drawing without it. MetalSerializer's own acceleration structure and function table binds of these
+//   stages (MTLReportFailure "Not implemented") are replaced by that refusal;
 // - MTLSimRenderPipelineState answers requiredThreadsPerObjectThreadgroup and requiredThreadsPerMeshThreadgroup, which
 //   it lacks: 0 in every dimension, as no descriptor of this runtime can require a size.
 // tests/metal/coverage/apicov.py reads these tables (IMPL_TABLES) as what libsimshim carries.
@@ -473,12 +473,15 @@ static void enc_samplers_lod(id self, SEL _cmd, const id* ss, const float* mn, c
 	for (NSUInteger k = 0; k < r.length; k++) ms_sampler(self, _cmd, ss[k], 1, mn[k], mx[k], r.location + k);
 }
 
-// Threadgroup memory the encoder sets for object functions: metal2vulkan's encoder has no such call (a size the
-// shader does not declare). Zero bytes asks for nothing.
+// Threadgroup memory of an object function's argument: mtlvk refuses more than Metal has
 static void enc_object_tgmem(id self, SEL _cmd, NSUInteger length, NSUInteger index)
 {
-	if (length) ms_refuse(self, "%s %lu bytes at index %lu (object threadgroup memory set by the encoder is not carried)",
-	                      sel_getName(_cmd), (unsigned long)length, (unsigned long)index);
+	if (length > UINT32_MAX || index > UINT32_MAX) {
+		ms_refuse(self, "%s: %lu bytes at index %lu", sel_getName(_cmd), (unsigned long)length, (unsigned long)index);
+		return;
+	}
+	struct xms_object_memory* c = ms_cmd(self, XMS_OBJECT_MEMORY, sizeof *c);
+	if (c) *c = (struct xms_object_memory){ (uint32_t)index, (uint32_t)length };
 }
 
 static void enc_not_carried(id self, SEL _cmd)

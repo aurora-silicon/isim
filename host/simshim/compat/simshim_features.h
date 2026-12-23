@@ -132,8 +132,8 @@ static const struct shim_feat_row shim_feat_rows[] = {
 	  "(modern_stencil_feedback)" },
 	{ "supportsShaderBarycentricCoordinates", "barycentric-coordinates", SHIM_FAM_APPLE(7) | SHIM_FAM_MAC2,
 	  SHIM_MODE_NATIVE | SHIM_MODE_TRANSLATION,
-	  "[[barycentric_coord]]: AGX natively, VK_KHR_fragment_shader_barycentric on translation (coverage "
-	  "answers/barycentric_coord)", SHIM_OFFERS_BARYCENTRIC },
+	  "[[barycentric_coord]]: AGX natively (barycentric_position), VK_KHR_fragment_shader_barycentric on translation "
+	  "(coverage answers/barycentric_coord)", SHIM_OFFERS_BARYCENTRIC },
 	{ "supportsAtomicFloat", "float-atomics", SHIM_FAM_APPLE(7) | SHIM_FAM_MAC2,
 	  SHIM_MODE_NATIVE | SHIM_MODE_TRANSLATION,
 	  "atomic_float add: AGX natively, VK_EXT_shader_atomic_float on translation (modern_atomic_float_add)" },

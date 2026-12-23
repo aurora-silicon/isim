@@ -12,7 +12,8 @@
 //! Tile threadgroup memory (setThreadgroupMemoryLength:offset:atIndex:, C_RE_TGMEM with
 //! TILE_STAGE) is the encoder's argument table; the pass reserves it (threadgroupMemoryLength),
 //! which needs a driver with isim_cmd_begin_tile_pass. A plain build refuses all of it by name (TILE_PIPELINE_ERROR),
-//! as does a native one for an older client's TILE_RPS_NEW, which carries no body.
+//! as does a native one for an older client's TILE_RPS_NEW, which carries no body. C_RE_TGMEM with MESH_STAGE_OBJECT is
+//! an object function's threadgroup memory (setObjectThreadgroupMemoryLength:atIndex:, conn/mesh.rs).
 use super::*;
 use crate::proto::{
     C_RENDER_PASS, C_RENDER_PASS_TILE, C_RE_DISPATCH_TILE, C_RE_END, C_RE_PIPELINE, C_RE_TGMEM, MESH_STAGE_OBJECT, TILE_STAGE,
@@ -298,10 +299,15 @@ impl State {
 
     /// C_RE_DISPATCH_TILE and C_RE_TGMEM: a native build's dispatchThreadsPerTile: runs the bound tile render
     /// pipeline (skipped with the draws of a pipeline that failed), and its tile stage takes threadgroup memory
-    /// arguments; everything else is refused by name (`render_command`).
+    /// arguments, as the object stage of either build does; everything else is refused by name (`render_command`).
     pub(super) fn tile_command(&self, enc: &mut RenderCommandEncoder, kind: u32, c: &mut Rd) -> Res<()> {
         self.pipeline_bound(kind)?;
-        if let Some((index, length, offset)) = tile_argument(kind, c, cfg!(feature = "native-agx"))? {
+        if let Some((stage, index, length, offset)) =
+            memory_argument(kind, c, cfg!(feature = "native-agx"))?
+        {
+            if stage == MESH_STAGE_OBJECT {
+                return self.object_memory(enc, index, length);
+            }
             return enc
                 .set_tile_threadgroup_memory_length(length, offset, index)
                 .map_err(|e| format!("setThreadgroupMemoryLength:{length} offset:{offset} atIndex:{index}: {e}"));
@@ -327,23 +333,29 @@ impl State {
     }
 }
 
-/// C_RE_TGMEM {u32 stage, index, length, offset} as the tile stage's argument (index, length, offset) on a native
-/// build; `None`, with nothing read, for another command or stage or a plain build (`render_command` names those).
-fn tile_argument(kind: u32, c: &mut Rd, native: bool) -> Res<Option<(u32, u32, u32)>> {
-    if !native || kind != C_RE_TGMEM || c.b.get(c.at..c.at + 4) != Some(&TILE_STAGE.to_le_bytes()[..]) {
+/// C_RE_TGMEM {u32 stage, index, length, offset} as an argument (stage, index, length, offset) of the object stage, or on
+/// a native build of the tile stage; `None`, with nothing read, for another command or stage (`render_command` names
+/// those). A plain build has no object function that takes one: its pipeline is refused.
+fn memory_argument(kind: u32, c: &mut Rd, native: bool) -> Res<Option<(u32, u32, u32, u32)>> {
+    let takes = |stage: u32| stage == MESH_STAGE_OBJECT || native && stage == TILE_STAGE;
+    let stage =
+        c.b.get(c.at..c.at + 4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+    if kind != C_RE_TGMEM || !stage.is_some_and(takes) {
         return Ok(None);
     }
-    c.u32();
-    let (index, length, offset) = (c.u32(), c.u32(), c.u32());
-    if c.short {
-        return Err("truncated setThreadgroupMemoryLength:offset:atIndex:".into());
+    let (stage, index, length, offset) = (c.u32(), c.u32(), c.u32(), c.u32());
+    match (c.short, stage) {
+        (false, _) => Ok(Some((stage, index, length, offset))),
+        (true, MESH_STAGE_OBJECT) => {
+            Err("truncated setObjectThreadgroupMemoryLength:atIndex:".into())
+        }
+        (true, _) => Err("truncated setThreadgroupMemoryLength:offset:atIndex:".into()),
     }
-    Ok(Some((index, length, offset)))
 }
 
-/// The tile stage's encoder commands (dispatchThreadsPerTile:, setThreadgroupMemoryLength:offset:atIndex:) and the
-/// object stage's threadgroup memory, by name: a plain build makes no tile render pipeline (TILE_PIPELINE_ERROR), and
-/// the runtime's render encoder has no object threadgroup memory arguments.
+/// The tile stage's encoder commands (dispatchThreadsPerTile:, setThreadgroupMemoryLength:offset:atIndex:), by name: a
+/// plain build makes no tile render pipeline (TILE_PIPELINE_ERROR).
 pub(super) fn render_command(kind: u32, c: &mut Rd) -> String {
     match kind {
         C_RE_DISPATCH_TILE => {
@@ -353,9 +365,6 @@ pub(super) fn render_command(kind: u32, c: &mut Rd) -> String {
         C_RE_TGMEM => {
             let (stage, index, length, offset) = (c.u32(), c.u32(), c.u32(), c.u32());
             match stage {
-                MESH_STAGE_OBJECT => format!(
-                    "REFUSED: setObjectThreadgroupMemoryLength:{length} atIndex:{index} (an object function threadgroup memory argument) is not imported"
-                ),
                 TILE_STAGE => format!(
                     "REFUSED: setThreadgroupMemoryLength:{length} offset:{offset} atIndex:{index}: {TILE_PIPELINE_ERROR}"
                 ),
@@ -542,32 +551,44 @@ mod tests {
     }
 
     #[test]
-    fn tile_and_object_threadgroup_commands_refuse_by_name() {
+    fn tile_commands_refuse_by_name_and_threadgroup_arguments_are_read() {
         let m = render_command(C_RE_DISPATCH_TILE, &mut Rd::new(&[16, 0, 0, 0, 16, 0, 0, 0]));
         assert!(m.starts_with("REFUSED: dispatchThreadsPerTile:{16, 16}"), "{m}");
         let w = |s: u32| [s, 1, 64, 32].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        let m = render_command(C_RE_TGMEM, &mut Rd::new(&w(MESH_STAGE_OBJECT)));
-        assert!(m.contains("setObjectThreadgroupMemoryLength:64 atIndex:1"), "{m}");
         let m = render_command(C_RE_TGMEM, &mut Rd::new(&w(TILE_STAGE)));
         assert!(m.starts_with("REFUSED: setThreadgroupMemoryLength:64 offset:32 atIndex:1"), "{m}");
         assert!(m.contains(TILE_PIPELINE_ERROR), "{m}");
         assert!(!render_command(C_RE_TGMEM, &mut Rd::new(&w(0))).starts_with("REFUSED"));
-        // A native build's tile stage takes the argument; every other stage keeps its refusal, unread.
-        assert_eq!(tile_argument(C_RE_TGMEM, &mut Rd::new(&w(TILE_STAGE)), true), Ok(Some((1, 64, 32))));
+        // A native build's tile stage and any build's object stage take the argument; every other stage keeps its
+        // refusal, unread.
+        for (stage, native) in [
+            (TILE_STAGE, true),
+            (MESH_STAGE_OBJECT, true),
+            (MESH_STAGE_OBJECT, false),
+        ] {
+            assert_eq!(
+                memory_argument(C_RE_TGMEM, &mut Rd::new(&w(stage)), native),
+                Ok(Some((stage, 1, 64, 32)))
+            );
+            let short = memory_argument(C_RE_TGMEM, &mut Rd::new(&w(stage)[..12]), native);
+            assert!(short.unwrap_err().starts_with("truncated set"));
+        }
         // A dispatch of TILE_STAGE threads across is a dispatch.
         for (kind, stage, native) in [
             (C_RE_TGMEM, TILE_STAGE, false),
-            (C_RE_TGMEM, MESH_STAGE_OBJECT, true),
+            (C_RE_TGMEM, MESH_STAGE_MESH, true),
             (C_RE_TGMEM, 0, true),
             (C_RE_DISPATCH_TILE, TILE_STAGE, true),
         ] {
             let body = w(stage);
             let mut c = Rd::new(&body);
-            assert_eq!(tile_argument(kind, &mut c, native), Ok(None));
+            assert_eq!(memory_argument(kind, &mut c, native), Ok(None));
             assert_eq!((c.at, c.short), (0, false));
         }
-        assert!(tile_argument(C_RE_TGMEM, &mut Rd::new(&w(TILE_STAGE)[..12]), true).unwrap_err().contains("truncated"));
-        assert_eq!(tile_argument(C_RE_TGMEM, &mut Rd::new(&[]), true), Ok(None));
+        assert_eq!(
+            memory_argument(C_RE_TGMEM, &mut Rd::new(&[]), true),
+            Ok(None)
+        );
         assert!(stage_for(false, TILE_STAGE, &[0, 1, 2, 3]).unwrap_err().contains("setTile*"));
         assert!(stage_for(true, TILE_STAGE, &[0, 1]).is_ok());
         for native in [false, true] {

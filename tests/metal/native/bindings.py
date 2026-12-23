@@ -88,7 +88,7 @@ FRAGMENT_BLEND_COLOR = 27
 # low word of the last such constant: two constants at dwords 0 and 2 come in
 # a range of three dwords. Vertex stages only.
 ATTRIBUTE_STRIDE = 131
-# ComputeLocalArgumentOffset, also emitted for tile functions. The argument
+# ComputeLocalArgumentOffset, also emitted for tile and object functions. The argument
 # number is not the destination: field 2 indexes the kind-0 block in dwords.
 LOCAL_ARGUMENT_OFFSET = 43
 DRIVER_CONSTANT_DWORDS = {IMAGE_HEAP_INDEX: 1, FRAGMENT_BLEND_COLOR: 4, ATTRIBUTE_STRIDE: 2}
@@ -278,8 +278,9 @@ def heap_constants(m, bindless):
     return heap
 
 
-def tile_local_constants(entries):
-    """Map driver dwords to [[threadgroup(n)]] slots, leaving padding unnamed.
+def local_constants(entries, what):
+    """Map driver dwords to [[threadgroup(n)]] slots, leaving padding unnamed (``what``: a tile or an object
+    function's).
 
     applegpu-nt 27.3 uses dwords 0 and 2 for two local pointers, in argument
     order, even when the Metal slots count down. Only the low word is named.
@@ -289,10 +290,10 @@ def tile_local_constants(entries):
         slot, word = entry.scalar(1), entry.scalar(2)
         if (entry.scalar(0, 1) != LOCAL_ARGUMENT_OFFSET or any(entry.fields[3:])
                 or slot >= 31 or word in words or slot in words.values()):
-            raise ValueError("invalid or duplicate tile threadgroup argument")
+            raise ValueError(f"invalid or duplicate {what} threadgroup argument")
         words[word] = slot
     if sorted(words) != list(range(0, 2 * len(words), 2)):
-        raise ValueError("unsupported tile threadgroup argument layout")
+        raise ValueError(f"unsupported {what} threadgroup argument layout")
     return words
 
 
@@ -352,8 +353,8 @@ def decode(metadata, linker, stage, function, driver=None, linked=False, calls=N
     patch = {e.scalar(2) for e in entries
              if post and e.scalar(0, 1) == PATCH_ID and e.scalar(1) == PATCH_ID_ARGUMENT}
     locals_by_word = {}
-    if tile and any(e.scalar(0, 1) == LOCAL_ARGUMENT_OFFSET for e in entries):
-        locals_by_word = tile_local_constants(entries)
+    if (tile or stage == "object") and any(e.scalar(0, 1) == LOCAL_ARGUMENT_OFFSET for e in entries):
+        locals_by_word = local_constants(entries, "tile" if tile else stage)
         heap, constants, constant_dwords = {}, [], 0
     elif patch:
         if patch != {0}:
@@ -390,7 +391,7 @@ def decode(metadata, linker, stage, function, driver=None, linked=False, calls=N
             span["literal_hex"] = literal[source:source + 2 * count].hex()
         elif kind == 0 and locals_by_word:
             if slot or source or driver_start is not None or count != 2 * (max(locals_by_word) + 1):
-                raise ValueError("invalid tile threadgroup uniform range")
+                raise ValueError(f"invalid {'tile' if tile else stage} threadgroup uniform range")
             driver_start = dest
             for word in range(count // 2):
                 start = dest + 2 * word

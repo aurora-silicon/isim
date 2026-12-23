@@ -134,7 +134,8 @@ def main(argv=None):
         print(f"{chip}: accept {accept!r}{where}" if accept is not None
               else f"{chip}: no accept string{where}: an ISR1-only driver")
         # Keep unlabelled and unknown targets conservative.
-        target = {"RI92": ("g15s",), "RQ3": ("g17s",), "IF3": ("g15s", "g17s"), "IB3": ("g17s",)}
+        target = {"RI92": ("g15s",), "RQ3": ("g17s",), "IF3": ("g15s", "g17s"),
+                  "IF3H": ("g16g", "g17p"), "IB3": ("g17s",), "IB3G": ("g15s", "g16g", "g17p")}
         required = [row for row in contract if chip not in ("g15s", "g16g", "g17p", "g17s")
                     or chip in target.get(row[0], (chip,))]
         lacks = missing(required, accept)

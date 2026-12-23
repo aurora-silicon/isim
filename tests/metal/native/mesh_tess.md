@@ -191,22 +191,18 @@ kernel's render plan sets. The VDM mesh state differs only in the word that hold
 1 for the object draw, whose slot (16 + 80 bytes) fits 1 KiB, and 0 for the mesh-only one. Every other
 difference follows from the mesh programs.
 
-The G15S implementation is a private trial, and the published driver doesn't contain it. Only a target header with
-`ISIM_G15S_OBJECT_TEST` enables the import and advertises `OBJ1`. Ordinary builds also
-reject cached GEN1 object recipes. The kernel checks apply independently. A stock G15S
-lacks the required storage contract, and the trial still needs pixel verification.
-
-On G15S (`mesh.OBJECT_CHIPS`) the trial uses the render's hardware object stage, as on
-M5: Borealis (`hk_draw_mesh_gen1_object()`) sets that payload slot
-(`agx_vdm_g15s_mesh_set_object_payload()`), names the stage `DRM_ASAHI_RENDER_PROGRAM_OBJECT | TASK` in
-the render's version-2 program list, and launches the API grid in object threadgroups. The driver
-imports it on a kernel that reports task mesh storage with version-2 program lists
-(`hk_gen1_object_stage()`) and takes `OBJ1` (`isim_recipe_accept`); the worker sends gen1 objects only
-to such a driver (`mesh.check_object()`) and with a slot of at most 1 KiB (`mesh.object_slot()`), the one
-slot size measured. Objects on G16G and G17P stay refused by name ("object functions import on G17S and
-G15S only") until a capture or hardware row of their own shows their object mesh state; the gen1 draw
-refuses a grid, draw count or predicate in GPU memory, since the hardware would launch Apple's object for
-a draw that does not execute. The object's threadgroup memory is GPU_METADATA field 28: 16 bytes in the
+Gen1 uses the render's hardware object stage, as M5 does: Borealis (`hk_draw_mesh_gen1_object()`) sets that
+payload slot (`agx_vdm_gen1_mesh_set_object_payload()`), names the stage
+`DRM_ASAHI_RENDER_PROGRAM_OBJECT | TASK` in the render's version-2 program list, and launches the API grid in
+object threadgroups. The driver takes `OBJ1` (`isim_recipe_accept`) and imports an object function on a kernel
+that reports task mesh storage with version-2 program lists (`hk_gen1_object_stage()`); on any other kernel it
+refuses the import by name. The kernel reports it only on chips and firmware where it can bind the storage: today
+that is G17P on the macOS 27.2 firmware. The worker sends gen1 objects only to a
+driver with `OBJ1` (`mesh.check_object()`) and with a slot of at most 1 KiB (`mesh.object_slot()`), the one slot
+size measured. The published driver leaves this stage out, and does not say `OBJ1` on gen1, until object
+draws have been measured on G16G and G17P too: there an object function is refused by name when its pipeline is made.
+The gen1 draw refuses a grid, draw count or predicate in GPU memory, since the hardware would launch Apple's object
+for a draw that does not execute. The object's threadgroup memory is GPU_METADATA field 28: 16 bytes in the
 suite's objects, whose functions declare none, holding the grid `write_childcount` publishes, with no
 table field past it.
 
@@ -217,6 +213,14 @@ The reply's buffers of the object function take slot table 2 (the runtime's obje
 mesh and fragment slots. The driver blob ends with an `OBJ1` section: the object's own vertex-only ISR1
 recipe framed as a driver row (chip, u32 bytes, recipe, an empty version-2 link), its program image, then
 `OBJ1` and u32 payload slot bytes, object threads, threadgroup bytes, recipe bytes and image bytes.
+Only a draw's encoder knows the lengths of an object function's `[[threadgroup(n)]]` arguments
+(`setObjectThreadgroupMemoryLength:atIndex:`), and Apple's program takes each one's offset from its uniforms
+(driver constant 43). The recipe loads zeros there, and behind the section stand each argument's `n`, the distance
+from the section's end back to those bytes, their count, and `OBJM` (`mesh.object_memory()`). The runtime cuts that
+off and makes the stage for the draw's lengths: the arguments follow the function's own memory, and their sum
+goes into the section's threadgroup bytes (`render/agx/mesh.rs` `object_memory()`). It rounds the lengths up in
+steps of a quarter at most, and mtlvk draws again with a state that holds enough, so a length that changes
+from draw to draw does not make a stage each time.
 `isim_import_object_mesh()` returns the task, mesh and fragment stages, and
 `isim_create_graphics_pipeline()` takes the three.
 
@@ -261,7 +265,7 @@ stage's place. Texture writes, image-heap constants (`is_null_texture`) and heap
 
 | Imported exactly | Refused, with the reason named |
 |---|---|
-| `drawMeshThreadgroups` | object functions on G15S, G16G and G17P: no task mesh storage for render kicks there |
+| `drawMeshThreadgroups` | object functions on G15S, G16G and G17P where the kernel reports no task mesh storage |
 | `drawMeshThreadgroupsWithIndirectBuffer`; any grid on G17S, one launch on G15S, G16G and G17P | direct grids past one launch on G15S, G16G and G17P (`NativeMeshGrid`) |
 | | `drawMeshThreadgroupsWithIndirectBuffer` with an object function (`IndirectObjectGrid`): the driver predicates the task launch with a flag Apple's object never reads |
 | object functions on G17S, with a payload of any alignment up to 16 bytes and any size, or none, as the native task stage; threadgroups of 1 or 2 threads for a driver that takes `OT1` (hardware rows pending) | a ragged `drawMeshThreads` grid with an object |
@@ -276,7 +280,8 @@ stage's place. Texture writes, image-heap constants (`is_null_texture`) and heap
 | per-primitive outputs | texture writes, `is_null_texture` and heap mode in the mesh function |
 | `threadgroup` arrays | textures and samplers in the object function |
 | sampled and read textures, bound and constexpr samplers in the mesh function | a mesh function with a kept constant program on G17S |
-| buffers through `setMeshBuffer` | outputs not partitioned smooth/flat/linear |
+| buffers through `setMeshBuffer` | a `device` buffer that the mesh function writes, and one it only reads if the fragment function reads per-primitive data: the compiler marks it as writable then |
+| | outputs not partitioned smooth/flat/linear |
 
 **G17S mesh textures.** For all three mesh texture variants the constant program
 is `430007024220a002 0e000000` followed by 26 two-byte NOPs. The AGX3C decoder
@@ -397,15 +402,14 @@ every refusal):
   VKMTL device (request 60) and the reply becomes an `MTLSimRenderPipelineState`. A pipeline metalhostd or
   mtlvk refuses comes back as nil with the host's reason: an NSError from the sync entry points, the
   completion handler's error from the async ones.
-- **Encoder.** The object and mesh stage binds (buffers, offsets, bytes, textures, samplers) and the three
+- **Encoder.** The object and mesh stage binds (buffers, offsets, bytes, textures, samplers), the lengths of an
+  object function's threadgroup memory (`C_RE_TGMEM` with stage 2 on mtlvk's wire) and the three
   mesh draws go into the render stream as commands of `simshim_meshstream.h` (types 0x584d0001 and up,
   past Apple's last, 0x98). metalhostd decodes a render segment that holds any of them in pieces around
   them, and applies each to its VKMTL encoder as commands 75-80 and `C_RE_TEXTURE` / `C_RE_SAMPLER`
   with stage 2 or 3.
 - **Refused by name** (the command buffer fails, with mtlvk's log "REFUSED: <text>", and none of its
   work runs):
-  - `setObjectThreadgroupMemoryLength:atIndex: <n> bytes at index <i> (object threadgroup memory set by
-    the encoder is not carried)` for n > 0;
   - `set{Object,Mesh}{AccelerationStructure,IntersectionFunctionTable(s),VisibleFunctionTable(s)}...
     (acceleration structures and function tables in object and mesh functions are not carried)`;
   - `<draw>: a size past 32 bits`, `<draw>: indirect buffer nil` (or of another class), and a bind of a
@@ -432,7 +436,10 @@ each, and check the refusal.
 Request 60 is `MESH_RPS_NEW`: u64 id, object, mesh and fragment function; 8 × 10 u32 colour attachments
 as in `RPS_NEW`; u32 depth, stencil, samples, alpha to coverage, alpha to one, rasterization; u32
 `maxTotalThreadsPerObjectThreadgroup`, `maxTotalThreadsPerMeshThreadgroup`,
-`maxTotalThreadgroupsPerMeshGrid`, `payloadMemoryLength`.
+`maxTotalThreadgroupsPerMeshGrid`, `payloadMemoryLength`. The reply is a status and, where the pipeline is refused, why:
+a native mtlvk compiles and imports it once for one-thread threadgroups before it answers (as `RPS_NEW`, other requests go
+on while the compiler works), so a refusal is the app's NSError. The states its draws use are made at the first draw of
+each pair of threadgroup sizes. metalhostd refuses `maxVertexAmplificationCount` above 2 itself.
 
 | Command | Name | Body |
 |---|---|---|

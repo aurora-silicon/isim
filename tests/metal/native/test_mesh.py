@@ -58,6 +58,15 @@ class MeshLink(unittest.TestCase):
         blob = mesh.mesh_varyings(outputs, inputs, [0, NONE, 1, NONE], cf, 9)
         self.assertEqual(blob, bytes((2, 2, 9, 7, 3, 0, 3, 0xFF, 4, 1, 4)))
 
+    def test_barycentric_weights(self):
+        outputs = [(b"user(c)", 0, 0)]
+        cf = CF([(0, 0, 1, 0), (1, 0, 4, 1), (8, 0, 2, 5), (8, 1, 2, 7)])
+        self.assertEqual(mesh.mesh_varyings(outputs, outputs, [0, NONE, NONE], cf, 8),
+                         bytes((2, 2, 8, 9, 3, 0, 3, 0xFE, 1, 0xFD, 9)))
+        self.assertEqual(mesh.mesh_varyings([], [], [NONE], CF([(8, 0, 2, 0)]), 4), bytes((2, 0, 4, 2, 1, 0xFE, 1)))
+        with self.assertRaisesRegex(ValueError, "unsupported coefficient binding"):
+            mesh.mesh_varyings([], [], [NONE], CF([(8, 0, 2, 0), (8, 0, 2, 2)]), 4)
+
     def test_refuses_unpartitioned_outputs(self):
         outputs = [(b"tint", 0, 1), (b"shade", 8, 0)]
         cf = CF([(0, 0, 1, 0), (1, 0, 4, 1), (1, 1, 4, 5)])
@@ -213,6 +222,21 @@ class ObjectTable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^unsupported object table"):
             self.info({0: 8, 1: 8, 3: 1, 5: 1})
 
+    def test_the_places_of_threadgroup_arguments(self):
+        def load(start):
+            return struct.pack("<HHBI", start, 2, mesh.LITERAL, 0) + bytes(4)
+        section = b"recipe" + load(4) + load(12) + b"image" + mesh.OBJECT_MAGIC + bytes(20)
+        self.assertEqual(mesh.object_memory(section, []), b"")
+        out = mesh.object_memory(section, [(2, 12), (0, 4)])
+        self.assertEqual(out[-8:], struct.pack("<I", 2) + mesh.OBJECT_MEMORY_MAGIC)
+        # Each distance leads back to the four bytes behind the load's header.
+        for (index, back), (slot, start) in zip(struct.iter_unpack("<2I", out[:-8]), [(2, 12), (0, 4)], strict=True):
+            at = len(section) - back
+            self.assertEqual((index, section[at - 9:at + 4]), (slot, load(start)))
+        for wrong in (section + load(4), section.replace(load(4), b"")):
+            with self.assertRaisesRegex(ValueError, "^object threadgroup argument 0: no single load"):
+                mesh.object_memory(wrong, [(0, 4)])
+
 
 class Colours(unittest.TestCase):
     """The attachments of a mesh request: a render pipeline's (recipes.py), not a table of their own."""
@@ -348,26 +372,20 @@ class ConstantProgram(unittest.TestCase):
 
 
 class ObjectChips(unittest.TestCase):
-    # Apple's object program runs as G17S's native task stage, and on gen1 as the hardware object stage of
-    # OBJECT_CHIPS for a driver that takes OBJECT_FORM (hk_isim_mesh.h isim_import_object_mesh). Every other
-    # object function is refused by name before anything compiles.
+    # Apple's object program runs as G17S's native task stage, and on gen1 as the render's hardware object stage
+    # for a driver that takes OBJECT_FORM (hk_isim_mesh.h isim_import_object_mesh). For any other driver it is
+    # refused by name before anything compiles.
+    GEN1 = ("g15s", "g16g", "g17p")
+
     def test_g17s_needs_no_form(self):
         mesh.check_object("g17s", frozenset())
 
-    def test_g15s_with_the_form(self):
-        self.assertEqual(mesh.OBJECT_CHIPS, frozenset({"g15s"}))
-        mesh.check_object("g15s", frozenset({mesh.CPROG_FORM, mesh.OBJECT_FORM}))
-
-    def test_g15s_refused_without_the_form(self):
-        with self.assertRaisesRegex(ValueError, r"^object functions on this chip need a driver that takes OBJ1 "):
-            mesh.check_object("g15s", frozenset({mesh.CPROG_FORM}))
-
-    def test_unmeasured_gen1_refused_with_the_form(self):
-        for chip in ("g16g", "g17p"):
-            with self.assertRaisesRegex(ValueError, r"^object functions import on G17S and G15S only: this chip "
-                                                    r"runs task stages in software, and its hardware object "
-                                                    r"stage's mesh state is unmeasured"):
+    def test_gen1_needs_the_form(self):
+        for chip in self.GEN1:
+            with self.subTest(chip=chip):
                 mesh.check_object(chip, frozenset({mesh.CPROG_FORM, mesh.OBJECT_FORM}))
+                with self.assertRaisesRegex(ValueError, r"^object functions on this chip need a driver that takes OBJ1 "):
+                    mesh.check_object(chip, frozenset({mesh.CPROG_FORM}))
 
     def test_form_is_not_a_record_tag(self):
         # dynamic.accepted reads two hex digits as an ISR2 record tag, not a form.
@@ -375,18 +393,19 @@ class ObjectChips(unittest.TestCase):
 
     def test_payload_slot(self):
         # The 80-byte payload of modern_object_payload_amplify: a 96-byte slot everywhere.
-        for chip in ("g15s", "g17s"):
+        for chip in (*self.GEN1, "g17s"):
             self.assertEqual(mesh.object_slot(chip, 80), 96)
-        self.assertEqual(mesh.object_slot("g15s", mesh.GEN1_OBJECT_SLOT_B - mesh.GRID_RECORD_B),
-                         mesh.GEN1_OBJECT_SLOT_B)
+        for chip in self.GEN1:
+            self.assertEqual(mesh.object_slot(chip, mesh.GEN1_OBJECT_SLOT_B - mesh.GRID_RECORD_B),
+                             mesh.GEN1_OBJECT_SLOT_B)
         self.assertEqual(mesh.object_slot("g17s", mesh.MAX_PAYLOAD_B), mesh.GRID_RECORD_B + mesh.MAX_PAYLOAD_B)
         self.assertEqual([mesh.object_slot("g17s", n) for n in (0, 1, 6, 8)], [16, 20, 24, 24])
 
     def test_gen1_slot_past_the_measured_size(self):
-        with self.assertRaisesRegex(ValueError, r"^object payload slot of 1028 bytes past the 1024 measured on "
-                                                r"this chip"):
-            mesh.object_slot("g15s", mesh.GEN1_OBJECT_SLOT_B - mesh.GRID_RECORD_B + 4)
-        for chip in ("g15s", "g17s"):
+        for chip in self.GEN1:
+            with self.assertRaisesRegex(ValueError, r"^object payload slot of 1028 bytes past the 1024 measured "):
+                mesh.object_slot(chip, mesh.GEN1_OBJECT_SLOT_B - mesh.GRID_RECORD_B + 4)
+        for chip in (*self.GEN1, "g17s"):
             with self.assertRaisesRegex(ValueError, "^object payload of 16385 bytes past Metal's 16384$"):
                 mesh.object_slot(chip, mesh.MAX_PAYLOAD_B + 1)
 
@@ -406,13 +425,10 @@ class ObjectChips(unittest.TestCase):
                                     "frag: fs\nobj: os\nobject threads 4 payload 80 grid 0\n")
         (root / "1.state").write_text(f"{ObjectRequest.COLORS}\n{EMPTY_CONSTANTS}\nSome({EMPTY_CONSTANTS})\n"
                                       f"{EMPTY_CONSTANTS}\n")
-        cases = (("g15s", b"ISR1 ISR2 MCP", "need a driver that takes OBJ1"),
-                 ("g16g", b"ISR1 ISR2 MCP OBJ1", "import on G17S and G15S only"),
-                 ("g17p", b"ISR1 ISR2 MCP OBJ1", "import on G17S and G15S only"))
-        for chip, accept, why in cases:
-            (root / "1.accept").write_bytes(accept)
+        (root / "1.accept").write_bytes(b"ISR1 ISR2 MCP")
+        for chip in self.GEN1:
             with self.subTest(chip=chip), mock.patch.object(mesh, "libraries", side_effect=AssertionError):
-                with self.assertRaisesRegex(ValueError, why):
+                with self.assertRaisesRegex(ValueError, "need a driver that takes OBJ1"):
                     mesh.compile_mesh(chip, root, root, None)
 
 

@@ -1067,7 +1067,125 @@ MC_TEST(render, refused_mesh_pipeline, "MTLDevice newRenderPipelineStateWithMesh
 	return MC_PASS;
 }
 
-// a mesh draw under 2 views, which this stack does not repeat for each, fails the command buffer; under 1 it draws
+// a pipeline with an object function draws, or is nil with the reason: what the GPU and its kernel lack is known when the
+// pipeline is made, and an app can act on an NSError but not on a command buffer that fails at the first draw. The payload is
+// none, 8 bytes and Metal's most; the mesh draws only where the object's grid and payload arrive.
+static NSString* const OBJECT_SRC = MC_MSL
+	"struct V { float4 p [[position]]; float4 c [[flat]]; };\n"
+	"using M = mesh<V, void, 3, 1, topology::triangle>;\n"
+	"static void full(M m, uint t, float4 c) {\n"
+	"  V v; v.p = float4(t == 1 ? 3 : -1, t == 2 ? 3 : -1, 0.5, 1); v.c = c; m.set_vertex(t, v); m.set_index(t, t);\n"
+	"  if (t == 0) m.set_primitive_count(1); }\n"
+	"fragment float4 colour(V in [[stage_in]]) { return in.c; }\n"
+	"#if WORDS\n"
+	"struct P { uint word[WORDS]; };\n"
+	"[[object]] void obj(object_data P& p [[payload]], mesh_grid_properties g, uint t [[thread_index_in_threadgroup]]) {\n"
+	"  if (t == 3) { p.word[0] = 7; p.word[WORDS - 1] = 9; }\n"
+	"  if (t == 0) g.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
+	"[[mesh]] void msh(M m, const object_data P& p [[payload]], uint t [[thread_index_in_threadgroup]]) {\n"
+	"  full(m, t, p.word[0] == 7 && p.word[WORDS - 1] == 9 ? float4(0, 1, 0, 1) : float4(0, 0, 1, 1)); }\n"
+	"#else\n"
+	"[[object]] void obj(mesh_grid_properties g, uint t [[thread_index_in_threadgroup]]) {\n"
+	"  if (t == 0) g.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
+	"[[mesh]] void msh(M m, uint t [[thread_index_in_threadgroup]]) { full(m, t, float4(0, 1, 0, 1)); }\n"
+	"#endif\n";
+
+MC_TEST(render, object_pipeline_draws_or_is_nil, "MTLDevice newRenderPipelineStateWithMeshDescriptor:options:reflection:error:;"
+	"MTLRenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:") {
+	MC_CLAIM([dev supportsFamily:MTLGPUFamilyApple7] || [dev supportsFamily:MTLGPUFamilyMetal3]);
+	static const NSUInteger payloads[] = { 0, 8, 16384 };
+	for (int i = 0; i < 3; i++) {
+		const unsigned long bytes = payloads[i];
+		NSError* err = nil;
+		id<MTLLibrary> lib = mc_lib(dev, [NSString stringWithFormat:@"#define WORDS %lu\n%@", bytes / 4, OBJECT_SRC], &err);
+		MC_NOTNIL(lib, err);
+		MTLMeshRenderPipelineDescriptor* d = [MTLMeshRenderPipelineDescriptor new];
+		d.objectFunction = [lib newFunctionWithName:@"obj"];
+		d.meshFunction = [lib newFunctionWithName:@"msh"];
+		d.fragmentFunction = [lib newFunctionWithName:@"colour"];
+		MC_CHECK(d.objectFunction && d.meshFunction && d.fragmentFunction, @"%lu bytes: no functions", bytes);
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		d.maxTotalThreadsPerObjectThreadgroup = 4;
+		d.payloadMemoryLength = bytes;
+		err = nil;
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+		if (!p) {
+			MC_CHECK(err.localizedDescription.length, @"%lu bytes: nil without a reason", bytes);
+			[detail appendFormat:@"%lu bytes: nil: %@; ", bytes, err.localizedDescription];
+			continue;
+		}
+		id<MTLTexture> t = rt(dev);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(1, 0, 0, 1))];
+		[re setRenderPipelineState:p];
+		[re drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(4, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3, 1, 1)];
+		[re endEncoding];
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"%lu bytes: the pipeline was made, and its draw failed: %@", bytes, e);
+		NSUInteger w = mc_count_wrong_rgba8(t, RGBA(0, 255, 0, 255), 0);
+		MC_CHECK(w == 0, @"%lu bytes: %lu texels wrong", bytes, (unsigned long)w);
+		[detail appendFormat:@"%lu bytes: drawn; ", bytes];
+	}
+	return MC_PASS;
+}
+
+// mesh functions with an output or a size that a driver may not carry: each pipeline draws its whole target, or is nil with
+// the reason, and never fails the command buffer of its draw. The five are what native AGX has refused at the first draw.
+static NSString* const SHAPE_SRC = MC_MSL
+	"struct V { float4 p [[position]]; FIELD };\n"
+	"struct P { uint n [[render_target_array_index]]; }; struct Q { uint n [[viewport_array_index]]; };\n"
+	"using M = mesh<V, PRIMITIVE, 3, COUNT, topology::TOPOLOGY>;\n"
+	"[[mesh]] void msh(M m, uint t [[thread_index_in_threadgroup]]) {\n"
+	"  V v; v.p = POINT ? float4(0, 0, 0.5, 1) : float4(t == 1 ? 3 : -1, t == 2 ? 3 : -1, 0.5, 1); SET\n"
+	"  m.set_vertex(t, v); m.set_index(t, t);\n"
+	"  if (t == 0) { EACH m.set_primitive_count(1); } }\n"
+	"fragment float4 green() { return float4(0, 1, 0, 1); }\n";
+
+MC_TEST(render, mesh_pipeline_draws_or_is_nil, "MTLDevice newRenderPipelineStateWithMeshDescriptor:options:reflection:error:;"
+	"MTLRenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:") {
+	MC_CLAIM([dev supportsFamily:MTLGPUFamilyApple7] || [dev supportsFamily:MTLGPUFamilyMetal3]);
+	static const struct { const char *what, *field, *primitive, *count, *topology, *set, *each; } shapes[] = {
+		{ "257 primitives", "", "void", "257", "triangle", "", "" },
+		{ "a clip distance", "float clip [[clip_distance]][1];", "void", "1", "triangle", "v.clip[0] = 1;", "" },
+		{ "a point size", "float size [[point_size]];", "void", "1", "point", "v.size = 200;", "" },
+		{ "a layer", "", "P", "1", "triangle", "", "P p; p.n = 0; m.set_primitive(0, p);" },
+		{ "a viewport", "", "Q", "1", "triangle", "", "Q p; p.n = 0; m.set_primitive(0, p);" },
+	};
+	for (size_t i = 0; i < sizeof shapes / sizeof *shapes; i++) {
+		NSError* err = nil;
+		id<MTLLibrary> lib = mc_lib(dev, [NSString stringWithFormat:@"#define FIELD %s\n#define PRIMITIVE %s\n#define COUNT %s\n"
+			"#define TOPOLOGY %s\n#define POINT %d\n#define SET %s\n#define EACH %s\n%@", shapes[i].field, shapes[i].primitive,
+			shapes[i].count, shapes[i].topology, shapes[i].field[0] == 'f' && shapes[i].topology[0] == 'p', shapes[i].set,
+			shapes[i].each, SHAPE_SRC], &err);
+		MC_NOTNIL(lib, err);
+		MTLMeshRenderPipelineDescriptor* d = [MTLMeshRenderPipelineDescriptor new];
+		d.meshFunction = [lib newFunctionWithName:@"msh"];
+		d.fragmentFunction = [lib newFunctionWithName:@"green"];
+		MC_CHECK(d.meshFunction && d.fragmentFunction, @"%s: no functions", shapes[i].what);
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+		err = nil;
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+		if (!p) {
+			MC_CHECK(err.localizedDescription.length, @"%s: nil without a reason", shapes[i].what);
+			[detail appendFormat:@"%s: nil: %@; ", shapes[i].what, err.localizedDescription];
+			continue;
+		}
+		id<MTLTexture> t = rt(dev);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:pass(t, MTLClearColorMake(1, 0, 0, 1))];
+		[re setRenderPipelineState:p];
+		[re drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3, 1, 1)];
+		[re endEncoding];
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"%s: the pipeline was made, and its draw failed: %@", shapes[i].what, e);
+		NSUInteger w = mc_count_wrong_rgba8(t, RGBA(0, 255, 0, 255), 0);
+		MC_CHECK(w == 0, @"%s: %lu texels wrong", shapes[i].what, (unsigned long)w);
+		[detail appendFormat:@"%s: drawn; ", shapes[i].what];
+	}
+	return MC_PASS;
+}
+
+// a mesh draw under 1 view and under 2, which it draws the same for each of
 MC_TEST(render, mesh_draw_amplified, "MTLRenderCommandEncoder drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:") {
 	NSError* err = nil;
 	id<MTLLibrary> lib = mc_lib(dev, MESH_SRC, &err);
@@ -1087,8 +1205,7 @@ MC_TEST(render, mesh_draw_amplified, "MTLRenderCommandEncoder drawMeshThreadgrou
 		[re drawMeshThreadgroups:MTLSizeMake(1, 1, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:MTLSizeMake(3, 1, 1)];
 		[re endEncoding];
 		NSString* e = mc_run(cb);
-		if (views == 2) { MC_CHECK(e, @"a mesh draw for 2 views completed"); break; }
-		MC_CHECK(!e, @"%@", e);
+		MC_CHECK(!e, @"%d views: %@", views, e);
 		NSUInteger w = mc_count_wrong_rgba8(t, RGBA(0, 255, 0, 255), 0);
 		MC_CHECK(w == 0, @"%lu texels wrong", (unsigned long)w);
 	}

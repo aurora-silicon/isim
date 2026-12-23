@@ -28,7 +28,8 @@ QUERY_FLAGS, TRIANGLE_FLAGS = 33, 17
 # forms and name, the fields of the tested register, of the "null" and the other immediate and of
 # the second form's marker, and every other field but the destination. Then all SCS stores
 # (selector, displacement) of the runtime's leaf for a box and for a static pair in an instance. A
-# G17S box behind an instance stores what the pair does. Nobody has launched one on G15S.
+# box behind an instance stores what the pair does. The three GEN1 chips share a row: Apple's
+# compiler gives them the same leaves (rt_layout.md, "Linked intersection functions").
 Target = namedtuple("Target", "arch forms name test null other marker fields boxes triangles")
 TARGETS = {
     "g15s": Target(
@@ -44,6 +45,7 @@ TARGETS = {
         {(0, 24), (0, 2112), (0, 2116), (2, 0), (2, 896), (2, 1600), (3, 0), (3, 256), (3, 260), (3, 512),
          (3, 1024), (3, 1028)}),
 }
+TARGETS["g16g"] = TARGETS["g17p"] = TARGETS["g15s"]
 
 # A G17S box behind an instance writes the instance pointer through selector 1 or 0, whichever the compiler
 # picks, as kernels read it through either. M5 has run such boxes with 1, and the triangle filter with 0.
@@ -254,7 +256,7 @@ def layout(data, chip, stage, plan, mesa):
     """(code, entry, function offsets, table slots, trailer) of a kernel with one intersection table."""
     import intersection_air
     functions = stage["linked_functions"]
-    if chip not in TARGETS or plan["intersection"][0] != chip:
+    if chip not in TARGETS or chip not in plan["intersection"][0]:
         raise ValueError(f"unsupported intersection function table on {chip}")
     instancing = plan["intersection"][1]
     # The functions' own kind, which their AIR annotations gave the launch entry (intersection_air.launch).
@@ -265,8 +267,6 @@ def layout(data, chip, stage, plan, mesa):
             or not boxes and (len(functions), launch) not in (
                 (1, None), (1, intersection_air.TRIANGLE_LAUNCH), (2, intersection_air.BOX_LAUNCH))):
         raise ValueError("unsupported multi-slot intersection function table")
-    if boxes and chip != "g17s":
-        raise ValueError(f"unsupported bounding-box intersection functions behind an instance on {chip}")
     obj, groups = pipeline(data, chip, functions, bool(launch))
     text, names, relocs = ftab.text_symbols(obj)
     code, entry, _, patches = ftab.layout(chip, text, names, relocs, mesa, [])

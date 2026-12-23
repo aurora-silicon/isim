@@ -15,7 +15,8 @@
   container's load commands.
 * **GPU-encoded ICBs run on the native build** (linux/mtlvk/src/conn/icbgpu.rs, section 7), for kernels using
   the calls listed there. mtlvk chooses H and the pipeline objects, Apple's kernel writes the commands, and an
-  execution reads them back and replays them as above.
+  execution reads them back and replays them as above. The CPU encodes into the same buffers, before their
+  gpuResourceID is taken or after (section 7).
 * **Refused, loudly:**
   * GPU encoding on the plain build, in a vertex or fragment function, or with a call section 7 does not read
     back (indexed draws, render `reset()`, per-command render state, and others). Such a pipeline is refused at
@@ -290,6 +291,21 @@ layout in which every field Apple's kernel writes has room and no two fields ove
      The primitive is in bits 8-15 (AGX 0/1/3/6/9 map to Metal point/line/line strip/triangle/triangle strip).
      The base instance is `0x10c` `+8`. A zero word or a VDM Barrier (`0x20000000`) is an empty command.
 3. Each decoded command is replayed through the encoder handlers like a CPU-encoded one.
+
+**Encoding on both sides (native build):**
+* A CPU encoding call on a GPU-encoded ICB writes the words above into the same memory (`put`): the P address, the
+  buffer address, the threadgroup memory length, the barrier word, the dispatch's sizes and sysvals, the Index List.
+  Taking the gpuResourceID of an ICB with CPU commands writes those there. The last writer of each field wins, so a
+  command may have its pipeline state from the CPU and its draw from a kernel.
+* What none of the allowed kernel calls writes stays beside the memory: per-command render state, the stage-in
+  region, a draw's `setBarrier` and an indexed draw. The last has the word `0x43505544` where the Index List begins,
+  which a kernel's `draw_primitives` overwrites.
+* A blit copy between a CPU-encoded and a GPU-encoded ICB converts the commands.
+* Refused: a stage-in region set on the CPU in a command whose barrier word a kernel wrote since. `reset` clears the
+  region, `clear_barrier` and `set_barrier` do not, and the word does not tell which of them ran: `reset` and
+  `clear_barrier` both write `0x60000000`, and a `set_barrier` after either replaces it. The CPU's `setBarrier` writes
+  `0x60000001`, or `0x60000003` over a kernel's word, so that a kernel's reset still shows.
+* The plain build refuses both sides on one ICB.
 
 **Allowed calls (everything else is refused at pipeline creation):**
 * `draw_primitives`, `set_vertex_buffer`, `set_fragment_buffer` and `set_pipeline_state` on `render_command`.

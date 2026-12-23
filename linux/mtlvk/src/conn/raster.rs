@@ -139,10 +139,32 @@ impl Pass {
         *self = Pass { map: Some(map), viewport: None, scissor: None };
     }
 
+    /// A draw of any kind while a rate map is set: `draw` runs once for each zone that the scissor reaches, through
+    /// the zone's viewport.
+    pub fn draw(&self, enc: &mut RenderCommandEncoder, draw: impl Fn(&mut RenderCommandEncoder) -> Res<()>) -> Res<()> {
+        let map = self.map.as_ref().ok_or("no rate map")?;
+        let [sw, sh] = map.screen;
+        let v = self.viewport.unwrap_or(Viewport { origin_x: 0.0, origin_y: 0.0, width: sw as f64, height: sh as f64, znear: 0.0, zfar: 1.0 });
+        let sc = self.scissor.unwrap_or(ScissorRect { x: 0, y: 0, width: sw, height: sh });
+        for zy in &map.y {
+            let (y0, y1) = zy.cut(sc.y, sc.y.saturating_add(sc.height))?;
+            for zx in &map.x {
+                let (x0, x1) = zx.cut(sc.x, sc.x.saturating_add(sc.width))?;
+                if x0 == x1 || y0 == y1 {
+                    continue;
+                }
+                let zv = zone_viewport(&v, zx, zy);
+                enc.set_viewport(zv).map_err(|e| format!("rate map zone viewport {zv:?}: {e}"))?;
+                enc.set_scissor_rect(ScissorRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
+                draw(enc)?;
+            }
+        }
+        Ok(())
+    }
+
     /// One render encoder command while a rate map is set: state is kept in screen space, draws are replayed per
     /// zone, other state goes to `render_command` as it is. Commands not listed are refused.
     pub fn command(&mut self, s: &State, enc: &mut RenderCommandEncoder, kind: u32, body: &[u8]) -> Res<()> {
-        let Some(map) = self.map.clone() else { return Err("no rate map".into()) };
         let mut c = Rd::new(body);
         match kind {
             C_RE_VIEWPORT => self.viewport = Some(viewport(&mut c)),
@@ -160,23 +182,7 @@ impl Pass {
                 }
             }
             C_RE_DRAW | C_RE_DRAW_INDEXED | C_RE_DRAW_INDIRECT | C_RE_DRAW_INDEXED_INDIRECT => {
-                let [sw, sh] = map.screen;
-                let v = self.viewport.unwrap_or(Viewport { origin_x: 0.0, origin_y: 0.0, width: sw as f64, height: sh as f64, znear: 0.0, zfar: 1.0 });
-                let sc = self.scissor.unwrap_or(ScissorRect { x: 0, y: 0, width: sw, height: sh });
-                for zy in &map.y {
-                    let (y0, y1) = zy.cut(sc.y, sc.y.saturating_add(sc.height))?;
-                    for zx in &map.x {
-                        let (x0, x1) = zx.cut(sc.x, sc.x.saturating_add(sc.width))?;
-                        if x0 == x1 || y0 == y1 {
-                            continue;
-                        }
-                        let zv = zone_viewport(&v, zx, zy);
-                        enc.set_viewport(zv).map_err(|e| format!("rate map zone viewport {zv:?}: {e}"))?;
-                        enc.set_scissor_rect(ScissorRect { x: x0, y: y0, width: x1 - x0, height: y1 - y0 });
-                        s.render_command(enc, kind, &mut Rd::new(body))?;
-                    }
-                }
-                return Ok(());
+                return self.draw(enc, |enc| s.render_command(enc, kind, &mut Rd::new(body)));
             }
             // a barrier orders the draws before it (each drawn in every zone) before those after it: once
             C_RE_PIPELINE..=C_RE_BUFFER_OFFSET | C_RE_CULL..=C_RE_DEPTH_CLIP | C_RE_USE | C_RE_BARRIER => {

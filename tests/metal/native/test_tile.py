@@ -76,7 +76,8 @@ class RequestTests(unittest.TestCase):
     def test_strip_requires_chip_and_driver_support(self):
         for chip, accept, strip in (("g15s", ACCEPT, False), ("g17s", ACCEPT + " TQ", False),
                                     ("g17s", ACCEPT + " TQ3", False), ("g17s", ACCEPT + " TQ TQ3", True),
-                                    ("g16g", ACCEPT + " TQ TQ3", False), ("g17p", ACCEPT + " TQ TQ3", False),
+                                    ("g16g", ACCEPT + " TQ TQ3", True), ("g17p", ACCEPT + " TQ TQ3", True),
+                                    ("g16g", ACCEPT + " TQ", False), ("g17p", ACCEPT + " TQ", False),
                                     ("g15s", ACCEPT + " TQ", True)):
             with self.subTest(chip=chip, accept=accept):
                 path = self.capture(chip=chip, accept=accept)
@@ -87,6 +88,8 @@ class RequestTests(unittest.TestCase):
             tile.check_dispatch((frozenset({"ISR2"}), frozenset({0x14})), True)
         with self.assertRaisesRegex(ValueError, "TQ3"):
             tile.check_dispatch((frozenset({"ISR2", "TQ"}), frozenset({0x14})), True, "g17s")
+        for chip in ("g15s", "g16g", "g17p", "g17s"):
+            tile.check_dispatch((frozenset({"ISR2", "TQ", "TQ3"}), frozenset({0x14})), True, chip)
         self.assertEqual(tile.dispatch_record({"matches": False, "strip": True}), bytes([2, 0]))
 
     def test_capture_refusals(self):
@@ -106,7 +109,8 @@ class RequestTests(unittest.TestCase):
                                     ("g17s", ACCEPT + " TQ TQ3 TG1", 1), ("g17s", ACCEPT + " TQ TQ3 TG2", 2),
                                     ("g17s", ACCEPT + " TQ TG1", 0), ("g17s", ACCEPT + " TQ3 TG1", 0),
                                     ("g17s", ACCEPT + " TQ TQ3 TG1 TG2", 0), ("g17s", ACCEPT + " TQ TQ3", 0),
-                                    ("g16g", ACCEPT + " TQ TQ3 TG1", 0), ("g17p", ACCEPT + " TQ TQ3 TG2", 0)):
+                                    ("g16g", ACCEPT + " TQ TQ3 TG1", 1), ("g17p", ACCEPT + " TQ TQ3 TG2", 2),
+                                    ("g16g", ACCEPT + " TQ TG1", 0), ("g17p", ACCEPT + " TQ TG2", 0)):
             with self.subTest(chip=chip, accept=accept):
                 path = self.capture(chip=chip, accept=accept)
                 opts = tile.options(path / "1.tile")

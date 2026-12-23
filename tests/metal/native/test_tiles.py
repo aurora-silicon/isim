@@ -366,6 +366,30 @@ class PairZeroTests(unittest.TestCase):
                 self.rewrite([o if o[0] != 72 else op(72, "pixrel", final) for o in self.shape()] +
                              ([op(27, "pixrel", 0x4)] if final == 0x20c else []), 0x20b)
 
+    def test_loop_over_the_samples(self):
+        # Three colours at 4x, one run a sample: every class awaited once, the stores in a loop, one plain release.
+        op = self.op
+
+        def loop(wait=0xfc, back=-24, release=0x200, extra=()):
+            ops = [op(0, "pixwait", 0x200), op(6, "pixwait", wait), op(12, "bn", offset=20), op(32, "lstcol"),
+                   op(44, "lstcol"), op(56, "b", offset=back, size=10), op(66, "pixrel", release)]
+            return sorted(ops + list(extra), key=lambda o: o[0])
+        self.assertEqual(self.rewrite(loop()), [0x200, 0xc, 0x2fc])
+        # Apple's own form of the same release stays as it is.
+        self.assertEqual(self.rewrite(loop(release=0x2fc)), [0x200, 0xc, 0x2fc])
+        refused = {
+            "a pair without a wait": loop(wait=0x3c),
+            "one class without a wait": loop(wait=0xf8),
+            "a second colour wait": loop(extra=[op(22, "pixwait", 0x30)]),
+            "back to the wait": loop(back=-50),
+            "an access before the wait": loop(extra=[op(3, "lldcol")]),
+            "a call": loop(extra=[op(24, "bl", offset=200, size=10)]),
+            "an early release": loop(extra=[op(24, "pixrel", 0x30)]),
+        }
+        for why, ops in refused.items():
+            with self.subTest(why), self.assertRaisesRegex(ValueError, "not released exactly once"):
+                self.rewrite(ops)
+
     def test_read_only_attachment_zero(self):
         # Apple's backdrop filter (modern_fbfetch_ca_pass fs1): attachment 0
         # read only, its write class released after the read, its read class
@@ -463,7 +487,7 @@ class SplitTests(PairZeroTests):
             self.rewrite(twice, 0x2f2)
 
     test_colour_waits_wait_for_pair_zero = test_refusals = None
-    test_read_only_attachment_zero = test_two_pairs_hold_pair_zero = None
+    test_read_only_attachment_zero = test_two_pairs_hold_pair_zero = test_loop_over_the_samples = None
 
 
 if __name__ == "__main__":

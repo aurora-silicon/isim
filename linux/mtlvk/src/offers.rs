@@ -36,11 +36,8 @@ const INT32: [vk::Format; 6] = [
 /// The device queries the word is read from
 struct Queries<'a> {
     core: vk::PhysicalDeviceFeatures,
-    /// the device was made with fragmentShaderBarycentric
+    /// a fragment function can read [[barycentric_coord]] (`barycentric`)
     barycentric: bool,
-    /// Apple's compiler makes the fragments. It reads [[barycentric_coord]] from a coefficient of its own, which the import
-    /// refuses by name (tests/metal/native/linkage.py `interface`), whatever the driver has.
-    native: bool,
     /// an optimally tiled image's format features
     features: &'a dyn Fn(vk::Format) -> vk::FormatFeatureFlags,
     /// the sample counts of a 2D colour attachment
@@ -55,7 +52,7 @@ impl Queries<'_> {
         let on = |bit: u32, yes: bool| if yes { bit } else { 0 };
         on(OFFERS_BC, self.core.texture_compression_bc == vk::TRUE && BC.iter().all(filtered))
             | on(OFFERS_FLOAT32_FILTER, FLOAT32.iter().all(filtered))
-            | on(OFFERS_BARYCENTRIC, self.barycentric && !self.native)
+            | on(OFFERS_BARYCENTRIC, self.barycentric)
             // OpImageQueryLod, which every Vulkan device's fragment shaders have
             | OFFERS_QUERY_LOD
             // InterpolateAtOffset and the others need sampleRateShading
@@ -95,14 +92,28 @@ pub fn word(device: &Device) -> u32 {
     word
 }
 
+/// Whether a fragment function can read [[barycentric_coord]]. Translated, by the driver's extension, which the device then has.
+/// Compiled by Apple (a native build), it reads coefficients of the rasterizer, which a driver binds that says BC in its accept
+/// text (tests/metal/native/linkage.py), whatever extensions it has.
+fn barycentric(native: bool, accept: Option<&[u8]>, extension: bool) -> bool {
+    if native {
+        accept.is_some_and(|text| text.split(|&b| b == b' ').any(|form| form == b"BC"))
+    } else {
+        extension
+    }
+}
+
 fn read(device: &Device) -> u32 {
     let raw = device.raw();
     let (vk, gpu) = (raw.instance, raw.physical_device);
     Queries {
         core: unsafe { vk.get_physical_device_features(gpu) },
-        // the runtime enables the extension with its feature, and only then names it
-        barycentric: device.extensions().iter().any(|e| e.as_c_str() == ash::khr::fragment_shader_barycentric::NAME),
-        native: cfg!(all(unix, feature = "native-agx")),
+        barycentric: barycentric(
+            cfg!(all(unix, feature = "native-agx")),
+            metal2vulkan_runtime::native_accept(),
+            // the runtime enables the extension with its feature, and only then names it
+            device.extensions().iter().any(|e| e.as_c_str() == ash::khr::fragment_shader_barycentric::NAME),
+        ),
         features: &|f| unsafe { vk.get_physical_device_format_properties(gpu, f) }.optimal_tiling_features,
         samples: &|f| {
             let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::SAMPLED;
@@ -121,15 +132,10 @@ mod tests {
 
     /// the word of a device that has everything but linear filtering of `unfiltered` and 4 samples of `single`
     fn of(bc: bool, rate: bool, barycentric: bool, unfiltered: Option<vk::Format>, single: Option<vk::Format>) -> u32 {
-        made(false, bc, rate, barycentric, unfiltered, single)
-    }
-
-    fn made(native: bool, bc: bool, rate: bool, barycentric: bool, unfiltered: Option<vk::Format>, single: Option<vk::Format>) -> u32 {
         use vk::FormatFeatureFlags as F;
         Queries {
             core: vk::PhysicalDeviceFeatures { texture_compression_bc: bc.into(), sample_rate_shading: rate.into(), ..Default::default() },
             barycentric,
-            native,
             features: &|f| if Some(f) == unfiltered { F::SAMPLED_IMAGE } else { F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR },
             samples: &|f| if Some(f) == single { vk::SampleCountFlags::TYPE_1 } else { vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4 },
         }
@@ -144,11 +150,17 @@ mod tests {
         assert_eq!(of(true, true, false, None, None), ALL & !OFFERS_BARYCENTRIC);
     }
 
-    /// the driver's extension does not help a fragment that Apple's compiler made
+    /// the driver's extension serves translated fragments, its form BC those that Apple's compiler made
     #[test]
-    fn a_native_build_offers_no_barycentrics() {
-        assert_eq!(made(true, true, true, true, None, None), ALL & !OFFERS_BARYCENTRIC);
-        assert_eq!(made(true, true, true, false, None, None), ALL & !OFFERS_BARYCENTRIC);
+    fn a_native_build_offers_barycentrics_by_the_drivers_form() {
+        let with = Some(&b"isim-accept ISR1 L2 TQ3 BC ISC1"[..]);
+        let without = Some(&b"isim-accept ISR1 L2 IBC TQ3 ISC1"[..]);
+        for extension in [false, true] {
+            assert!(barycentric(true, with, extension));
+            assert!(!barycentric(true, without, extension));
+            assert!(!barycentric(true, None, extension));
+            assert_eq!(barycentric(false, None, extension), extension);
+        }
     }
 
     /// one format of a set without the feature is enough: the app's query is of all of them

@@ -7,7 +7,7 @@
 This repository is Aurora Silicon's native `arm64` port built on [x86Sim](https://github.com/x86sim/x86sim) (GPL-3.0-or-later; see [NOTICE](NOTICE) and [TRADEMARKS.md](TRADEMARKS.md)).
 On Apple Silicon Macs running Linux, the iOS simulator runs natively on the CPU with GPU Metal-to-Vulkan (`mtlvk`) and a zero-copy Wayland viewer (`isim-view`).
 
-See **[docs/NATIVE.md](docs/NATIVE.md)** for the 5-command quick start (`tools/native/isim`, `tools/native/build.sh`). Upstream x86-64 documentation follows below.
+**On an Apple silicon Mac, start with the [releases](https://github.com/aurora-silicon/isim/releases) and [docs/NATIVE.md](docs/NATIVE.md)** (`tools/native/isim`, `tools/native/build.sh`). Everything below is x86Sim's own documentation for x86-64 PCs, the Download link too.
 
 [![Latest release](https://img.shields.io/github/v/release/x86sim/x86sim?label=download&color=f59e0b)](https://github.com/x86sim/x86sim/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)

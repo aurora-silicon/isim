@@ -242,13 +242,19 @@ RT_GEN1_DRIVER_BYTES = (RT_PRIMITIVE_BYTES, RT_INSTANCE_BYTES, RT_QUERY_BYTES)
 # ShaderInfo has_intersect_ray, and the GPU_LD_MD fields only RT stages carry
 # (27: SCS driver bytes per thread; 32: profile discriminator, 35: instancing).
 # Kernels that take an intersection function table: (instancing, driver bytes, LD_MD 29, LD_MD 32) to
-# the (RIA3, RIA1) chip whose runtime has that payload (rt_layout.md, "Native wire and launch").
-RT_IFT_PROFILES = {(0, RT_M5_COMPACT_BYTES, 1, 112): ("g17s", None), (1, RT_M5_DRIVER_BYTES, 1, 232): ("g17s", None),
-                   (0, RT_PRIMITIVE_BYTES, 1, 112): (None, "g15s"), (1, RT_INSTANCE_BYTES, 1, 232): (None, "g15s")}
+# the (RIA3, RIA1) chips whose runtime has that payload (rt_layout.md, "Native wire and launch").
+RT_IFT_PROFILES = {(0, RT_M5_COMPACT_BYTES, 1, 112): (("g17s",), ()), (1, RT_M5_DRIVER_BYTES, 1, 232): (("g17s",), ()),
+                   (0, RT_PRIMITIVE_BYTES, 1, 112): ((), RT_GEN1_CHIPS), (1, RT_INSTANCE_BYTES, 1, 232): ((), RT_GEN1_CHIPS)}
 # The driver token of the IFT3 record (Mesa hk_isim_compute_abi.h).
 RT_IFT_ACCEPT = "IF3"
-# Bounding-box functions behind an instance: such a driver also writes the structure's table offsets.
+# The same on G16G and G17P, whose kernels link another version of the ray-tracing runtime.
+RT_IFT_HAL200_ACCEPT = "IF3H"
+RT_HAL200_CHIPS = ("g16g", "g17p")
+# Bounding-box functions behind an instance, on G17S and on the GEN1 chips: such a driver also writes the
+# structure's table offsets.
 RT_INSTANCE_BOX_ACCEPT = "IB3"
+RT_INSTANCE_BOX_GEN1_ACCEPT = "IB3G"
+RT_TRIALS = (RT_IFT_ACCEPT, RT_IFT_HAL200_ACCEPT, RT_INSTANCE_BOX_ACCEPT, RT_INSTANCE_BOX_GEN1_ACCEPT)
 RT_METADATA_FIELDS = frozenset({40})
 IMAGEBLOCK_FIELD = 19
 RT_LINKER_FIELDS = frozenset({27, 32, 35})
@@ -836,12 +842,13 @@ def encode(chip, info, code, entry, pre_size, digest, functions=b"", *, accept=N
     if info["flags"] & FLAG_RAY_TRACING and chip not in RT_CHIPS:
         raise ValueError(f"ray tracing is not supported on {chip}")
     if info.get("intersection"):
-        if info["intersection"][0] != chip or not info["flags"] & FLAG_RAY_TRACING:
+        if chip not in info["intersection"][0] or not info["flags"] & FLAG_RAY_TRACING:
             raise ValueError(f"unsupported linked intersection function table on {chip}")
         if not functions.startswith(b"ISF1"):
             raise ValueError("intersection function table without its linked programs")
-        if accept is None or not {"ISC1", "RT", "CF", RT_IFT_ACCEPT} <= accept[0]:
-            raise ValueError(f"driver lacks linked intersection functions ({RT_IFT_ACCEPT})")
+        form = RT_IFT_HAL200_ACCEPT if chip in RT_HAL200_CHIPS else RT_IFT_ACCEPT
+        if accept is None or not {"ISC1", "RT", "CF", form} <= accept[0]:
+            raise ValueError(f"driver lacks linked intersection functions ({form})")
     elif functions and info["flags"] & FLAG_RAY_TRACING:
         raise ValueError("linked functions with ray tracing")
     # GEN1's 72-byte primitive profile cannot run a RIA3 instance program.
@@ -1165,9 +1172,14 @@ ACCEPT_FORMS = (
     ("CR", "the dynamic library call record", lambda sources, plan: CALL_RECORD in sources),
     ("RT", "ray tracing", lambda sources, plan: bool(plan["flags"] & FLAG_RAY_TRACING)),
     ("RQ3", "the 244-byte RIA3 candidate queue", lambda sources, plan: plan.get("rt_m5_query")),
-    (RT_IFT_ACCEPT, "linked intersection functions", lambda sources, plan: bool(plan.get("intersection"))),
-    (RT_INSTANCE_BOX_ACCEPT, "linked bounding-box functions behind an instance",
-     lambda sources, plan: bool(plan.get("instance_boxes"))),
+    (RT_IFT_ACCEPT, "linked intersection functions", lambda sources, plan: (
+        bool(plan.get("intersection")) and plan.get("chip") not in RT_HAL200_CHIPS)),
+    (RT_IFT_HAL200_ACCEPT, "linked intersection functions on G16G and G17P", lambda sources, plan: (
+        bool(plan.get("intersection")) and plan.get("chip") in RT_HAL200_CHIPS)),
+    (RT_INSTANCE_BOX_ACCEPT, "linked bounding-box functions behind an instance", lambda sources, plan: (
+        bool(plan.get("instance_boxes")) and plan.get("chip") not in RT_GEN1_CHIPS)),
+    (RT_INSTANCE_BOX_GEN1_ACCEPT, "linked bounding-box functions behind an instance on G15S, G16G and G17P",
+     lambda sources, plan: bool(plan.get("instance_boxes")) and plan.get("chip") in RT_GEN1_CHIPS),
     ("CI", "the compute imageblock", lambda sources, plan: bool(plan["flags"] & FLAG_IMAGEBLOCK)),
     ("CT", "the compute imageblock beside threadgroup memory", lambda sources, plan: bool(
         plan["flags"] & FLAG_IMAGEBLOCK and (plan.get("shared") or plan.get("threadgroups")))),
@@ -1195,7 +1207,7 @@ ACCEPT_FORMS = (
 LINKED_PROGRAM = "CP"
 CONTRACT = (
     ("ISC1", "the compute recipe container", "refused"),
-    *((form, what, "trial" if form in (RT_IFT_ACCEPT, RT_INSTANCE_BOX_ACCEPT) else "refused") for form, what, _ in ACCEPT_FORMS),
+    *((form, what, "trial" if form in RT_TRIALS else "refused") for form, what, _ in ACCEPT_FORMS),
     ("CF", "linked functions", "refused"),
     # Apple compares a table entry with the functions' addresses in the constant program when every
     # thread uses the same index: an ISF1 patch there (ftab.PROGRAM_PATCH).
@@ -1271,7 +1283,7 @@ def reply(chip, root, ident, digest, mesa=None, accept=None):
         if stage.get("intersection"):
             from intersection_air import INSTANCE_BOX_LAUNCH
             plan = inspect(*metadata, stage["linked"], arch=arch, accept=accept, ift=True)
-            plan["instance_boxes"] = stage.get("intersection_launch") == INSTANCE_BOX_LAUNCH
+            plan.update(chip=chip, instance_boxes=stage.get("intersection_launch") == INSTANCE_BOX_LAUNCH)
             if accept is not None:
                 check_accepted(plan, accept)
             check_literals(plan, accept)

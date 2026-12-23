@@ -16,23 +16,42 @@
 //! Refused: a count above 2 (Apple GPUs' maximum) or of 0; view mappings with a non-zero offset (the count-1 program
 //! never reads them; Apple's count-2 program does, through pointer-table slot 58, and writes one record per view,
 //! which needs vertex amplification hardware state Borealis does not program); amplification in a rate-mapped
-//! pass; a mesh or patch draw under 2 views; and, without the native AGX compiler, any amplified draw whose program
-//! reads the amplification id (metal2vulkan's own translation has none).
+//! pass; a draw under 2 views with a function that reads `[[amplification_count]]`, or `[[amplification_id]]` outside
+//! an ordinary draw's vertex function (a mesh or patch draw that reads neither is the same for each view: it is replayed
+//! as it is); and, without the native AGX compiler, any amplified draw whose program reads the amplification id
+//! (metal2vulkan's own translation has none).
 use super::*;
 
 pub(super) const C_RE_AMPLIFY: u32 = 111;
 /// `maxVertexAmplificationCount` of Apple GPUs.
 const MAX_COUNT: u32 = 2;
 
-/// What a vertex library's AIR names. On the native path a pipeline's library holds only its function.
+/// What one function's own AIR module names. Never a whole library: an app's default.metallib holds every function
+/// of the app, and one that reads the count would refuse the pipelines of all the others.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Uses {
     pub id: bool,
     pub layer: bool,
+    /// Reads a word that a draw replayed for each view would give it wrong, so 2 views are refused.
+    pub refused: bool,
 }
 
-pub(super) fn uses(lib: &[u8]) -> Uses {
-    Uses { id: contains(lib, b"air.amplification_id"), layer: contains(lib, b"air.render_target_array_index") }
+impl Uses {
+    /// With another function of the pipeline, `f`, which no variant for a view exists of.
+    pub fn and(self, f: Uses) -> Uses {
+        Uses { refused: self.refused || f.refused || f.id, ..self }
+    }
+}
+
+const REFUSED_WORDS: &str = "REFUSED: a draw under vertex amplification with a function that reads [[amplification_count]], or \
+                             [[amplification_id]] outside an ordinary draw's vertex function";
+
+pub(super) fn uses(code: &[u8]) -> Uses {
+    Uses {
+        id: contains(code, b"air.amplification_id"),
+        layer: contains(code, b"air.render_target_array_index"),
+        refused: contains(code, b"air.amplification_count"),
+    }
 }
 
 /// The parts of a pipeline's RPS_NEW compiler request a variant changes the header of.
@@ -74,7 +93,6 @@ pub(super) struct Pipelines {
     pub uses: HashMap<u64, Uses>,
     pub sources: HashMap<u64, Source>,
     variants: HashMap<(u64, u32, bool), RenderPipelineState>,
-    libs: HashMap<u64, Uses>,
 }
 
 impl Pipelines {
@@ -82,12 +100,6 @@ impl Pipelines {
         self.uses.remove(&id);
         self.sources.remove(&id);
         self.variants.retain(|k, _| k.0 != id);
-        self.libs.remove(&id);
-    }
-
-    /// `uses()` of a library, scanned once.
-    pub fn library(&mut self, lib: u64, bytes: &[u8]) -> Uses {
-        *self.libs.entry(lib).or_insert_with(|| uses(bytes))
     }
 }
 
@@ -180,6 +192,20 @@ impl State {
         Ok(())
     }
 
+    /// What function `f` reads and writes of the amplification (0: no function).
+    pub(super) fn amp_function(&self, f: u64) -> Uses {
+        self.func(f).map_or(Uses::default(), |d| uses(d.function.bitcode()))
+    }
+
+    /// How often a mesh or patch draw runs: once per view.
+    pub(super) fn amp_views(&self, a: &Encoder) -> Res<u32> {
+        let uses = a.pipeline.and_then(|id| self.amp.uses.get(&id)).copied().unwrap_or_default();
+        if a.count > 1 && (uses.refused || uses.id) {
+            return Err(REFUSED_WORDS.into());
+        }
+        Ok(a.count.max(1))
+    }
+
     /// A render command while the count is above 1: each draw runs once per view. Returns whether it handled it.
     pub(super) fn amp_command(&mut self, enc: &mut RenderCommandEncoder, a: &Encoder, kind: u32, body: &[u8]) -> Res<bool> {
         if a.count <= 1 || !is_draw(kind) {
@@ -190,6 +216,9 @@ impl State {
             return Err(format!("amplified draw through pipeline {id:#x}, which failed or is gone"));
         }
         let u = self.amp.uses.get(&id).copied().unwrap_or_default();
+        if u.refused {
+            return Err(REFUSED_WORDS.into());
+        }
         let layered = cfg!(feature = "native-agx") && a.layered && u.layer;
         for view in 1..=a.count {
             let p = self.amp_variant(id, if u.id { view } else { 1 }, layered)?;
@@ -226,8 +255,14 @@ mod tests {
 
     #[test]
     fn air_names() {
-        assert_eq!(uses(b"..air.amplification_idushortamp..air.render_target_array_index"), Uses { id: true, layer: true });
-        assert_eq!(uses(b"air.amplification_count air.viewport_array_index"), Uses::default());
+        assert_eq!(uses(b"..air.amplification_idushortamp..air.render_target_array_index"), Uses { id: true, layer: true, refused: false });
+        assert_eq!(uses(b"air.viewport_array_index"), Uses::default());
+        let count = uses(b"air.amplification_count air.viewport_array_index");
+        assert_eq!(count, Uses { refused: true, ..Uses::default() });
+        // an ordinary draw's vertex function may read the id, no function the count
+        let (none, id) = (Uses::default(), Uses { id: true, ..Uses::default() });
+        assert_eq!(id.and(none), id);
+        assert!(none.and(id).refused && id.and(id).refused && none.and(count).refused && count.and(none).refused);
     }
 
     /// A variant's request is RPS_NEW's with the header suffixed: the same state text and the same records (every

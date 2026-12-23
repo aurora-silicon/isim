@@ -41,7 +41,10 @@ enum {
 	XT_DISPATCH,
 	// {u32 length, length bytes of text}: metalhostd fails the command buffer with the text
 	XT_REFUSE,
-	XT_LAST = XT_REFUSE,
+	// {u64 tileWidth, tileHeight, imageblockSampleLength, threadgroupMemoryLength} as the encoder's render pass names
+	// them, in front of its first XT_DISPATCH where one is not 0: MetalSerializer's copy of the descriptor has none
+	XT_PASS,
+	XT_LAST = XT_PASS,
 	XT_RESERVED_LAST = 0x585400ff,
 };
 
@@ -53,6 +56,7 @@ struct xt_sampler { uint32_t index, ref, lod; float min, max; };
 struct xt_tgmem { uint32_t index, length, offset; };
 struct xt_dispatch { uint32_t width, height, depth; };
 struct xt_refuse { uint32_t length; };
+struct xt_pass { uint64_t tile_width, tile_height, sample_length, threadgroup_length; };
 
 // in front of a tile render pipeline sent through MetalSerializer's render pipeline operation
 #define XT_TILE_RPD_MARKER "x86sim-tile-rpd"
@@ -117,6 +121,7 @@ static inline int xt_payload_ok(uint32_t type, const uint8_t* p, uint64_t n)
 		if (n < sizeof(struct xt_refuse)) return 0;
 		memcpy(&a, p, 4);
 		return a <= n - sizeof(struct xt_refuse);
+	case XT_PASS: return n >= sizeof(struct xt_pass);
 	default: return 0;
 	}
 }

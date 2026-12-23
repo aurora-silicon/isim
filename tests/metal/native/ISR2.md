@@ -24,7 +24,7 @@ record    := u8 tag | u16 length | payload[length]
 | 0x12 | PIXEL | (c), (d), (e) | `u8 samples, u8 written slots, u16 release, u32 flags` |
 | 0x13 | TILES | (e) | empty: the fragment's LLDCOL/LSTCOL sit at TARGETS' tile offsets (Apple's layout) and the driver moves them to the pass's layout at link; needs TARGETS |
 | 0x15 | IMAGEBLOCK | tile | one byte, 4. G15S private uint at Apple byte 8, mapped through TARGETS and TILES to a second, cleared R32Uint attachment. Requires AGX1 length marker 0x84 and command 112. |
-| 0x14 | DISPATCH | mtl4n-tile | `u8 version, u8 flags` (bit 0: threadgroupSizeMatchesTileSize). Version 1 uses three vertices in a triangle. Version 2 requires TQ and uses four vertices in a strip on G15S. Both run a tile function as the fragment program (`tile.md`) and draws only through `isim_cmd_dispatch_tile`. Version 4 has two more bytes, for a tile function whose threads meet at barriers (below). Needs PIXEL with `ISIM_RECIPE_OWNS_PIXEL`, one sample, a colour attachment, no depth, stencil or coverage flags and no vertex layouts or tessellation |
+| 0x14 | DISPATCH | mtl4n-tile | `u8 version, u8 flags` (bit 0: threadgroupSizeMatchesTileSize). Version 1 uses three vertices in a triangle. Version 2 uses four vertices in a strip and requires TQ, on every chip but G15S also TQ3. Both run a tile function as the fragment program (`tile.md`) and draws only through `isim_cmd_dispatch_tile`. Version 4 has two more bytes, for a tile function whose threads meet at barriers (below). Needs PIXEL with `ISIM_RECIPE_OWNS_PIXEL`, one sample, a colour attachment, no depth, stencil or coverage flags and no vertex layouts or tessellation |
 | 0x20 | VERTEX | (f) | owner-defined, at most 255 bytes, stored raw in `recipe.vertex`; `vertex.py`: fetched PerVertex layouts and the vertex ID bound |
 | 0x30 | ARGUMENTS | (g) | `u8 version (1), u8 vertex heaps, u8 fragment heaps`: bit 0 the stage reads the texture heap (pointer 47), bit 1 the sampler heap (pointer 52), bit 2 the fragment information heap (pointer 51, IH). Present exactly when a stage reads a heap |
 | 0x31 | SAMPLING | (h) | per stage (vertex, fragment): `u16 compare, u16 one_d, u16 one_d_array` (`sampling.py`), or the same as `u32` (24 bytes) when a mask passes bit 15 and the driver accepts `SW`; bit i of compare is dense sampler i (bound samplers in slot order, then the constexpr samplers) that a depth comparison reads; bit i of one_d / one_d_array is dense texture i that Apple's code reads as 1D / 1D array |
@@ -242,8 +242,12 @@ The driver still decodes version 1. `linkage.py` emits version 2:
 * UVS words = 4 + user words + point size + layer word + clip distances.
 * Bindings come in fragment coefficient order. `code` is a user varying's
   physical index or a system source: `0xf0` W, `0xf1` Z, `0xf2` point coord,
-  `0xf3` primitive id. `spec` = `width - 1 | mode << 2 | 16-bit << 4`
+  `0xf3` primitive id, `0xf4` and `0xf5` the barycentric weights of vertices 0
+  and 1, over w and linear (accept `BC`). `spec` = `width - 1 | mode << 2 | 16-bit << 4`
   (mode 0 perspective, 1 flat, 2 linear).
+* A fragment that reads only the perspective-correct barycentric weights is compiled to the same code as one that reads
+  the linear ones: Apple's compiler asks for the weights over w and does not divide by 1/W, and we run its code as it is.
+  What macOS shows for vertices of different w, and the order of the weights in a triangle strip, are not measured.
 
 16-bit varyings use the hardware 16-bit class in Apple's compiled layout:
 32-bit varyings first (smooth, flat, linear, one word per component), then

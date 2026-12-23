@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Apple's Metal compiler on the machine that runs mtlvk: a warm AGX1 worker.
 
-`oncc.py serve SOCKET --chip CHIP --toolchain TC --mesa MESA --darling CMD --cache DIR`
+`oncc.py serve SOCKET --toolchain TC --mesa MESA --darling CMD --cache DIR`
 keeps Apple's `metallib` and `applegpu-nt` (the slice for this host, made by
 `x86sim dev setup metal --native [--arch arm64]`) ready in a private Darling
 container. It answers the four length-prefixed records mtlvk sends with the same
@@ -15,6 +15,10 @@ Without it, each tool run is a new process in a pool of persistent shells.
 The toolchain's `metal` front end, when it has one, runs the same way unparked:
 the worker takes a mesh function's [[primitive_culled]] out of its AIR with it
 (meshcull.py), rarely enough that a new process per run costs nothing.
+
+The server compiles for the GPU of the machine it runs on (gpuchip.py) and stops
+at start on a chip the generator does not support (extract.CHIPS). `--chip`
+names another one, to compile for a Mac on a build host.
 
 `oncc.py` with no arguments is the client: set ISIM_AGX_COMPILER to this file
 and ISIM_AGX_SOCKET to the server's socket (the kit's oncc_client.py does the same).
@@ -1748,6 +1752,29 @@ def decoder_library(mesa):
         raise SystemExit(f"oncc: {exc}") from None
 
 
+def serve_chip(given, chips):
+    """The chip to compile for: GIVEN (--chip), or this machine's when it is one of CHIPS. That is the target
+    gpuchip.name() gives; the driver refuses every other."""
+    import gpuchip
+    try:
+        machine = gpuchip.machine()
+    except gpuchip.Unreadable as exc:
+        if given:
+            return given
+        raise SystemExit(f"oncc: {exc}") from None
+    if given:
+        if machine and machine != given:
+            log(f"warning: compiling for {given} as asked, but this machine's GPU is {machine}")
+        return given
+    if not machine:
+        raise SystemExit("oncc: no Apple GPU on this machine: if it is a Mac that has just started, try again in a "
+                         f"moment, or name the chip to compile for, --chip {'|'.join(chips)}")
+    if machine not in chips:
+        raise SystemExit(f"oncc: the native compiler does not support this Mac's GPU, {machine.upper()}: "
+                         "use the default build")
+    return machine
+
+
 def serve(args):
     os.umask(0o077)
     # The server logs to stderr. The generator prints its batch summaries, which worker.py discards, to stdout.
@@ -1906,7 +1933,7 @@ def main():
     p.add_argument("aot", type=Path, help="aot.py's output directory, from the worker to compare with")
     p = sub.add_parser("serve")
     p.add_argument("socket", type=Path)
-    p.add_argument("--chip", required=True)
+    p.add_argument("--chip", help="the GPU to compile for (default: this machine's, from its kernel driver)")
     p.add_argument("--toolchain", type=Path, required=True, help="metal-<build> install of this host's slice")
     p.add_argument("--mesa", type=Path, required=True, help="tree with src/aurora/compiler/agx3_compose")
     p.add_argument("--darling", required=True, help="Darling launcher command (tools/native/darling-holder.sh)")
@@ -1937,8 +1964,9 @@ def main():
     args.tools = args.tools.resolve(strict=True)
     sys.path.insert(0, str(args.tools))
     from extract import CHIPS  # the generator's chip list
-    if args.chip not in CHIPS:
+    if args.chip is not None and args.chip not in CHIPS:
         parser.error(f"unknown chip {args.chip}")
+    args.chip = serve_chip(args.chip, CHIPS)
     if args.cache == Path("user"):
         try:
             args.cache = user_cache()

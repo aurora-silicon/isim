@@ -16,13 +16,21 @@
 //! dispatch's CDM grid and the draw's VDM Index List) into the same `Cmd` a CPU encoding makes, and replays it
 //! through the encoder (icb.rs). Apple's kernels and the replayed pipelines all run natively.
 //!
+//! The CPU encodes into the same memory, before the buffer's resource ID is taken or after (`put`): each call writes
+//! the fields the kernel's call writes and the decoder reads, so a command may have its pipeline from one side and
+//! its draw from the other, and the last writer of a field wins, as in Metal. What no kernel here writes stays in the
+//! buffer's `cmds`: render state, a stage-in region, a draw's barrier, and an indexed draw, whose Index List holds
+//! `CPU_DRAW` until a kernel's draw overwrites it.
+//!
 //! Refused: the kernel calls this decoder does not read back exactly (`ALLOWED` lists the ones it does: indexed
-//! draws, render `reset()`, render state, mesh and patch calls are refused at pipeline creation), CPU encoding
-//! into a GPU-encoded buffer, a draw word this decoder does not know, and an address that is no buffer.
+//! draws, render `reset()`, render state, mesh and patch calls are refused at pipeline creation), a draw word this
+//! decoder does not know, an address that is no buffer, and a stage-in region the CPU set in a command whose barrier
+//! word a kernel wrote since: `reset`, which drops the region, `clear_barrier` and `set_barrier`, which do not, and
+//! any two of them leave one word, so which of them ran cannot be told.
 //!
 //! The plain build runs translated kernels, which write metal2vulkan's records instead (icbm2v.rs): there a
-//! buffer's memory holds those, its resource ID is their address, and no table is kept. Commit, wait and
-//! execution are the same; each execution's read-back prints one line, its commands and the wait before it.
+//! buffer's memory holds those, its resource ID is their address, and no table is kept; a buffer there is encoded by
+//! the CPU or by kernels, not by both. Commit, wait and execution are the same; each execution's read-back prints one line, its commands and the wait before it.
 use super::icb::*;
 use super::icbm2v::Records;
 use super::*;
@@ -92,6 +100,20 @@ const COMPUTE_PSO_BYTES: u32 = 0x20;
 const VDM_BARRIER: u32 = 0x2000_0000;
 /// CDM Barrier, no flags: clear_barrier (and reset); set_barrier writes a chip's flags on top.
 const CDM_BARRIER: u32 = 0x6000_0000;
+/// The barrier word of the CPU's `setBarrier`: a CDM Barrier with a flag, as set_barrier's.
+const CPU_BARRIER: u32 = CDM_BARRIER | 1;
+/// The same in a command whose barrier word a kernel wrote before, so that this still shows (`by_kernel`).
+const LATER_CPU_BARRIER: u32 = CDM_BARRIER | 3;
+/// Whether a command with barrier word `w` waits for the ones before it.
+fn sets_barrier(w: u32) -> bool {
+    w != 0 && w != CDM_BARRIER
+}
+/// Whether a kernel wrote the barrier word `w`, or the one the CPU replaced with it.
+fn by_kernel(w: u32) -> bool {
+    w != 0 && w != CPU_BARRIER
+}
+/// In place of the Index List (VDM block type 3): an indexed draw the CPU encoded, which the buffer's `cmds` hold.
+const CPU_DRAW: u32 = 0x4350_5544;
 
 /// The intrinsics whose effect the decoder reads back exactly. `air.<name>[.<overload>]`.
 const ALLOWED: [&str; 12] = [
@@ -249,6 +271,220 @@ fn get64(mem: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(mem[at..at + 8].try_into().unwrap())
 }
 
+/// Err on the plain build, whose buffers are encoded by the CPU or by kernels, not by both.
+pub(super) fn mixes() -> Res<()> {
+    if cfg!(feature = "native-agx") {
+        return Ok(());
+    }
+    Err("mixing CPU and GPU encoding is not implemented on the plain build".into())
+}
+
+/// Where byte `offset` of command `index`'s element of `field` is.
+fn place(fields: &BTreeMap<u32, (u32, u32)>, field: u32, index: u32, offset: u32) -> usize {
+    let (base, size) = fields[&field];
+    debug_assert!(offset < size);
+    base as usize + index as usize * size as usize + offset as usize
+}
+
+/// One encoding call of the CPU on command `i` of a buffer `d`, valid (`apply` took it), written into the buffer's
+/// memory in Apple's layout: the words the kernel's call writes that `command` reads.
+fn put(
+    mem: &mut [u8],
+    fields: &BTreeMap<u32, (u32, u32)>,
+    d: &Desc,
+    i: u32,
+    (kind, body): (u32, &[u8]),
+    names: &mut dyn Names,
+) -> Res<()> {
+    let at = |f: u32, o: u32| place(fields, f, i, o);
+    let small = |v: u64| u32::try_from(v).map_err(|_| format!("a dispatch of {v} threads"));
+    let mut c = Rd::new(body);
+    match kind {
+        C_RE_PIPELINE | C_CS_PIPELINE => {
+            let render = kind == C_RE_PIPELINE;
+            let id = c.u64();
+            let va = if id == 0 { 0 } else { names.pipeline(id, render)? };
+            put64(mem, at(if render { 0x15c } else { 0x48 }, 0), va);
+        }
+        C_RE_BUFFER | C_CS_BUFFER => {
+            let (id, offset) = (c.u64(), c.u64());
+            let stage = if kind == C_RE_BUFFER { c.u32() } else { KERNEL };
+            let field = match stage {
+                0 => 0xa4,
+                1 => 0x94,
+                _ => 0x20,
+            };
+            let va = if id == 0 { 0 } else { names.buffer(id)?.wrapping_add(offset) };
+            put64(mem, at(field, 8 * c.u32()), va);
+        }
+        C_CS_TGMEM => {
+            let (len, index) = (c.u32(), c.u32());
+            if index >= d.max_tgmem {
+                return Err(format!("threadgroup memory index {index} at or past the bind count {}", d.max_tgmem));
+            }
+            put32(mem, at(0x40, 4 * index), len);
+        }
+        C_CS_BARRIER if !d.render() => {
+            let word = at(0x18, 0);
+            put32(mem, word, if by_kernel(get32(mem, word)) { LATER_CPU_BARRIER } else { CPU_BARRIER });
+        }
+        C_ICB_CLEAR_BARRIER if !d.render() => {
+            let word = at(0x18, 0);
+            put32(mem, word, if by_kernel(get32(mem, word)) { CDM_BARRIER } else { 0 });
+        }
+        // from here on a word that a kernel wrote shows that it wrote one (`command`)
+        C_CS_STAGE_IN_REGION => {
+            let word = at(0x18, 0);
+            put32(mem, word, if sets_barrier(get32(mem, word)) { CPU_BARRIER } else { 0 });
+        }
+        C_CS_DISPATCH => {
+            let groups = c.u32() != 0;
+            c.u32();
+            let mut size = || -> Res<[u32; 3]> { Ok([small(c.u64())?, small(c.u64())?, small(c.u64())?]) };
+            let (grid, local) = (size()?, size()?);
+            if local.contains(&0) {
+                return Err(format!("a dispatch of threadgroups of {local:?} threads"));
+            }
+            let per = if groups { local } else { [1; 3] };
+            for k in 0..3 {
+                let o = 4 * k as u32;
+                put32(mem, at(0x18, 0x14 + o), small(grid[k] as u64 * per[k] as u64)?);
+                put32(mem, at(0x18, 0x20 + o), local[k]);
+                put32(mem, at(0x50, o), grid[k]);
+                put32(mem, at(0x50, 12 + o), per[k]);
+            }
+        }
+        C_RE_DRAW => {
+            let (ty, start, count, instances, base) = (c.u32(), c.u32(), c.u32(), c.u32(), c.u32());
+            let agx = (0..16).find(|&p| primitive(p) == Some(ty)).ok_or_else(|| format!("a draw of primitive type {ty}"))?;
+            put32(mem, at(0x7c, 0), 0);
+            for (k, v) in [3 << 29 | 7 << 22 | agx << 8, count, instances, start].into_iter().enumerate() {
+                put32(mem, at(0x7c, INDEX_LIST + 4 * k as u32), v);
+            }
+            put32(mem, at(0x10c, 8), base);
+        }
+        C_RE_DRAW_INDEXED => {
+            put32(mem, at(0x7c, 0), 0);
+            put32(mem, at(0x7c, INDEX_LIST), CPU_DRAW);
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Command `i` of a buffer `d`, read back from its memory in Apple's layout; `cpu` is what the CPU encoded of it, for
+/// what no kernel writes (the module's documentation). `pipeline` names the pipeline of an object's address,
+/// `buffer_at` the buffer and offset an address lies in.
+fn command(
+    mem: &[u8],
+    fields: &BTreeMap<u32, (u32, u32)>,
+    d: &Desc,
+    i: u32,
+    cpu: Option<&Cmd>,
+    pipeline: &dyn Fn(u64) -> Res<u64>,
+    buffer_at: &dyn Fn(u64) -> Res<(u64, u64)>,
+) -> Res<Cmd> {
+    let render = d.render();
+    let r32 = |f: u32, o: u32| get32(mem, place(fields, f, i, o));
+    let r64 = |f: u32, o: u32| get64(mem, place(fields, f, i, o));
+    if let Some(why) = cpu.and_then(|c| c.refused.clone()) {
+        return Err(why);
+    }
+    let mut cmd = Cmd::default();
+    let p = r64(if render { 0x15c } else { 0x48 }, 0);
+    if p != 0 {
+        if d.inherits(INHERIT_PIPELINE) {
+            return Err("sets a pipeline state but the buffer inherits it (inheritPipelineState)".into());
+        }
+        cmd.pipeline = Some(pipeline(p)?);
+    }
+    let stages: &[(u32, u32, u32)] =
+        if render { &[(0, 0xa4, d.max_vertex), (1, 0x94, d.max_fragment)] } else { &[(KERNEL, 0x20, d.max_kernel)] };
+    for &(stage, f, max) in stages {
+        for k in 0..max {
+            let va = r64(f, 8 * k);
+            if va == 0 {
+                continue;
+            }
+            if d.inherits(INHERIT_BUFFERS) {
+                return Err("sets a buffer but the buffer inherits them (inheritBuffers)".into());
+            }
+            cmd.buffers.insert((stage, k), buffer_at(va)?);
+        }
+    }
+    if render {
+        if let Some(c) = cpu {
+            cmd.state = c.state.clone();
+            cmd.barrier = c.barrier;
+        }
+        let (w0, h) = (r32(0x7c, 0), r32(0x7c, INDEX_LIST));
+        if h == CPU_DRAW {
+            cmd.work = cpu.and_then(|c| c.work.clone());
+            return Ok(cmd);
+        }
+        if h >> 29 != 3 || w0 == VDM_BARRIER {
+            return Ok(cmd);
+        }
+        let p = primitive((h >> 8) & 0xff).ok_or_else(|| format!("Index List {h:#x}: primitive"))?;
+        // Count, instances and start present; no index buffer, Unk 1 or indirect words.
+        if h & (0x7 << 22) != 0x7 << 22 || h & (1 << 21 | 1 << 20 | 1 << 25 | 1 << 26 | 1 << 16) != 0 {
+            return Err(format!("Index List {h:#x} is not a direct non-indexed draw"));
+        }
+        if d.types & T_DRAW == 0 {
+            return Err(format!("draw of a type the buffer's commandTypes {:#x} leave out", d.types));
+        }
+        let (count, inst, start) = (r32(0x7c, INDEX_LIST + 4), r32(0x7c, INDEX_LIST + 8), r32(0x7c, INDEX_LIST + 12));
+        let base = r32(0x10c, 8);
+        let mut w = Wr::default();
+        w.u32(p).u32(start).u32(count).u32(inst).u32(base);
+        cmd.work = Some((C_RE_DRAW, w.0));
+        return Ok(cmd);
+    }
+    for k in 0..MAX_BINDS.min(d.max_tgmem) {
+        let len = r32(0x40, 4 * k);
+        if len != 0 {
+            cmd.tgmem.insert(k, len);
+        }
+    }
+    let w0 = r32(0x18, 0);
+    cmd.barrier = sets_barrier(w0);
+    if let Some(region) = cpu.and_then(|c| c.state.get(&C_CS_STAGE_IN_REGION)) {
+        if by_kernel(w0) {
+            return Err("a stage-in region set on the CPU, then a kernel's reset, set_barrier or clear_barrier, is not implemented".into());
+        }
+        cmd.state.insert(C_CS_STAGE_IN_REGION, region.clone());
+    }
+    let grid = [r32(0x18, 0x14), r32(0x18, 0x18), r32(0x18, 0x1c)];
+    let local = [r32(0x18, 0x20), r32(0x18, 0x24), r32(0x18, 0x28)];
+    if local.contains(&0) {
+        return Ok(cmd);
+    }
+    let a = [r32(0x50, 0), r32(0x50, 4), r32(0x50, 8)];
+    let b = [r32(0x50, 12), r32(0x50, 16), r32(0x50, 20)];
+    // dispatch_threads stores (threads, 1): the grid is the thread count, any size per group.
+    // dispatch_threadgroups stores (groups, threads per group), the CDM grid their product.
+    let threads = b == [1, 1, 1] && grid == a && (local != [1, 1, 1] || d.types & T_DISPATCH == 0);
+    let (k, g3, l3) = if threads {
+        (0, grid, local)
+    } else {
+        if b != local || (0..3).any(|j| a[j] as u64 * b[j] as u64 != grid[j] as u64) {
+            return Err(format!("dispatch words grid {grid:?} local {local:?} sysvals {a:?} {b:?}"));
+        }
+        (1, a, b)
+    };
+    let ty = if k == 0 { T_DISPATCH_THREADS } else { T_DISPATCH };
+    if d.types & ty == 0 {
+        return Err(format!("dispatch of a type the buffer's commandTypes {:#x} leave out", d.types));
+    }
+    let mut w = Wr::default();
+    w.u32(k).u32(0);
+    for v in g3.iter().chain(&l3) {
+        w.u64(*v as u64);
+    }
+    cmd.work = Some((C_CS_DISPATCH, w.0));
+    Ok(cmd)
+}
+
 /// The memory of a GPU-encoded buffer.
 pub(super) struct Gpu {
     pub rid: u64,
@@ -337,9 +573,22 @@ impl Gpu {
     }
 
     fn at(&self, field: u32, index: u32, offset: u32) -> usize {
-        let (base, size) = self.fields()[&field];
-        debug_assert!(offset < size);
-        base as usize + index as usize * size as usize + offset as usize
+        place(self.fields(), field, index, offset)
+    }
+
+    /// One encoding call of the CPU on command `i` of this buffer, which `d` describes.
+    pub(super) fn put(&self, d: &Desc, i: u32, kind: u32, body: &[u8], names: &mut dyn Names) -> Res<()> {
+        mixes()?;
+        put(words(&self.buf)?, self.fields(), d, i, (kind, body), names)
+    }
+
+    /// The whole of a command the CPU encoded, into the reset command `i`; one that cannot be is marked refused.
+    pub(super) fn put_command(&self, d: &Desc, i: u32, cmd: &mut Cmd, names: &mut dyn Names) {
+        for (kind, body) in cmd.calls(d.render()) {
+            if let Err(e) = self.put(d, i, kind, &body, names) {
+                cmd.refused.get_or_insert(e);
+            }
+        }
     }
 
     /// Resets commands `range`: no pipeline, bindings, dispatch or draw.
@@ -357,7 +606,7 @@ impl Gpu {
         Ok(())
     }
 
-    fn copy_from(&self, src: &Gpu, from: std::ops::Range<u32>, to: u32) -> Res<()> {
+    pub(super) fn copy_from(&self, src: &Gpu, from: std::ops::Range<u32>, to: u32) -> Res<()> {
         if let Form::Records(r) = &self.form {
             // read out first: the source may be this buffer
             let bytes = r.read(words(&src.buf)?, from);
@@ -392,28 +641,43 @@ fn primitive(agx: u32) -> Option<u32> {
     })
 }
 
+impl Names for State {
+    fn pipeline(&mut self, id: u64, render: bool) -> Res<u64> {
+        self.pso_object(id, render).map(|(_, va)| va)
+    }
+
+    fn buffer(&self, id: u64) -> Res<u64> {
+        self.buf(id).map(|b| b.gpu_address())
+    }
+}
+
 impl State {
-    /// ICB_GPU: the buffer's gpuResourceID.
+    /// ICB_GPU: the buffer's gpuResourceID. What the CPU encoded so far goes into its memory.
     pub(super) fn icb_gpu(&mut self, r: &mut Rd) -> Res<u64> {
         let id = r.u64();
         if r.short {
             return Err("truncated ICB_GPU".into());
         }
         let device = self.device.clone();
-        let icb = self.icbs.get_mut(&id).ok_or_else(|| format!("no indirect command buffer {id:#x}"))?;
-        if let Some(g) = &icb.gpu {
-            return Ok(g.rid);
-        }
-        if !icb.cmds.is_empty() {
-            return Err(format!("ICB {id:#x} has CPU-encoded commands: mixing CPU and GPU encoding is not implemented"));
-        }
-        let g = Gpu::new(&device, &icb.desc)?;
-        let rid = g.rid;
-        icb.gpu = Some(g);
-        if self.log {
-            eprintln!("mtlvk: indirect command buffer {id:#x} is encoded on the GPU, resource ID {rid}");
-        }
-        Ok(rid)
+        self.with_icbs(|icbs, names| {
+            let icb = icbs.get_mut(&id).ok_or_else(|| format!("no indirect command buffer {id:#x}"))?;
+            if let Some(g) = &icb.gpu {
+                return Ok(g.rid);
+            }
+            if !icb.cmds.is_empty() {
+                mixes().map_err(|e| format!("ICB {id:#x} has CPU-encoded commands: {e}"))?;
+            }
+            let g = Gpu::new(&device, &icb.desc)?;
+            for (&i, cmd) in icb.cmds.range_mut(..icb.desc.count) {
+                g.put_command(&icb.desc, i, cmd, names);
+            }
+            let rid = g.rid;
+            icb.gpu = Some(g);
+            if names.log {
+                eprintln!("mtlvk: indirect command buffer {id:#x} is encoded on the GPU, resource ID {rid}");
+            }
+            Ok(rid)
+        })
     }
 
     /// PSO_RID: the pipeline's gpuResourceID.
@@ -431,8 +695,13 @@ impl State {
             self.icb_pso_va.insert(id, (render, id));
             return Ok(id);
         }
-        if let Some(&(rid, _)) = self.icb_psos.get(&id) {
-            return Ok(rid);
+        self.pso_object(id, render).map(|(rid, _)| rid)
+    }
+
+    /// Pipeline `id`'s object, made on first use: its resource ID and its address.
+    fn pso_object(&mut self, id: u64, render: bool) -> Res<(u64, u64)> {
+        if let Some((rid, obj)) = self.icb_psos.get(&id) {
+            return Ok((*rid, obj.gpu_address()));
         }
         let obj = own_buffer(&self.device, OBJECT_BYTES)?;
         words(&obj)?.fill(0);
@@ -440,7 +709,7 @@ impl State {
         let rid = register(&self.device, true, va)?;
         self.icb_psos.insert(id, (rid, obj));
         self.icb_pso_va.insert(va, (render, id));
-        Ok(rid)
+        Ok((rid, va))
     }
 
     /// OBJ_DEL of a pipeline with a resource ID.
@@ -495,9 +764,11 @@ impl State {
         let g = icb.gpu.as_ref().unwrap();
         let d = icb.desc;
         if let Form::Records(records) = &g.form {
-            let out = records.decode(words(&g.buf)?, g.rid, &d, range, &|t| self.icb_pipeline(t, false), &|a| {
+            let mut out = records.decode(words(&g.buf)?, g.rid, &d, range.clone(), &|t| self.icb_pipeline(t, false), &|a| {
                 self.icb_buffer_at(a)
             })?;
+            // what the CPU encoded since is not in the records: its commands are refused (`mixes`)
+            out.extend(icb.cmds.range(range).filter(|(_, c)| c.refused.is_some()).map(|(&i, c)| (i, c.clone())));
             if self.log {
                 for (i, cmd) in &out {
                     eprintln!("mtlvk:   GPU-encoded command {i}: {cmd:?}");
@@ -507,104 +778,23 @@ impl State {
         }
         let render = d.render();
         let mem = words(&g.buf)?;
-        let r32 = |f: u32, i: u32, o: u32| get32(mem, g.at(f, i, o));
-        let r64 = |f: u32, i: u32, o: u32| get64(mem, g.at(f, i, o));
         let mut out = BTreeMap::new();
         debug_assert!(range.end <= g.count);
         for i in range {
-            let mut cmd = Cmd::default();
-            let r = (|| -> Res<()> {
-                let p = r64(if render { 0x15c } else { 0x48 }, i, 0);
-                if p != 0 {
-                    if d.inherits(INHERIT_PIPELINE) {
-                        return Err("sets a pipeline state but the buffer inherits it (inheritPipelineState)".into());
-                    }
-                    cmd.pipeline = Some(self.icb_pipeline(p, render)?);
-                }
-                let stages: &[(u32, u32, u32)] =
-                    if render { &[(0, 0xa4, d.max_vertex), (1, 0x94, d.max_fragment)] } else { &[(2, 0x20, d.max_kernel)] };
-                for &(stage, f, max) in stages {
-                    for k in 0..max {
-                        let va = r64(f, i, 8 * k);
-                        if va == 0 {
-                            continue;
-                        }
-                        if d.inherits(INHERIT_BUFFERS) {
-                            return Err("sets a buffer but the buffer inherits them (inheritBuffers)".into());
-                        }
-                        cmd.buffers.insert((stage, k), self.icb_buffer_at(va)?);
-                    }
-                }
-                if render {
-                    let (w0, h) = (r32(0x7c, i, 0), r32(0x7c, i, INDEX_LIST));
-                    if h >> 29 != 3 || w0 == VDM_BARRIER {
-                        return Ok(());
-                    }
-                    let p = primitive((h >> 8) & 0xff).ok_or_else(|| format!("Index List {h:#x}: primitive"))?;
-                    // Count, instances and start present; no index buffer, Unk 1 or indirect words.
-                    if h & (0x7 << 22) != 0x7 << 22 || h & (1 << 21 | 1 << 20 | 1 << 25 | 1 << 26 | 1 << 16) != 0 {
-                        return Err(format!("Index List {h:#x} is not a direct non-indexed draw"));
-                    }
-                    if d.types & T_DRAW == 0 {
-                        return Err(format!("draw of a type the buffer's commandTypes {:#x} leave out", d.types));
-                    }
-                    let (count, inst, start) =
-                        (r32(0x7c, i, INDEX_LIST + 4), r32(0x7c, i, INDEX_LIST + 8), r32(0x7c, i, INDEX_LIST + 12));
-                    let base = r32(0x10c, i, 8);
-                    let mut w = Wr::default();
-                    w.u32(p).u32(start).u32(count).u32(inst).u32(base);
-                    cmd.work = Some((C_RE_DRAW, w.0));
-                } else {
-                    for k in 0..MAX_BINDS.min(d.max_tgmem) {
-                        let len = r32(0x40, i, 4 * k);
-                        if len != 0 {
-                            cmd.tgmem.insert(k, len);
-                        }
-                    }
-                    let w0 = r32(0x18, i, 0);
-                    cmd.barrier = w0 != 0 && w0 != CDM_BARRIER;
-                    let grid = [r32(0x18, i, 0x14), r32(0x18, i, 0x18), r32(0x18, i, 0x1c)];
-                    let local = [r32(0x18, i, 0x20), r32(0x18, i, 0x24), r32(0x18, i, 0x28)];
-                    if local.contains(&0) {
-                        return Ok(());
-                    }
-                    let a = [r32(0x50, i, 0), r32(0x50, i, 4), r32(0x50, i, 8)];
-                    let b = [r32(0x50, i, 12), r32(0x50, i, 16), r32(0x50, i, 20)];
-                    // dispatch_threads stores (threads, 1): the grid is the thread count, any size per group.
-                    // dispatch_threadgroups stores (groups, threads per group), the CDM grid their product.
-                    let threads = b == [1, 1, 1] && grid == a && (local != [1, 1, 1] || d.types & T_DISPATCH == 0);
-                    let (k, g3, l3) = if threads {
-                        (0, grid, local)
-                    } else {
-                        if b != local || (0..3).any(|j| a[j] as u64 * b[j] as u64 != grid[j] as u64) {
-                            return Err(format!("dispatch words grid {grid:?} local {local:?} sysvals {a:?} {b:?}"));
-                        }
-                        (1, a, b)
-                    };
-                    let ty = if k == 0 { T_DISPATCH_THREADS } else { T_DISPATCH };
-                    if d.types & ty == 0 {
-                        return Err(format!("dispatch of a type the buffer's commandTypes {:#x} leave out", d.types));
-                    }
-                    let mut w = Wr::default();
-                    w.u32(k).u32(0);
-                    for v in g3.iter().chain(&l3) {
-                        w.u64(*v as u64);
-                    }
-                    cmd.work = Some((C_CS_DISPATCH, w.0));
-                }
-                Ok(())
-            })();
-            if let Err(e) = r {
-                cmd.refused = Some(e);
-            }
+            let cpu = icb.cmds.get(&i);
+            let cmd = command(mem, g.fields(), &d, i, cpu, &|va| self.icb_pipeline(va, render), &|va| self.icb_buffer_at(va))
+                .unwrap_or_else(|e| Cmd { refused: Some(e), ..Cmd::default() });
             if self.log {
                 // the raw words too: the chunk (VDM or CDM) and the draw / dispatch sysvals
                 let (chunk, sys) = if render { (0x7c, 0x10c) } else { (0x18, 0x50) };
-                let dump = |f: u32, n: u32| (0..n).map(|k| format!("{:08x}", r32(f, i, 4 * k))).collect::<Vec<_>>().join(" ");
+                let dump = |f: u32, n: u32| {
+                    (0..n).map(|k| format!("{:08x}", get32(mem, g.at(f, i, 4 * k)))).collect::<Vec<_>>().join(" ")
+                };
                 eprintln!("mtlvk:   GPU-encoded command {i}: {cmd:?}");
                 eprintln!("mtlvk:     chunk [{}] sysvals [{}]", dump(chunk, if render { 32 } else { 12 }), dump(sys, if render { 4 } else { 6 }));
             }
-            if cmd.work.is_some() || cmd.refused.is_some() {
+            // one that draws nothing too: a copy of it may be encoded further
+            if cmd != Cmd::default() {
                 out.insert(i, cmd);
             }
         }
@@ -679,13 +869,6 @@ impl State {
         }
         Ok(())
     }
-
-    pub(super) fn icb_gpu_copy(src: &Icb, from: std::ops::Range<u32>, dst: &Icb, to: u32) -> Res<()> {
-        match (&src.gpu, &dst.gpu) {
-            (Some(s), Some(d)) => d.copy_from(s, from, to),
-            _ => Err("copy between a GPU-encoded and a CPU-encoded indirect command buffer is not implemented".into()),
-        }
-    }
 }
 
 #[cfg(test)]
@@ -741,6 +924,126 @@ mod tests {
                 assert!(mem == expected, "render {render}: commands {from:?} to {to}");
             }
         }
+    }
+
+    /// Pipeline n's object is at n << 20, buffer n at n << 32.
+    struct Fixed;
+
+    impl Names for Fixed {
+        fn pipeline(&mut self, id: u64, _: bool) -> Res<u64> {
+            Ok(id << 20)
+        }
+        fn buffer(&self, id: u64) -> Res<u64> {
+            Ok(id << 32)
+        }
+    }
+
+    fn read(mem: &[u8], fields: &BTreeMap<u32, (u32, u32)>, d: &Desc, i: u32, cpu: Option<&Cmd>) -> Res<Cmd> {
+        command(mem, fields, d, i, cpu, &|va| Ok(va >> 20), &|va| Ok((va >> 32, va & 0xffff_ffff)))
+    }
+
+    fn desc(types: u32) -> Desc {
+        Desc { types, inherit: 0, max_vertex: 3, max_fragment: 2, max_kernel: 4, max_tgmem: 2, count: 8, flags: 0 }
+    }
+
+    fn dispatch(groups: u32, grid: [u64; 3], local: [u64; 3]) -> (u32, Vec<u8>) {
+        let mut w = Wr::default();
+        w.u32(groups).u32(0);
+        grid.iter().chain(&local).for_each(|&v| {
+            w.u64(v);
+        });
+        (C_CS_DISPATCH, w.0)
+    }
+
+    #[test]
+    fn what_the_cpu_encodes_reads_back() {
+        let draw = |ty: u32| {
+            let mut w = Wr::default();
+            w.u32(ty).u32(7).u32(6).u32(2).u32(1);
+            Some((C_RE_DRAW, w.0))
+        };
+        let render = Cmd {
+            pipeline: Some(9),
+            buffers: BTreeMap::from([((0, 0), (5, 16)), ((0, 2), (6, 0)), ((1, 1), (5, 256))]),
+            state: BTreeMap::from([(C_RE_CULL, vec![2, 0, 0, 0, 0, 0, 0, 0])]),
+            barrier: true,
+            ..Cmd::default()
+        };
+        let compute = Cmd {
+            pipeline: Some(4),
+            buffers: BTreeMap::from([((KERNEL, 0), (3, 4)), ((KERNEL, 3), (8, 0))]),
+            tgmem: BTreeMap::from([(1, 64)]),
+            state: BTreeMap::from([(C_CS_STAGE_IN_REGION, vec![1; 48])]),
+            barrier: true,
+            ..Cmd::default()
+        };
+        let mut all: Vec<Cmd> = (0..5).map(|ty| Cmd { work: draw(ty), ..render.clone() }).collect();
+        // an indexed draw and a command without any
+        all.push(Cmd { work: Some((C_RE_DRAW_INDEXED, vec![3; 40])), ..render.clone() });
+        all.push(render);
+        for work in [dispatch(1, [2, 3, 1], [4, 5, 6]), dispatch(0, [7, 9, 1], [4, 4, 1]), dispatch(1, [2, 2, 2], [1, 1, 1])] {
+            all.push(Cmd { work: Some(work), ..compute.clone() });
+        }
+        all.push(compute);
+        for cmd in all {
+            let render = cmd.buffers.contains_key(&(0, 0));
+            let d = desc(if render { T_DRAW | T_DRAW_INDEXED } else { T_DISPATCH | T_DISPATCH_THREADS });
+            let (_, fields, len) = layout(render, 8).unwrap();
+            let mut mem = vec![0; len as usize];
+            for (kind, body) in cmd.calls(render) {
+                put(&mut mem, &fields, &d, 5, (kind, &body), &mut Fixed).unwrap();
+            }
+            assert_eq!(read(&mem, &fields, &d, 5, Some(&cmd)).unwrap(), cmd);
+            // its neighbours are as they were
+            assert!([4, 6].iter().all(|&i| read(&mem, &fields, &d, i, None).unwrap() == Cmd::default()));
+        }
+    }
+
+    #[test]
+    fn the_last_writer_of_a_field_wins() {
+        // the CPU's indexed draw, then a kernel's draw_primitives
+        let d = desc(T_DRAW | T_DRAW_INDEXED);
+        let (_, fields, len) = layout(true, 8).unwrap();
+        let mut mem = vec![0; len as usize];
+        let cpu = Cmd { work: Some((C_RE_DRAW_INDEXED, vec![3; 40])), ..Cmd::default() };
+        put(&mut mem, &fields, &d, 1, (C_RE_DRAW_INDEXED, &[3; 40]), &mut Fixed).unwrap();
+        for (k, v) in [0x61c4_0600u32, 6, 1, 12].into_iter().enumerate() {
+            put32(&mut mem, place(&fields, 0x7c, 1, INDEX_LIST + 4 * k as u32), v);
+        }
+        let mut want = Wr::default();
+        want.u32(3).u32(12).u32(6).u32(1).u32(0);
+        assert_eq!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap().work, Some((C_RE_DRAW, want.0)));
+        // the CPU's region, then a kernel's reset or barrier, also a reset hidden by the set_barrier after it (g15s and
+        // g17s): refused, until the CPU sets the region again, which keeps the barrier
+        let d = desc(T_DISPATCH);
+        let (_, fields, len) = layout(false, 8).unwrap();
+        let mut mem = vec![0; len as usize];
+        let cpu = Cmd { state: BTreeMap::from([(C_CS_STAGE_IN_REGION, vec![1; 48])]), ..Cmd::default() };
+        for (word, barrier) in [(CDM_BARRIER, false), (0x6000_217c, true), (0x6000_1160, true)] {
+            put32(&mut mem, place(&fields, 0x18, 1, 0), word);
+            assert!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap_err().contains("stage-in region"), "{word:#x}");
+            assert_eq!(read(&mem, &fields, &d, 1, None).unwrap().barrier, barrier);
+            // a barrier of the CPU's does not hide it either
+            for (kind, on) in [(C_CS_BARRIER, true), (C_ICB_CLEAR_BARRIER, false), (C_CS_BARRIER, barrier)] {
+                if kind == C_CS_BARRIER && !on {
+                    continue;
+                }
+                put(&mut mem, &fields, &d, 1, (kind, &[]), &mut Fixed).unwrap();
+                assert!(read(&mem, &fields, &d, 1, Some(&cpu)).is_err(), "{word:#x} {kind}");
+                assert_eq!(read(&mem, &fields, &d, 1, None).unwrap().barrier, on);
+            }
+            put(&mut mem, &fields, &d, 1, (C_CS_STAGE_IN_REGION, &[1; 48]), &mut Fixed).unwrap();
+            assert_eq!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap(), Cmd { barrier, ..cpu.clone() });
+        }
+        put(&mut mem, &fields, &d, 1, (C_ICB_CLEAR_BARRIER, &[]), &mut Fixed).unwrap();
+        assert_eq!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap(), cpu);
+        // refused: sizes no command holds
+        for (kind, body) in [dispatch(1, [1 << 20, 1, 1], [1 << 12, 1, 1]), dispatch(1, [1, 1, 1], [0, 1, 1])] {
+            assert!(put(&mut mem, &fields, &d, 1, (kind, &body), &mut Fixed).is_err());
+        }
+        let mut w = Wr::default();
+        w.u32(16).u32(2);
+        assert!(put(&mut mem, &fields, &d, 1, (C_CS_TGMEM, &w.0), &mut Fixed).is_err());
     }
 
     #[test]

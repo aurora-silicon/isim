@@ -108,6 +108,24 @@ pub fn stop(darling: &Path, dev: &Path, st: &Path, prefix: &Path) {
         let _ = std::fs::remove_file(init);
         let _ = std::fs::remove_file(prefix.join(".darlingserver.sock"));
     }
+    if leftovers(prefix).is_empty() {
+        drop_socket_links(Path::new(SOCKET_LINKS), prefix);
+    }
+}
+
+/// Where Darling's socket calls keep a short link to the directory of each socket whose path is too long for Linux
+/// (libsystem_kernel's duct.c): one more for every boot's com.apple.launchd.* directories, and nothing there removes one.
+const SOCKET_LINKS: &str = "/tmp/.x86sim-afu";
+
+/// Removes the links in `links` to directories of `prefix`, whose container has stopped. Darling makes one again where a
+/// later boot needs it. Another prefix's, whose phone may run, stay, and so does what is no link.
+fn drop_socket_links(links: &Path, prefix: &Path) {
+    let real = proc::realpath(prefix);
+    for link in std::fs::read_dir(links).into_iter().flatten().flatten().map(|e| e.path()) {
+        if std::fs::read_link(&link).is_ok_and(|to| to.starts_with(prefix) || to.starts_with(&real)) {
+            let _ = std::fs::remove_file(link);
+        }
+    }
 }
 
 /// `argv` in a systemd user scope with a disk read/write cap and low IO/CPU weight (cli/lib/config.sh's limits: the
@@ -291,6 +309,30 @@ mod tests {
         }
         assert_eq!(got.0, sorted(vec![p1, p2, p3, noenv]), "a phone's stop");
         assert_eq!(got.1, sorted(vec![builder, noenv]), "the test prefix");
+    }
+
+    /// A stop removes the socket links to its own prefix, whichever way the boot named it, and no other's: not those of a
+    /// prefix whose name begins with this one's, nor what is no link.
+    #[test]
+    fn a_stop_drops_the_socket_links_of_its_prefix() {
+        use std::os::unix::fs::symlink;
+        let t = std::env::temp_dir().join(format!("x86sim-socket-links-{}", std::process::id()));
+        let (links, phone, named) = (t.join("links"), t.join("a64prefix-phone"), t.join("named"));
+        for d in [&links, &phone.join("private/var/tmp/com.apple.launchd.a"), &t.join("a64prefix-phone2")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        symlink(&phone, &named).unwrap();
+        symlink(phone.join("private/var/tmp/com.apple.launchd.a"), links.join("1-1")).unwrap();
+        symlink(phone.join("private/var/tmp/com.apple.launchd.gone"), links.join("2-2")).unwrap();
+        symlink(named.join("private/var/tmp/com.apple.launchd.a"), links.join("3-3")).unwrap();
+        symlink(t.join("a64prefix-phone2"), links.join("4-4")).unwrap();
+        std::fs::write(links.join("5-5"), "").unwrap();
+        drop_socket_links(&links, &named);
+        let mut left: Vec<_> = std::fs::read_dir(&links).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        drop_socket_links(&t.join("none"), &phone);
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!(left, ["4-4", "5-5"]);
     }
 
     /// Issue #122: the scan survives processes that end between listing /proc and reading them

@@ -11,13 +11,18 @@ AIR to SPIR-V. The [native AGX build](#native-agx) runs code from Apple's compil
 on the same Linux host. On M3 Pro it rendered Home, a swipe to widgets, Settings, a Safari page and Maps
 with translation disabled. Unsupported pipelines still fail.
 
-**Which Macs:** the native AGX build runs on M3 Pro, M4, A18 Pro and M5 Pro. On M3, M3 Max, M5, M5 Max and every M1 and M2
-it refuses every shader for now. Use the default build there: it has no such list of chips, but v13's has only been started
-on M3 Pro and M5 Pro so far. M4 Pro and M4 Max are untested.
+**Which Macs:** the native AGX build runs on M3 Pro, M4, A18 Pro and M5 Pro. It should also run on M3 Max, M4 Pro, M4 Max
+and M5 Max, but nobody has tested it there yet. On M3, M5, every Ultra and every M1 and M2 it refuses every shader for now.
+Use the default build there: it has no such list of chips, but it has only been started on M3 Pro and M5 Pro so far.
+`tools/native/isim doctor` tells you which of these applies to your Mac, in its line `native build`. It needs only a fresh
+clone ("Building and running" has the command), nothing built. Its FAILs are then what you haven't built, and `audio` if
+your sound is on. Ignore that one, and don't run `doctor --fix`: it sets your Mac's sound to 0 % and mutes it.
 
-**On an M3 Pro, the native build needs the GPU firmware of macOS 27.2 or newer.** It comes with the small macOS that the
-Aurora installer puts next to Linux, not with your own macOS, and an installation from before 16 December 2026 can have an
-older one. This shows the version:
+Coming from v13? "Updating from v13" says what to build again.
+
+**On an M3 Pro or M3 Max, the native build needs the GPU firmware of macOS 27.2 or newer.** It comes with the small macOS
+that the Aurora installer puts next to Linux, not with your own macOS, and an installation from before 16 December 2026 can
+have an older one. This shows the version:
 
 ```sh
 cat /proc/device-tree/chosen/*,os-fw-version | tr '\0' '\n'
@@ -25,9 +30,9 @@ cat /proc/device-tree/chosen/*,os-fw-version | tr '\0' '\n'
 
 If it is below 27.2, use the default build or upgrade. To upgrade, first update your own macOS to 27.2 if the Mac's system
 firmware is older (the same command with `system-fw-version`), then run `sudo aurora-stub upgrade-stub --version beta` in
-Linux. With `--dry-run` added, it only shows what it would do. The upgrade takes at least one visit to Recovery; read
-[its guide](https://github.com/aurora-silicon/apfs/blob/main/docs/upgrade-stub.md) before. With older firmware the driver
-refuses compute shaders, and drawing is untested.
+Linux. With `--dry-run` added, it only shows what it would do. The upgrade takes at least one visit to Recovery; read [its
+guide](https://github.com/aurora-silicon/apfs/blob/main/docs/upgrade-stub.md) before. With older firmware the driver refuses
+compute shaders and most drawing shaders; `tools/native/isim doctor` warns about it, too.
 
 ## Quick start
 
@@ -36,7 +41,7 @@ Before the first `isim dev`, run `tools/native/toolchain.sh` ("App dev loop"). T
 `~/Downloads`, and to download it you need a free Apple ID.
 
 ```sh
-tools/native/isim doctor                    # what is missing: Darling, holder, runtime, Vulkan, audio muted, disk
+tools/native/isim doctor                    # what is missing: Darling, holder, runtime, Vulkan, disk (ignore `audio`)
 tools/native/isim boot                      # warm boot of ~/isim-native/devices/iphone (made from the golden if new)
 tools/native/isim view                      # the device in a window: mouse = touch, keyboard, Home/Lock/rotate keys
 tools/native/isim dev watch                 # build, install, launch tools/native/apps/hello, again on every save
@@ -206,16 +211,17 @@ to count a reused pipeline. This session covers those specific UI interactions.
 ### Native AGX
 
 By default mtlvk translates Metal shaders to SPIR-V. Built with `native-agx`, it runs GPU code that Apple's own Metal
-compiler makes on the same Mac, and translates nothing: what cannot be imported is refused by name. Supported: G15S (M3
-Pro), G16G (M4), G17P (A18 Pro) and G17S (M5 Pro). Not every chip has everything yet; the rest is refused by name. Mesh
-pipelines with an object stage run on G17S only. G16G and G17P run simple tile functions, but refuse those that use
-threadgroup memory or barriers, store no colour, store to memory on partial tiles or are long. They also refuse explicit
-imageblocks in a render pass and, in the ray tracing test build, intersection functions. On every chip an app can choose
-tiles of 16x16 or 32x32 pixels, no other size. Sparse resources need a kernel driver with GPU soft faults, and on G15S and
-G16G that driver has to be `aurora-agx`.
+compiler makes on the same Mac, and translates nothing: what cannot be imported is refused by name. Supported: G15S (M3 Pro,
+M3 Max), G16G (M4), G17P (A18 Pro, M4 Pro, M4 Max) and G17S (M5 Pro, M5 Max). Not every chip has everything yet; the rest is
+refused by name. Mesh pipelines with an object stage run on G17S only; on the other chips they are refused when the pipeline
+is made. All of them take tile functions and explicit imageblocks in a render pass. For G16G and G17P that is new in this
+version, except for simple tile functions; the release page says what has run there. On every chip an app can choose tiles
+of 16x16 or 32x32 pixels, no other size. Sparse resources need a kernel driver with GPU soft faults, and on G15S and G16G
+that driver has to be `aurora-agx`.
 
-**Followed on an M3 Pro on 22 December 2026, from a clean checkout to a complete Home screen, with nothing refused.** Darling
-was built on that Mac. No other Mac has been through these steps yet, and this wasn't part of the test:
+**Version 13 of this guide was followed on an M3 Pro on 22 December 2026, from a clean checkout to a complete Home screen,
+with nothing refused.** Since then the tags and step 5 have changed. Darling was built on that Mac. No other Mac has been
+through these steps yet, and this wasn't part of the test:
 
 - The iOS runtime was already on the Mac, so the 9 GB download wasn't repeated.
 - All packages were installed before, so the package lists haven't been tried on an empty system.
@@ -227,7 +233,7 @@ With six fast cores at low priority, the commands took about 45 minutes added up
 the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, with nothing compiled yet, reached Home after
 33 seconds.
 
-**On an M3 Pro, check the GPU firmware before you start:** it has to be 27.2 or newer ("Which Macs" at the top says how).
+**On an M3 Pro or M3 Max, check the GPU firmware before you start:** it has to be 27.2 or newer ("Which Macs" at the top says how).
 
 1. **Build isim** with `tools/native/build.sh` and boot it once ("Building and running").
 2. **Borealis with the native import.** It is a tag of its own in aurora-silicon/mesa, for this version of isim: the branch
@@ -235,7 +241,7 @@ the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, 
    `--depth 1` leaves out Mesa's history: 409 MB instead of 1.2 GB.
 
    ```sh
-   git clone --depth 1 --branch isim-native-13-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
+   git clone --depth 1 --branch isim-native-14-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
    meson setup build -Dvulkan-drivers=aurora -Dgallium-drivers= -Dplatforms=x11,wayland \
        -Dmesa-clc=enabled -Dprecomp-compiler=enabled && ninja -C build
    ```
@@ -283,15 +289,16 @@ the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, 
    have that name only in the development package), and an instruction decoder built from the Mesa tree of step 2. The
    [compiler notes](../tests/metal/native/README.md#compile-on-the-mac-itself) say what the server does.
 
-   **Set `chip` to your Mac's,** here and in the unit below: `g15s` for M3 Pro, `g16g` for M4, `g17p` for A18 Pro, `g17s` for
-   M5 Pro. With another chip's name every shader is refused.
+   The server finds out which chip your Mac has, from the GPU's kernel driver, and names it in its `ready` line
+   (`... for g15s`). M3 Max is named `g15s` too, M5 Max `g17s`, and M4 Pro and M4 Max `g17p`. On a chip the native build
+   does not support it stops and says so: use the default build there.
 
    ```sh
-   chip=g15s src=$PWD/tests/metal/native private=~/isim-native/agx; mkdir -p -m 700 "$private"
-   mesa=<mesa tree>; python3 -B "$src/agx3walk.py" "$mesa" "$private/libagx3walk.so"
+   src=$PWD/tests/metal/native private=~/isim-native/agx; mkdir -p -m 700 "$private"
+   mesa=/abs/mesa; python3 -B "$src/agx3walk.py" "$mesa" "$private/libagx3walk.so"
    export LD_LIBRARY_PATH="$private" ISIM_RUNTIME_ROOT=~/isim-native/rt
    export ISIM_DARLING_TREE=~/isim-native/dinst/opt ISIM_RUN="$private/run" DPREFIX="$private/dprefix"
-   python3 -B "$src/oncc.py" serve "$private/oncc.sock" --chip "$chip" --toolchain ~/.local/share/omarchy-apple-dev/metal/current \
+   python3 -B "$src/oncc.py" serve "$private/oncc.sock" --toolchain ~/.local/share/omarchy-apple-dev/metal/current \
        --mesa "$mesa" --darling "$PWD/tools/native/darling-holder.sh" --cache user --jobs 4
    ```
    `--cache user` keeps what it compiles in `~/.cache/isim/native/<runtime build>`, for every phone of yours. After an
@@ -303,18 +310,26 @@ the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, 
    ```ini
    [Unit]
    Description=isim: the native Metal compiler server
+   StartLimitIntervalSec=120
+   StartLimitBurst=20
 
    [Service]
+   Restart=on-failure
+   RestartSec=2
    UMask=0077
    Environment=LD_LIBRARY_PATH=%h/isim-native/agx ISIM_RUNTIME_ROOT=%h/isim-native/rt
    Environment=ISIM_DARLING_TREE=%h/isim-native/dinst/opt ISIM_RUN=%h/isim-native/agx/run DPREFIX=%h/isim-native/agx/dprefix
-   ExecStart=/usr/bin/python3 -B /abs/isim/tests/metal/native/oncc.py serve %h/isim-native/agx/oncc.sock --chip g15s \
+   ExecStart=/usr/bin/python3 -B /abs/isim/tests/metal/native/oncc.py serve %h/isim-native/agx/oncc.sock \
        --toolchain %h/.local/share/omarchy-apple-dev/metal/current --mesa /abs/mesa \
        --darling /abs/isim/tools/native/darling-holder.sh --cache user --jobs 4
 
    [Install]
    WantedBy=default.target
    ```
+
+   Its messages, the `ready` line too, are in `journalctl --user -fu isim-oncc`. The restarts help if the server starts
+   before the GPU's driver is ready, or before your login has access to the GPU. On a chip that is not supported they end
+   after 20 tries, and the messages name the chip.
 6. **Boot with it.** Its settings are the lines of `~/isim-native/native.env` (`$ISIM_WORK/native.env`), which `build.sh` and
    `isim` read on every start, from a shell or at login. `/abs/mesa` is the Mesa tree of step 2:
 
@@ -337,6 +352,29 @@ the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, 
 mtlvk's log then says `native AGX only, translation disabled`, and `direct AGX ...` for each pipeline. `NATIVE REFUSAL` names
 what it could not run. To go back, move `native.env` away (and unset every `ISIM_AGX_*` variable and `ISIM_MTLVK_BIN`): the default
 build refuses to start with them set. Boot once by hand after that, or the next login prewarm reports them as missing.
+
+### Updating from v13
+
+Darling, the iOS runtime and your phone stay as they are. In the isim checkout:
+
+```sh
+tools/native/build.sh shutdown
+git fetch origin tag isim-native-14-pre1 && git checkout isim-native-14-pre1
+git submodule update external/metal2vulkan      # `build.sh fetch` would leave the old one there
+tools/native/build.sh mtlvk launcher
+```
+
+For the native build, also in the Mesa tree:
+
+```sh
+git fetch origin tag isim-native-14-pre1 && git checkout isim-native-14-pre1 && ninja -C build
+```
+
+Then build mtlvk as in step 3, and the instruction decoder as in step 5 (the line with `agx3walk.py`): the server doesn't
+take one made from other sources. If you made `isim-oncc.service`, you can take `--chip` and the chip's name out of it,
+because the server now finds the chip itself. Restart the server (`systemctl --user restart isim-oncc`, or start it again
+as in step 5), then start the phone (`tools/native/isim boot`). The server compiles the shaders it knows again, in the
+background.
 
 ### mtlvk startup and caches
 
@@ -539,7 +577,7 @@ Clone with git. GitHub's source archives leave out the submodules, so they can't
 `--recurse-submodules`: the `fetch` step gets Darling and metal2vulkan, without the nested parts that the build never uses.
 
 ```sh
-git clone --branch isim-native-13-pre1 https://github.com/aurora-silicon/isim.git && cd isim
+git clone --branch isim-native-14-pre1 https://github.com/aurora-silicon/isim.git && cd isim
 ISIM_METAL=all tools/native/build.sh       # fetch darling install holder mtlvk launcher runtime device
 tools/native/build.sh boot home            # boot in the background, wait for Home
 sleep 20                                   # until all icons are drawn
@@ -570,9 +608,10 @@ To boot and measure an already built setup, use `tools/native/run.sh [--shims] [
 and `home`, takes screenshots at home+SECONDS (default 0 3 10), then runs `measure` and `shutdown`. The log and
 screenshots go to `$ISIM_WORK/runs/<timestamp>/`.
 
-mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, SpringBoard and what they need), `sbp`
-(sb + PosterBoard), and `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch). A
-comma-separated list of labels also works.
+mkdev job sets: `tiny`, `min` (base daemons), `slim`, `sb` (min + backboardd, SpringBoard and what they need), `sbp` (sb +
+PosterBoard), `dev` (sbp + installcoordinationd + isim's openurl host job for app install and launch) and `lean`, the
+default (dev without PosterBoard: SpringBoard shows a saved picture of the wallpaper). A comma-separated list of labels also
+works.
 
 ### The isim command
 
@@ -593,7 +632,7 @@ x86sim device (`<data>/var/device-a64-<name>`) works too, through its x86sim CLI
 | `isim stop [--kill]` | parks the device: frozen at Home with its memory reclaimed (build.sh suspend, `ISIM_RECLAIM=all`), so the next `isim boot` thaws it in milliseconds (docs/native/RESUME.md "Park and prewarm"). `--kill`, `ISIM_PARK_ON_STOP=0` or a boot outside a systemd slice: build.sh shutdown |
 | `isim prewarm [--apps BUNDLEID,...] [--at-login\|--no-login]` | boots the device, launches the apps (default: the last four `isim launch` started) in the background (suspended), and parks it once it is quiet (under 10 % of a core over 3 s); `--at-login` installs a systemd user unit that does it at every login (and starts it now when nothing runs), so the first `isim boot` after a host boot is a thaw too; the first `isim boot` from a terminal installs it by itself (`ISIM_AT_LOGIN=0`: not). A device asked for meanwhile stays up |
 | `isim status [--cpu]` | up, booting, suspended or down; the container's processes (everything in darlingserver's mount namespace), PSS and CPU (`--cpu`: a 1 s sample), mtlvk, the last frame, boot times |
-| `isim doctor [--fix] [--du]` | the Darling install, holder, user namespaces, runtime, goldens, device, guest shims, Vulkan ICDs and devices (Honeykrisp), render nodes, mtlvk, isim-view, Wayland, audio, free disk, systemd user manager and app toolchain. Audio must be 0 % and muted on every sink; `--fix` mutes, and nothing in isim ever unmutes |
+| `isim doctor [--fix] [--du]` | the Darling install, holder, user namespaces, runtime, goldens, device, guest shims, Vulkan ICDs and devices (the Mac's own GPU, not a software driver), whether the native build supports this GPU and its firmware, render nodes, mtlvk, isim-view, Wayland, audio, free disk, systemd user manager and app toolchain. `audio` fails unless every output is at 0 % and muted. That's a rule of our test lab, you can ignore it. `--fix` mutes your outputs, and nothing in isim unmutes them |
 
 The no-op paths are plain bash, with no python and no systemctl. `tools/native/test-isim.sh` runs every command
 against a stand-in Darling (fakesim.py as the device, with its openurl queue) through the real build.sh, holder and

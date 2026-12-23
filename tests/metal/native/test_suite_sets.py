@@ -17,7 +17,8 @@ import case  # noqa: E402
 
 LINE = "native AGX dispatch refused: "
 # What a refusal's line starts with.
-LINES = LINE, "dispatchThreadsPerTile: ", "unsupported mesh ", "mesh outputs that are not imported: "
+LINES = (LINE, "dispatchThreadsPerTile: ", "unsupported mesh ", "mesh outputs that are not imported: ",
+         "a draw under vertex amplification ", "a stage-in region set on the CPU, ")
 
 
 def built(at):
@@ -52,7 +53,11 @@ class SetTests(unittest.TestCase):
         refused = [name for name, _, line in rows if line]
         self.assertEqual(refused, ["tile_refused_depth_barrier", "tile_refused_depth_draw", "tile_refused_stencil_barrier",
                                    "tile_refused_stencil_draw", "rt_box_nonopaque", "mesh_refused_primitives", "mesh_refused_point",
-                                   "mesh_refused_point_size", "mesh_refused_clip_distance", "mesh_refused_viewport", "mesh_refused_layer"])
+                                   "mesh_refused_point_size", "mesh_refused_clip_distance", "mesh_refused_viewport", "mesh_refused_layer",
+                                   "icb_refused_region",
+                                   "amplify_refused_vertex_count", "amplify_refused_fragment_count", "amplify_refused_patch_id",
+                                   "amplify_refused_mesh_id", "amplify_refused_mesh_count",
+                                   "amplify_refused_mesh_fragment_id", "amplify_refused_mesh_fragment_count"])
 
     def test_the_sets_are_what_their_files_pin(self):
         for name, rows in (("default", self.default), ("extended", self.extended)):

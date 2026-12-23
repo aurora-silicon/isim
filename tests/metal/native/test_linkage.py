@@ -14,7 +14,7 @@ def table(fields):
 
 
 def interface(slots, point=False, w=False, *, clip=0, layer=0, viewport=0, size=None,
-              coord=False, primitive=False):
+              coord=False, primitive=False, weights=()):
     """Supply user varyings in argument order as (unpacked slot, width, mode[, half]).
 
     Records carry Apple's unpacked and packed locations in 16-bit units, the
@@ -42,6 +42,9 @@ def interface(slots, point=False, w=False, *, clip=0, layer=0, viewport=0, size=
     if primitive:
         cf.append({0: 7, 2: 1, 3: base})
         base += 1
+    for kind in weights:
+        cf.append({0: 8, 1: kind, 2: 2, 3: base})
+        base += 2
     for i, (_, width, _, _) in enumerate(slots):
         cf.append({0: 1, 1: i, 2: width, 3: base})
         base += width
@@ -248,6 +251,25 @@ class LinkageTests(unittest.TestCase):
         self.assertIn(".cf_base = 1, .count = 1, .slot = VARYING_SLOT_VAR0 + 0, .smooth = 0", fs)
         vs, fs, cf, arch = interface([], primitive=True)
         cf[2][0][2] = 2
+        with self.assertRaisesRegex(ValueError, "unsupported coefficient binding"):
+            self.link((vs, fs, cf, arch))
+
+    def test_barycentric_weights(self):
+        # Apple reads the weights over w without 1/W where nothing else needs 1/W.
+        self.assertEqual(self.blob(interface([], weights=[0])), bytes([2, 0, 4, 2, 0, 0, 1, 0xf4, 1]))
+        self.assertEqual(self.blob(interface([], weights=[1])), bytes([2, 0, 4, 2, 0, 0, 1, 0xf5, 9]))
+        every = interface([(0, 3, 0)], w=True, primitive=True, weights=[0, 1])
+        self.assertEqual(self.blob(every), bytes([2, 0, 7, 9, 1, 0, 5, 0xf0, 0, 0xf3, 4, 0xf4, 1, 0xf5, 9, 0, 2]))
+        _, fs, _ = self.link(every)
+        self.assertIn(".reads_barycentrics = 1", fs)
+        self.assertIn(".cf_base = 2, .count = 2, .slot = AGX_BARYCENTRIC_PERSP_SLOT, .smooth = true, .perspective = 1", fs)
+        self.assertIn(".cf_base = 4, .count = 2, .slot = AGX_BARYCENTRIC_LINEAR_SLOT, .smooth = true, .perspective = 0", fs)
+        self.assertIn(".reads_barycentrics = 0", self.link(interface([(0, 3, 0)], w=True))[1])
+        for weights in ([0, 0], [2]):
+            with self.subTest(weights=weights), self.assertRaisesRegex(ValueError, "unsupported coefficient binding"):
+                self.link(interface([], weights=weights))
+        vs, fs, cf, arch = interface([], weights=[0])
+        cf[2][0][2] = cf[0] = 3
         with self.assertRaisesRegex(ValueError, "unsupported coefficient binding"):
             self.link((vs, fs, cf, arch))
 

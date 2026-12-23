@@ -25,6 +25,7 @@ class Login(unittest.TestCase):
         isim = (HERE / "isim").read_text().replace("native_answers 120", "native_answers 2")
         self.write(self.tools / "isim", isim)
         shutil.copy(HERE / "native-env.sh", self.tools)
+        shutil.copy(HERE / "cores.sh", self.tools)
         real = (HERE / "build.sh").read_text()
         head = real[real.index("X=$(cd"):real.index("\nt0=$(date")] + "\n" + re.search(r'^die\(\).*\n\. .*\nnative_env$', real, re.M)[0]
         self.write(self.tools / "build.sh", BUILD.replace("{head}", head))

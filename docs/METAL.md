@@ -452,9 +452,10 @@ profile:
   from Vulkan's queries of the device (`linux/mtlvk/src/offers.rs`: format features, sample counts, device features) and
   HELLO ends with that word, `VKMTL_OFFERS_*`. metalhostd's device answers by it and hands it to libsimshim in the carry
   handshake, and a row of `simshim_features.h` that names an offer answers YES only where the GPU has it. No chip or
-  driver name decides: llvmpipe, which has no `VK_KHR_fragment_shader_barycentric`, answers NO to that one alone, and so
-  does a build for native AGX: its import refuses the coefficient Apple's compiler reads the coordinates from. Which
-  of the six an app is told is in the table's rows; the coverage app's `answers/` tests use each one, pixel for pixel.
+  driver name decides: llvmpipe, which has no `VK_KHR_fragment_shader_barycentric`, answers NO to that one alone. A
+  build for native AGX answers it by the driver's accept text instead: YES with form `BC`, which binds the coefficients
+  Apple's compiler reads the coordinates from. Which of the six an app is told is in the table's rows; the coverage app's
+  `answers/` tests use each one, pixel for pixel.
   An mtlvk built with `--features offers-test` (a device session's kit, never a shipping build: test_rt_switch.py) leaves
   out the ones `MTLVK_TEST_OFFERS_OFF` names, apart by commas: `bc`, `float32-filter`, `barycentric`, `query-lod`,
   `pull-model`, `msaa32`.
@@ -748,12 +749,17 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   in x86Sim with this runtime).
 - Mesh pipelines from simulator clients: libsimshim carries them and the encoder's object and mesh calls
   (tests/metal/native/mesh_tess.md, "The simulator client"); what it cannot carry fails the command buffer by name. A mesh
-  pipeline mtlvk refuses is nil with the reason. On native AGX Apple's compiler sees it only at its first draw: what is
-  refused there fails the command buffer, and the app gets no NSError from the pipeline.
+  pipeline mtlvk refuses is nil with the reason, on native AGX too: there it is compiled and imported once when it is
+  made, so what Apple's compiler, our import of its code or the driver refuses is its NSError. What the driver knows
+  without the compiler comes first: an object function where the kernel's driver has no task mesh storage, and a stated
+  `payloadMemoryLength` past the device's limit. A draw still fails its command buffer for threadgroups larger than the
+  functions were compiled for. A mesh pipeline for more than two views (`maxVertexAmplificationCount`) is refused when it
+  is made.
 - Vertex amplification: the simulator's device answers NO to `supportsVertexAmplificationCount:2`, as Apple's does; Metal
   ends an app that makes a pipeline for 2 views, and Apple's client never passes an encoder's count on. libsimshim carries
-  it (`VKMTL_CARRY_AMPLIFY`): 2 views on an ordinary pipeline draw 2, and more fail the command buffer by name. A mesh or
-  patch draw for 2 views fails it too, and so does one in a pass with a rasterization rate map.
+  it (`VKMTL_CARRY_AMPLIFY`): 2 views draw 2, with a mesh or patch draw too, and more fail the command buffer by name. So
+  does a draw for 2 with a function that reads `[[amplification_count]]`, or `[[amplification_id]]` anywhere but in an
+  ordinary draw's vertex function.
 - A texture around another process's surface (`newSharedTextureWithHandle:`) takes the format of the surface's pixels, and
   a format metalhostd does not know is refused by name. Untested: the simulator's device does not have the method, so no
   app reaches it.
@@ -813,7 +819,7 @@ Places where a call succeeds, or answers, without the effect or the value a devi
 | 3 | `allocatedSize` of buffers, textures and heaps and the device's `currentAllocatedSize` were 0 | Fixed for user apps: `simshim_sizes.c` |
 | 4 | A refused render or compute pipeline was a state whose draws and dispatches did nothing (translation build) | Fixed: nil with the reason; a refused draw fails its command buffer with the reason, as on native AGX. An app that draws or dispatches with nil all the same fails that command buffer; it no longer ends metalhostd, and Metal for every app (`vk_segments`, vkmtl.m) |
 | 5 | A sampler's `reductionMode` and `lodBias` were dropped | Fixed where the GPU has them ("Sampler LOD bias and reduction") |
-| 6 | A refused mesh pipeline quit mtlvk on native AGX, and was a state whose draws failed the command buffer on the translation build | Fixed: nil with the reason. On native AGX a refusal by Apple's compiler comes at the first draw, which fails its command buffer |
+| 6 | A refused mesh pipeline quit mtlvk on native AGX, and was a state whose draws failed the command buffer on the translation build | Fixed: nil with the reason |
 | 7 | A shared event from a port metalhostd does not know was a new event nobody signals | Fixed: nil, logged |
 | 8 | A wait for an event with a timeout never timed out | Fixed: the command buffer ends with `MTLCommandBufferErrorTimeout` |
 | 9 | Vertex amplification past 2 views dropped the rest | Fixed: the command buffer fails by name |
@@ -826,7 +832,7 @@ Places where a call succeeds, or answers, without the effect or the value a devi
 | 16 | A Metal 4 command allocator's `allocatedSize` is 0 | **Open**, logged |
 | 17 | Viewports and scissor rectangles past 16 are dropped | **Open** (16 is Metal's limit, which its validation holds an app to) |
 | 18 | A render encoder's `tileWidth` and `tileHeight` are 0, and so is a tile pipeline's `maxTotalThreadsPerThreadgroup` | Fixed for the encoders of Metal 3 and Metal 4: the descriptor's size, or 32x32 where a pixel holds at most 32 bytes and 16x16 above that, and the pass has that tile (tests/metal/native/tile_client.md; coverage: unbound/tile_nil_after_one, render/tile_size). `maxTotalThreadsPerThreadgroup` is **open** |
-| 19 | On native AGX, a pipeline that Apple's compiler or our import of its code refuses | **Open**, refused by name, as nil or at the first draw. Known: a kernel with two or more linked functions that never calls through its table, more than three tables in a kernel, a table beside textures in a fragment (tests/metal/native/function_tables.md), a fragment that Apple's compiler makes for two runs (a long one that discards or writes a sample mask) with an instruction the driver's join does not know, and a mesh pipeline without a colour output: with no fragment function it is refused when it is made, with one that writes no colour at its first draw, where the message names the pipeline and the driver's mesh import but not the reason. Fixed, and not yet run on an M5: render/fragment_function_table, render/fragment_add_binary_functions, compute/stitched_library, mtl4/independent_binary_function, which needs a driver that accepts `CP`, and mesh pipelines whose object threadgroup has one or two threads (mtlprobe's `feat_mesh` and `probe_ms`), which need a driver that accepts `OT1` |
+| 19 | On native AGX, a pipeline that Apple's compiler or our import of its code refuses | **Open**, refused by name, as nil or at the first draw. Known: a kernel with two or more linked functions that never calls through its table, more than three tables in a kernel, a table beside textures in a fragment (tests/metal/native/function_tables.md), a fragment that Apple's compiler makes for two runs (a long one that discards or writes a sample mask) with an instruction the driver's join does not know, and a mesh pipeline without a colour output, refused when it is made; with a fragment function that writes no colour the message names the pipeline and the driver's mesh import but not the reason. Fixed, and not yet run on an M5: render/fragment_function_table, render/fragment_add_binary_functions, compute/stitched_library, mtl4/independent_binary_function, which needs a driver that accepts `CP`, and mesh pipelines whose object threadgroup has one or two threads (mtlprobe's `feat_mesh` and `probe_ms`), which need a driver that accepts `OT1` |
 
 Without an effect by design, and right as they are: fences (mtlvk orders by what commands touch),
 `optimizeContentsFor...` and `synchronizeResource:` (one memory), debug groups, and the stages of `useResource:` and

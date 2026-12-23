@@ -28,7 +28,9 @@ The reply is an AGX1 render reply (dynamic.py ISR1 recipe for the mesh and fragm
 the linkage blob) whose driver blob carries a MSH1 trailer after the linkage, for
 isim_import_mesh (hk_isim_mesh.h), or a MSH2 trailer for a program with [[primitive_culled]]
 (trailer()). An object pipeline's driver blob ends with an OBJ1 section
-(object_section()): the object stage's own ISR1 recipe and program, for isim_import_object_mesh.
+(object_section()): the object stage's own ISR1 recipe and program, for isim_import_object_mesh. Behind it are the
+places of the offsets of its threadgroup memory arguments, whose lengths only a draw's encoder knows
+(OBJECT_MEMORY_MAGIC).
 Its buffers take slot table 2 (the runtime's object table).
 """
 from hashlib import sha256
@@ -51,6 +53,11 @@ OBJECT_LIMITS = re.compile(r"object threads (\d+) payload (\d+) grid (\d+)")
 # then the object function's library.
 LIBRARIES = b"MOL1"
 OBJECT_MAGIC = b"OBJ1"
+# Behind the OBJ1 section of an object function with [[threadgroup(n)]] arguments: for each, in order, u32 n and the u32
+# distance from the section's end back to the four bytes of its offset in the recipe, zero here; then their u32 count and
+# this. The runtime cuts it off, and makes a stage for the encoder's lengths: it writes each offset, behind the function's
+# own memory, and the sum into the section's threadgroup bytes (render/agx/mesh.rs object_memory()).
+OBJECT_MEMORY_MAGIC = b"OBJM"
 # The object row's link blob: version 2 with no varyings (hk_isim_mesh.h isim_object_link).
 OBJECT_LINK = bytes([2, 0, 4, 0, 0])
 # Object LD table 8: 0 and 1 (always 8), 2 payload bytes (absent: none), 3 the payload's alignment, 4 the pipeline's
@@ -67,17 +74,16 @@ FEW_THREADS_FORM = "OT1"
 # Metal's most payload bytes and object threads. The task mesh storage backs that payload (hk_m5_task_payload_limit).
 MAX_PAYLOAD_B = 16384
 MAX_OBJECT_THREADS = 1024
-# Gen1 runs Borealis' own task stages in software, which Apple's object program cannot join. On OBJECT_CHIPS
-# the program runs as the render's hardware object stage instead, as on G17S (hk_cmd_draw.c
-# hk_draw_mesh_gen1_object): the gen1 chips whose object mesh state is measured, G15S by HV trace on our
-# J516s, for a driver that takes OBJECT_FORM (isim_recipe_accept). Its payload slot, the child-grid record and
-# the payload, fits GEN1_OBJECT_SLOT_B, the one slot size measured there
-# (AGX_VDM_G15S_OBJECT_MAX_PAYLOAD_BYTES). Other gen1 chips refuse objects by name until a capture or a hardware
-# row of their own shows that state (mesh_tess.md).
+# Gen1 runs Borealis' own task stages in software, which Apple's object program cannot join. There the program
+# runs as the render's hardware object stage instead, as on G17S (hk_cmd_draw.c hk_draw_mesh_gen1_object), for a
+# driver that takes OBJECT_FORM (isim_recipe_accept). Whether the kernel binds the storage behind it is the
+# driver's to check, which refuses the import by name otherwise. The payload slot, the child-grid record and the
+# payload, fits GEN1_OBJECT_SLOT_B, the one slot size measured (AGX_VDM_GEN1_OBJECT_MAX_PAYLOAD_BYTES; an M3 Pro).
 OBJECT_FORM = "OBJ1"
-OBJECT_CHIPS = frozenset({"g15s"})
 GEN1_OBJECT_SLOT_B = 1024
 LOCAL_ARGUMENT_OFFSET = 43
+# ISIM_LOAD_LITERAL: a recipe's load of the bytes behind it.
+LITERAL = 255
 MESH_OBJECT = 35
 # Pointer slots of the dense texture and sampler tables (recipes.stage, hk_isim_ranges.h).
 TEXTURE_TABLE, SAMPLER_TABLE = 49, 53
@@ -455,6 +461,8 @@ def _named(entries):
 
 
 PRIMITIVE_ID = 0xFF
+# The slots of the rasterizer's barycentric weights (linkage.BARY and BARY_LINEAR), and the specs that go with them.
+WEIGHTS = {(8, 0, 2): (0xFE, 1), (8, 1, 2): (0xFD, 9)}
 
 
 def mesh_varyings(outputs, inputs, ordinals, cf, words):
@@ -493,7 +501,7 @@ def mesh_varyings(outputs, inputs, ordinals, cf, words):
     flags = 0
     count = 0
     entries = bytearray()
-    widths = {}
+    widths, weights = {}, set()
     has_w = False
     for kind, index, width, base in sorted(coefficients(cf), key=lambda item: item[3]):
         if not 1 <= width <= 4 or base != count:
@@ -507,6 +515,9 @@ def mesh_varyings(outputs, inputs, ordinals, cf, words):
         elif (kind, index, width) == (7, 0, 1) and PRIMITIVE_ID not in widths:
             widths[PRIMITIVE_ID] = 1
             entries.extend((PRIMITIVE_ID, 4))
+        elif (kind, index, width) in WEIGHTS and (kind, index) not in weights:
+            weights.add((kind, index))
+            entries.extend(WEIGHTS[kind, index, width])
         elif kind == 1 and index < len(ordinals) and ordinals[index] < len(inputs):
             e = inputs[ordinals[index]]
             if e[2] == 3 or e in widths:
@@ -610,17 +621,13 @@ def libraries(capture, pipeline):
 
 def check_object(chip, forms, threads=MAX_OBJECT_THREADS):
     """Refuse, by name, an object function the requesting driver would not import: with a maximum of fewer ``threads``
-    than GRID_LANES for a driver without FEW_THREADS_FORM, on a gen1 chip off
-    OBJECT_CHIPS, and on one of them for a driver without OBJECT_FORM (hk_isim_mesh.h
-    isim_import_object_mesh)."""
+    than GRID_LANES for a driver without FEW_THREADS_FORM, and on a gen1 chip for a driver
+    without OBJECT_FORM (hk_isim_mesh.h isim_import_object_mesh)."""
     if threads < GRID_LANES and FEW_THREADS_FORM not in forms:
         raise ValueError(f"object threadgroups of fewer than {GRID_LANES} threads need a driver that takes "
                          f"{FEW_THREADS_FORM} (mesh_tess.md)")
     if chip == "g17s":
         return
-    if chip not in OBJECT_CHIPS:
-        raise ValueError("object functions import on G17S and G15S only: this chip runs task stages in software, "
-                         "and its hardware object stage's mesh state is unmeasured (mesh_tess.md)")
     if OBJECT_FORM not in forms:
         raise ValueError(f"object functions on this chip need a driver that takes {OBJECT_FORM} "
                          "(its hardware object stage, mesh_tess.md)")
@@ -634,8 +641,7 @@ def object_slot(chip, payload):
         raise ValueError(f"object payload of {payload} bytes past Metal's {MAX_PAYLOAD_B}")
     slot = GRID_RECORD_B + (payload + 3 & ~3)
     if chip != "g17s" and slot > GEN1_OBJECT_SLOT_B:
-        raise ValueError(f"object payload slot of {slot} bytes past the {GEN1_OBJECT_SLOT_B} measured on this "
-                         "chip (mesh_tess.md)")
+        raise ValueError(f"object payload slot of {slot} bytes past the {GEN1_OBJECT_SLOT_B} measured (mesh_tess.md)")
     return slot
 
 
@@ -751,16 +757,36 @@ def compile_mesh(chip, capture, out, mesa):
     return pipeline, row
 
 
+def object_memory(section, arguments):
+    """What stands behind the OBJ1 ``section`` of an object function whose threadgroup ``arguments`` are (index, uniform
+    half) pairs: nothing without one, else where the recipe loads each one's offset (OBJECT_MEMORY_MAGIC)."""
+    if not arguments:
+        return b""
+    out = b""
+    for index, start in arguments:
+        load = struct.pack("<HHBI", start, 2, LITERAL, 0) + bytes(4)
+        if section.count(load) != 1:
+            raise ValueError(f"object threadgroup argument {index}: no single load of its offset in the recipe")
+        out += struct.pack("<2I", index, len(section) - section.index(load) - len(load) + 4)
+    return out + struct.pack("<I", len(arguments)) + OBJECT_MEMORY_MAGIC
+
+
 def object_section(out, chip, info, first, mesa, pipeline):
     """(OBJ1 section, buffer slots) of an object stage whose buffers start at binding ``first``.
 
     The section is the object stage's own vertex-only ISR1 recipe framed as a driver blob (chip,
     u32 bytes, recipe, OBJECT_LINK), its program image, then OBJECT_MAGIC and u32 payload bytes
     (the child-grid record and the payload), object threads, threadgroup bytes, recipe bytes and
-    image bytes."""
+    image bytes; object_memory() follows them."""
     from dynamic import encode
     from linkage import launch
     from recipes import stage as recipe_stage
+    # The recipe loads the offset of a threadgroup argument as a literal zero, which the runtime writes.
+    ranges = info["bindings"]["ranges"]
+    arguments = [(r["threadgroup_offset"], r["start_halfs"]) for r in ranges if "threadgroup_offset" in r]
+    plain = [dict(start_halfs=r["start_halfs"], size_halfs=2, literal_hex=bytes(4).hex()) if "threadgroup_offset" in r else r
+             for r in ranges]
+    info = info | {"bindings": info["bindings"] | {"ranges": plain}}
     spec, image, bindings, masks, _ = recipe_stage(out, chip, "object", info, first, 0, {}, mesa, pipeline)
     if masks != (0, 0):
         raise ValueError("object textures and samplers are not imported yet")
@@ -773,7 +799,7 @@ def object_section(out, chip, info, first, mesa, pipeline):
     words = (object_slot(chip, layout["payload"]), layout["threads"], layout["shared"], len(abi), len(image))
     section = (chip.encode("ascii") + struct.pack("<I", len(abi)) + abi + OBJECT_LINK + image
                + OBJECT_MAGIC + struct.pack(f"<{len(words)}I", *words))
-    return section, bindings
+    return section + object_memory(section, arguments), bindings
 
 
 def core_colours(pipeline, layout):
@@ -790,7 +816,7 @@ def core_colours(pipeline, layout):
 def reply(chip, capture, mesa, digest):
     """The AGX1 reply to a mesh request (worker.py)."""
     import tempfile
-    from dynamic import TILES, accepted
+    from dynamic import TILES, accepted, check_barycentric
     from recipes import pixel_state, recipe, stage as recipe_stage
     from tiles import imageblock_struct
     accept = accepted(capture / "1.accept")
@@ -803,6 +829,8 @@ def reply(chip, capture, mesa, digest):
             raise ValueError(f"mesh primitive_culled needs a driver that takes {CULL_FORM} "
                              "(its cull state)")
         sizes, link, address = mesh_linkage(out, chip, info)
+        if {0xFE, 0xFD} & set(link[5::2]):
+            check_barycentric(accept)
         threads = _value(Table(metadata["GPU_LD_MD"]).table(0), 31) or 1024
         if imageblock_struct(out, chip, pipeline, False, accept) != (0, 0):
             raise ValueError("an explicit imageblock in the fragment function of a mesh pipeline is not imported "

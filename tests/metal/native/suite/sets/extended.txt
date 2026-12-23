@@ -1,3 +1,12 @@
+amplify_library_id unrun
+amplify_library_unused unrun
+amplify_refused_fragment_count unrun
+amplify_refused_mesh_count unrun
+amplify_refused_mesh_fragment_count unrun
+amplify_refused_mesh_fragment_id unrun
+amplify_refused_mesh_id unrun
+amplify_refused_patch_id unrun
+amplify_refused_vertex_count unrun
 app_backdrop_bgra8unorm unrun
 app_backdrop_no_state unrun
 app_backdrop_r8unorm unrun
@@ -40,6 +49,21 @@ app_shadow_r16float_msaa_4x unrun
 app_stencil_state_alone unrun
 app_vertex_textures unrun
 app_views unrun
+barycentric_alone unrun
+barycentric_linear unrun
+barycentric_mesh unrun
+barycentric_mesh_linear unrun
+barycentric_mesh_varying unrun
+barycentric_past unrun
+barycentric_past_depth unrun
+barycentric_past_linear unrun
+barycentric_past_mesh unrun
+barycentric_past_mesh_varying unrun
+barycentric_past_varying unrun
+barycentric_position unrun
+barycentric_position_linear unrun
+barycentric_samples unrun
+barycentric_varying unrun
 ftab_called unrun
 ftab_constant_index unrun
 ftab_constant_six unrun
@@ -55,6 +79,12 @@ ftab_stitched unrun
 ftab_stitched_many unrun
 ftab_tables unrun
 ftab_tables_folded unrun
+icb_mixed_compute unrun
+icb_mixed_copy unrun
+icb_mixed_later unrun
+icb_mixed_render unrun
+icb_refused_region unrun
+icb_render_barrier unrun
 mesh_a2c unrun
 mesh_blend unrun
 mesh_depth unrun
@@ -68,6 +98,11 @@ mesh_object_counts_payload unrun
 mesh_object_grid unrun
 mesh_object_grid_1 unrun
 mesh_object_grid_2 unrun
+mesh_object_memory_largest unrun
+mesh_object_memory_one unrun
+mesh_object_memory_own unrun
+mesh_object_memory_resized unrun
+mesh_object_memory_two unrun
 mesh_object_payload unrun
 mesh_object_payload_1 unrun
 mesh_object_payload_2 unrun
@@ -79,6 +114,7 @@ mesh_only_culled unrun
 mesh_only_rects unrun
 mesh_only_triangle unrun
 mesh_only_unread unrun
+mesh_rate_map unrun
 mesh_refused_clip_distance unrun
 mesh_refused_layer unrun
 mesh_refused_point unrun
@@ -95,6 +131,7 @@ mesh_targets_srgb_0 unrun
 mesh_targets_uint_0 unrun
 mesh_targets_uint_1 unrun
 mesh_targets_unorm_0 unrun
+mesh_two_views unrun
 queue_barrier_dispatches
 queue_barrier_encoders
 rt_box_geometry_offsets

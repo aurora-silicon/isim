@@ -115,9 +115,8 @@ def imageblock_struct(directory, chip, pipeline, tile, accept):
     if not path.is_file() or b"air.imageblock_data_size" not in path.read_bytes():
         return 0, 0
     targets = pipeline["color_attachments"]
-    supported = chip == "g15s" or tile_strip(chip, accept)
-    if not supported or IMAGEBLOCK not in accept[1]:
-        raise ValueError("explicit imageblock requires G15S or TQ3 on G17S and ISR2 record 15")
+    if not (chip == "g15s" or tile_strip(chip, accept)) or IMAGEBLOCK not in accept[1]:
+        raise ValueError("explicit imageblock requires G15S or a driver with TQ3, and ISR2 record 15")
     if pipeline["raster_sample_count"] != 1:
         raise ValueError(f"explicit imageblock with rasterSampleCount {pipeline['raster_sample_count']}")
     if all(t["pixel_format"] == "Invalid" for t in targets):
@@ -288,6 +287,10 @@ def relocate_tiles(chip, code, pipeline, mesa):
 # then its shading half, and frees what each waited for, so one plain final PIXREL ends both. Borealis runs the halves
 # as one program and adds the colour classes its waits name to that release (hk_isim_halves.h). With all three pairs
 # the waits name only pair 0 after the rewrite, so the release gets every colour class here.
+#
+# A fragment that runs once per sample may be a loop over the samples (applegpu-nt 27.3: three colours of different
+# formats at 4x): it waits for every colour class before the loop and ends with one plain final PIXREL after it, which
+# frees what it waited for. With all three pairs the release gets every colour class here too, for the same reason.
 PIXEL_OPS = ("pixwait", "pixrel")
 SPLIT_OPS = ("rld", "cndst", "cndef", "cndend")
 HALF_REGISTER = 42  # of RLD's special register file (7)
@@ -421,6 +424,22 @@ def hoist_colour_waits(ops, waits, other=None):
         ops[first][4][14] |= colour
 
 
+def held_to_the_end(ops, tiles):
+    """Whether a fragment waits for all its colours once, ahead of every access and loop, and leaves them to its end.
+
+    Its one PIXREL names no colour class then: it frees each that the fragment waited for."""
+    waits = [op for op in ops if op[2] == "pixwait" and op[4][14] & COLOUR_CLASSES]
+    releases = [op for op in ops if op[2] == "pixrel"]
+    if len(waits) != 1 or len(releases) != 1 or releases[0][4][14] & COLOUR_CLASSES or \
+            waits[0][4][14] & COLOUR_CLASSES != COLOUR_CLASSES:
+        return False
+    # No access or branch before the wait, no call, and no branch back to the wait.
+    start = waits[0][0]
+    return all(pc > start for pc in tiles) and \
+        all(op[0] > start and op[2] != "bl" and op[3] == 10 and not op[4][11] and branch_target(op) > start
+            for op in ops if op[2] in BRANCHES)
+
+
 def order_on_pair_zero(ops, tiles):
     """All three pairs owned: every colour PIXWAIT waits for pair 0 (above)."""
     releases = [op for op in ops if op[2] == "pixrel"]
@@ -484,7 +503,7 @@ def pixel_protocol_rewrite(chip, code, release, mesa, constant=b"", two_runs=Fal
     if (other is not None) != two_runs:
         raise ValueError("fragment made for two runs " + ("without Apple's mark" if other else "only by Apple's mark"))
     if serial:
-        if other:
+        if other or held_to_the_end(ops, tiles):
             next(op for op in ops if op[2] == "pixrel")[4][14] |= COLOUR_CLASSES
         order_on_pair_zero(ops, tiles)
     else:

@@ -37,7 +37,9 @@ enum {
 	XMS_DRAW_INDIRECT,
 	// {u32 length, length bytes of text}: metalhostd fails the command buffer with the text
 	XMS_REFUSE,
-	XMS_LAST = XMS_REFUSE,
+	// {u32 index, u32 length}: the bytes of an object function's threadgroup memory argument
+	XMS_OBJECT_MEMORY,
+	XMS_LAST = XMS_OBJECT_MEMORY,
 	XMS_RESERVED_LAST = 0x584d00ff,
 };
 enum { XMS_STAGE_OBJECT = 2, XMS_STAGE_MESH = 3 };  // the vkmtl wire's VKMTL_MESH_STAGE_*
@@ -51,6 +53,7 @@ struct xms_sampler { uint32_t stage, index, ref, lod; float min, max; };
 struct xms_draw { uint32_t kind, grid[3], object[3], mesh[3]; };
 struct xms_draw_indirect { uint32_t ref, pad; uint64_t offset; uint32_t object[3], mesh[3]; };
 struct xms_refuse { uint32_t length; };
+struct xms_object_memory { uint32_t index, length; };
 
 // in front of the serialized descriptor of a mesh render pipeline
 #define XMS_MESH_RPD_MARKER "x86sim-mesh-rpd"
@@ -103,6 +106,7 @@ static inline int xms_payload_ok(uint32_t type, const uint8_t* p, uint64_t n)
 		if (n < sizeof(struct xms_refuse)) return 0;
 		memcpy(&a, p, 4);
 		return a <= n - sizeof(struct xms_refuse);
+	case XMS_OBJECT_MEMORY: return n >= sizeof(struct xms_object_memory);
 	default: return 0;
 	}
 }

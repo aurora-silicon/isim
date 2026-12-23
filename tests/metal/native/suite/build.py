@@ -31,7 +31,7 @@ EXTENDED = ["tile_edges", "tile_barrier", "tile_local", "tile_kernel", "tile_blo
             "tile_partial", "tile_load", "tile_end", "tile_refused", "rt_box_instances", "rt_box_refused", "textures_etc2",
             "sampler_modes", "visibility", "queue_barrier", "tile_size", "mesh_shapes", "mesh_objects",
             "mesh_refused", "function_tables", "unattached", "app_states", "app_textures",
-            "webgl"]
+            "webgl", "barycentric", "icb_mixed", "amplify_refused", "amplify_library"]
 SETS = {"default": FAMILIES, "extended": EXTENDED}
 # In neither set, only by --family: cases that measure.
 APART = ["tile_measure"]

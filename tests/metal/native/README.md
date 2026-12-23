@@ -311,9 +311,13 @@ refusal, so older clients refuse as before.
 ```sh
 export ISIM_RUNTIME_ROOT="$RT"
 export ISIM_DARLING_TREE="$ISIM_WORK/dinst/opt" ISIM_RUN="$private/run" DPREFIX="$private/dprefix"
-python3 -B "$src/oncc.py" serve "$private/oncc.sock" --chip "$chip" --toolchain "$tc" \
+python3 -B "$src/oncc.py" serve "$private/oncc.sock" --toolchain "$tc" \
     --mesa "$mesa" --darling "$sim/tools/native/darling-holder.sh" --cache "$private/cache" --jobs 4
 ```
+
+The server compiles for the Mac's own GPU, which the kernel driver names
+(`gpuchip.py` prints it), and does not start on a chip the generator does not
+support. To compile for a Mac on another machine, name its chip with `--chip`.
 
 Set `RT` to the installed simulator's RuntimeRoot before starting the
 server. It resolves Shader ML implementations from that runtime and

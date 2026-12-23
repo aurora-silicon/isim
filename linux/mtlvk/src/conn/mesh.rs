@@ -5,16 +5,24 @@
 //! private ICD (`Device::native_mesh_render_pipeline_state`). Borealis bakes the mesh and object
 //! threadgroups into its stages, so a pipeline keeps one runtime state per
 //! `threadsPerObjectThreadgroup` and `threadsPerMeshThreadgroup` pair and each draw binds the one
-//! it names. A plain build makes the translated mesh state once. The compiler request of an
+//! it names; threadgroup memory of an object function's arguments (C_RE_TGMEM with the object
+//! stage) is baked in as well, and a draw with more than the pair's states hold makes another.
+//! A plain build makes the translated mesh state once. The compiler request of an
 //! object pipeline names the object function and its limits after the fragment function, and its
 //! third record holds the mesh library then the object library (tests/metal/native/mesh.py).
 //!
-//! Refused precisely, never drawn approximately: object functions off M5 (the worker refuses
-//! them: those chips have no task mesh storage for render kicks). Off M5 a native grid past one
-//! launch is past Metal's limits too, and draws nothing, direct or indirect, as Metal's.
+//! Refused precisely, never drawn approximately, and when the pipeline is made, where the app gets
+//! the reason in its NSError and not a failed command buffer: object functions where the driver
+//! runs none with this kernel and payloads past its limit, which need no compiler
+//! (`object_refusal`), then whatever Apple's compiler, the worker or the driver's import refuses:
+//! the pipeline is compiled and imported once for threadgroups of one thread
+//! (`Device::check_native_mesh_pipeline`). A draw is refused only for its own threadgroup sizes.
+//! Off M5 a native grid past one launch is past Metal's limits too, and draws nothing, direct or
+//! indirect, as Metal's.
 //! Tessellation commands (81-84) are conn/tess.rs's.
 use super::*;
 use metal2vulkan::pipeline::MeshPipelineDescriptor;
+use metal2vulkan_runtime::NativeObjects;
 
 pub(super) struct MeshPso {
     desc: MeshPipelineDescriptor,
@@ -23,13 +31,15 @@ pub(super) struct MeshPso {
     /// The plain build's translated state, made at MESH_RPS_NEW.
     plain: Option<RenderPipelineState>,
     /// The native states by object (zeros without an object function) and mesh threadgroup size,
-    /// made at their first draw.
-    sizes: RefCell<HashMap<[[u32; 3]; 2], RenderPipelineState>>,
+    /// made at their first draw: one, or more where the object function takes threadgroup memory
+    /// and a draw had more of it than those before.
+    sizes: RefCell<HashMap<[[u32; 3]; 2], Vec<RenderPipelineState>>>,
 }
 
 thread_local! {
     /// The mesh pipeline the render encoder's last C_RE_PIPELINE bound (0: a vertex one), and the
-    /// object and mesh threadgroup sizes of the native state set for it.
+    /// object and mesh threadgroup sizes of the native state set for it, zeros where the next draw
+    /// has to choose one.
     static BOUND: Cell<(u64, [[u32; 3]; 2])> = const { Cell::new((0, [[0; 3]; 2])) };
 }
 
@@ -49,6 +59,25 @@ fn attachment(v: &[u32]) -> Res<ColorAttachmentDescriptor> {
 
 fn three(c: &mut Rd) -> [u32; 3] {
     [c.u32(), c.u32(), c.u32()]
+}
+
+/// Why a pipeline with an object function is refused when it is made; `None` where the driver runs it, and where an
+/// older driver does not say (its import then refuses it at the first draw, as before). `payload` is the descriptor's
+/// payloadMemoryLength, 0 where the app left it to the function.
+#[cfg_attr(not(feature = "native-agx"), allow(dead_code))]
+fn object_refusal(objects: NativeObjects, payload: u32) -> Option<String> {
+    match objects {
+        NativeObjects::NoKernelStorage => Some(
+            "object functions do not run with this kernel: its GPU driver offers no task mesh storage \
+             (DRM_ASAHI_FEATURE_TASK_MESH_STORAGE)"
+                .into(),
+        ),
+        NativeObjects::Unsupported => Some("object functions are not supported on this GPU".into()),
+        NativeObjects::Payload(most) if payload > most => {
+            Some(format!("an object payload of {payload} bytes (payloadMemoryLength): this device takes at most {most}"))
+        }
+        NativeObjects::Payload(_) | NativeObjects::Unstated => None,
+    }
 }
 
 impl State {
@@ -108,6 +137,11 @@ impl State {
             if ff == 0 {
                 return Err(format!("{name}: a mesh pipeline without a fragment function is not imported"));
             }
+            if of != 0 {
+                if let Some(why) = object_refusal(self.device.native_object_functions(), payload) {
+                    return Err(format!("{}/{name}: native mesh state: {why}", fname(of)));
+                }
+            }
             let (ml, mn) = self.func_src.get(&mf).ok_or("missing mesh function")?;
             let (fl, fnm) = self.func_src.get(&ff).ok_or("missing fragment function")?;
             let alpha = if a2c != 0 || a2o != 0 { format!(" a2c {} a2o {}", u32::from(a2c != 0), u32::from(a2o != 0)) } else { String::new() };
@@ -139,10 +173,20 @@ impl State {
         }
         #[cfg(not(feature = "native-agx"))]
         let plain = Some(self.device.new_mesh_render_pipeline_state(&desc, sampler_ids).map_err(|e| format!("new_mesh_render_pipeline_state: {e}"))?);
+        // What the compiler or the driver refuses is this pipeline's error, not its first draw's. A compile that runs
+        // on fails it for now (`compile_runs_on`).
         #[cfg(feature = "native-agx")]
-        let plain = None;
+        let plain = {
+            self.device.check_native_mesh_pipeline(&desc, &request.0).map_err(|e| format!("{name}: native mesh state: {e}"))?;
+            None
+        };
         if self.log || KNOBS.log_passes {
             eprintln!("mtlvk: mesh render pipeline {id:#x} {name}: colors [{}] depth {df} stencil {sf} samples {samples}", formats.join(" "));
+        }
+        // What a draw under two views has to know of the functions (conn/amplify.rs).
+        let uses = [of, mf, ff].iter().fold(amplify::Uses::default(), |u, &f| u.and(self.amp_function(f)));
+        if uses.refused {
+            self.amp.uses.insert(id, uses);
         }
         let pso = MeshPso { desc, request: request.0, name, plain, sizes: RefCell::new(HashMap::new()) };
         self.objs.insert(id, Obj::MeshRps(Box::new(pso)));
@@ -175,20 +219,51 @@ impl State {
         }
         #[cfg(feature = "native-agx")]
         {
+            let memory = enc.object_threadgroup_memory();
             let mut sizes = p.sizes.borrow_mut();
-            if !sizes.contains_key(&key) {
-                let state = self
-                    .device
-                    .native_mesh_render_pipeline_state(&p.desc, &p.request, mesh, key[0], sampler_ids)
-                    .map_err(|e| format!("{}: native mesh state for threads {key:?}: {e}", p.name))?;
-                sizes.insert(key, state);
-            }
-            enc.set_render_pipeline_state(&sizes[&key]).map_err(|e| e.to_string())?;
+            let made = sizes.entry(key).or_default();
+            let at = match made
+                .iter()
+                .position(|state| state.holds_object_threadgroup_memory(memory))
+            {
+                Some(at) => at,
+                None => {
+                    let state = self
+                        .device
+                        .native_mesh_render_pipeline_state(
+                            &p.desc,
+                            &p.request,
+                            mesh,
+                            key[0],
+                            memory,
+                            sampler_ids,
+                        )
+                        .map_err(|e| {
+                            format!("{}: native mesh state for threads {key:?}: {e}", p.name)
+                        })?;
+                    made.push(state);
+                    made.len() - 1
+                }
+            };
+            enc.set_render_pipeline_state(&made[at])
+                .map_err(|e| e.to_string())?;
         }
         #[cfg(not(feature = "native-agx"))]
         let _ = (enc, &p.desc, &p.request, &p.sizes, &p.name);
         BOUND.with(|b| b.set((id, key)));
         Ok(())
+    }
+
+    /// setObjectThreadgroupMemoryLength:atIndex:. The next mesh draw chooses its native state by it.
+    pub(super) fn object_memory(
+        &self,
+        enc: &mut RenderCommandEncoder,
+        index: u32,
+        length: u32,
+    ) -> Res<()> {
+        BOUND.with(|b| b.set((b.get().0, [[0; 3]; 2])));
+        enc.set_object_threadgroup_memory_length(length, index)
+            .map_err(|e| format!("setObjectThreadgroupMemoryLength:{length} atIndex:{index}: {e}"))
     }
 
     /// Render commands 75..=84.
@@ -258,6 +333,35 @@ impl State {
             }
             C_RE_TESS_FACTOR_BUFFER..=C_RE_TESS_FACTOR_SCALE => self.tess_command(enc, kind, c),
             _ => Err(format!("unknown mesh command {kind}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_object_pipeline_is_refused_by_what_the_kernel_offers() {
+        for payload in [0, 16, 16384] {
+            let why = object_refusal(NativeObjects::NoKernelStorage, payload).unwrap();
+            assert!(why.contains("this kernel") && why.contains("task mesh storage"), "{why}");
+            let why = object_refusal(NativeObjects::Unsupported, payload).unwrap();
+            assert!(why.contains("not supported on this GPU") && !why.contains("kernel"), "{why}");
+        }
+        // a driver from before the question: its import still refuses at the first draw
+        assert_eq!(object_refusal(NativeObjects::Unstated, 16384), None);
+    }
+
+    #[test]
+    fn a_stated_payload_past_the_device_s_limit_is_refused_with_both_sizes() {
+        // 0: the app leaves the length to the function, which only its compile tells
+        for (most, taken) in [(1008, [0, 4, 1008]), (16384, [0, 1009, 16384])] {
+            for payload in taken {
+                assert_eq!(object_refusal(NativeObjects::Payload(most), payload), None);
+            }
+            let why = object_refusal(NativeObjects::Payload(most), most + 1).unwrap();
+            assert!(why.contains(&format!("{} bytes", most + 1)) && why.ends_with(&format!("at most {most}")), "{why}");
         }
     }
 }

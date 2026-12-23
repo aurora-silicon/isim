@@ -1,0 +1,163 @@
+"""isim doctor's lines on the GPU: the real isim against a stand-in vulkaninfo and gpuchip.py, with no GPU.
+python3 -B -m unittest test_doctor"""
+import os, shutil, subprocess, tempfile, unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# `vulkaninfo --summary` of one device, as version 1.4.363 prints it
+DEVICE = """GPU{index}:
+	apiVersion         = 1.4.370
+	driverVersion      = 26.99.99
+	vendorID           = 0x10005
+	deviceID           = 0x6030
+	deviceType         = PHYSICAL_DEVICE_TYPE_{type}
+	deviceName         = {name}
+	driverID           = {id}
+	driverName         = {driver}
+	driverInfo         = Mesa 27.0.0-devel (git-ff9b706016), Borealis
+	conformanceVersion = 1.4.0.0
+	deviceUUID         = 5377f89f-06c0-a2ec-9175-ad77db356f66
+	driverUUID         = 8c649620-61f4-549e-ae48-f4aef67aa015
+"""
+SUMMARY = """==========
+VULKANINFO
+==========
+
+Vulkan Instance Version: 1.4.363
+
+
+Instance Extensions: count = 1
+-------------------------------
+VK_KHR_surface                         : extension revision 25
+
+Instance Layers: count = 0
+--------------------------
+
+Devices:
+========
+"""
+M3_PRO = ("INTEGRATED_GPU", "Apple M3 Pro (G15S B1)", "UNKNOWN_VkDriverId_value35", "Borealis")
+OLD_DRIVER = ("INTEGRATED_GPU", "Apple M1 (G13G B1)", "DRIVER_ID_MESA_HONEYKRISP", "Honeykrisp")
+LAVAPIPE = ("CPU", "llvmpipe (LLVM 23.1.7, 128 bits)", "DRIVER_ID_MESA_LLVMPIPE", "llvmpipe")
+NVIDIA = ("DISCRETE_GPU", "NVIDIA GeForce RTX 5070", "DRIVER_ID_NVIDIA_PROPRIETARY", "NVIDIA")
+
+
+class Doctor(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.tools, self.chip = self.root / "isim/tools/native", self.root / "isim/tests/metal/native/gpuchip.py"
+        self.bin = self.root / "bin"
+        for d in self.tools, self.chip.parent, self.bin, self.root / "home":
+            d.mkdir(parents=True)
+        shutil.copy(HERE / "isim", self.tools)
+        shutil.copy(HERE / "native-env.sh", self.tools)
+        shutil.copy(HERE / "cores.sh", self.tools)
+        self.program("uname", "echo aarch64")
+        self.program("pactl", "exit 1")  # no sound server: nothing here reads or sets the host's
+        self.program("wpctl", "echo 'Volume: 0.00 [MUTED]'")
+        self.says("g15s", 0)
+
+    def program(self, name, script):
+        (self.bin / name).write_text("#!/bin/sh\n" + script + "\n")
+        (self.bin / name).chmod(0o755)
+
+    def says(self, text, status, stream="stdout", compute=0):
+        """What gpuchip.py answers, and its status with --compute."""
+        self.chip.write_text(f"import sys\nif sys.argv[1:] == ['--compute']:\n    sys.exit({compute})\n"
+                             f"if {text!r}:\n    print({text!r}, file=sys.{stream})\nsys.exit({status})\n")
+
+    def doctor(self, *devices, arch="aarch64", **env):
+        """The doctor's lines by their subject, each (word, text)."""
+        self.program("uname", f"echo {arch}")
+        text = SUMMARY + "".join(DEVICE.format(index=i, type=t, name=n, id=d, driver=v)
+                                 for i, (t, n, d, v) in enumerate(devices))
+        (self.root / "summary").write_text(text)
+        self.program("vulkaninfo", f"cat '{self.root}/summary'")
+        out = subprocess.run([str(self.tools / "isim"), "doctor"], text=True, capture_output=True, timeout=60, env={
+            "HOME": str(self.root / "home"), "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "XDG_RUNTIME_DIR": str(self.root), "ISIM_WORK": str(self.root / "work"), "ISIM_ANY_ARCH": "1", **env})
+        noise = [line for line in out.stderr.splitlines() if not line.startswith("isim: no compiler server on ")]
+        self.assertEqual(noise, [])
+        found = {}
+        for line in out.stdout.splitlines():
+            word, _, rest = line.partition(" ")
+            subject, colon, said = rest.strip().partition(": ")
+            if colon:
+                found[subject] = word, said
+        self.assertIn("render nodes", found)  # it went on after the GPU
+        return found
+
+    def test_the_macs_own_driver_is_recognised_whatever_it_is_called(self):
+        self.assertEqual(self.doctor(M3_PRO)["vulkan devices"], ("ok", "Apple M3 Pro (G15S B1) (Borealis)"))
+        self.assertEqual(self.doctor(OLD_DRIVER)["vulkan devices"], ("ok", "Apple M1 (G13G B1) (Honeykrisp)"))
+        renamed = (*M3_PRO[:3], "Another Name")
+        self.assertEqual(self.doctor(LAVAPIPE, renamed, NVIDIA)["vulkan devices"], (
+            "ok", "llvmpipe (LLVM 23.1.7, 128 bits) (llvmpipe), Apple M3 Pro (G15S B1) (Another Name), "
+                  "NVIDIA GeForce RTX 5070 (NVIDIA)"))
+
+    def test_a_software_driver_is_not_a_gpu(self):
+        word, said = self.doctor(LAVAPIPE)["vulkan devices"]
+        self.assertEqual(word, "warn")
+        self.assertIn("software only: Metal runs on the CPU", said)
+        # the device's type decides, not its name
+        self.assertEqual(self.doctor(("CPU", *M3_PRO[1:]))["vulkan devices"][0], "warn")
+
+    def test_another_gpu_is_not_the_macs(self):
+        word, said = self.doctor(NVIDIA, LAVAPIPE)["vulkan devices"]
+        self.assertEqual(word, "warn")
+        self.assertIn("none is the Mac's own GPU", said)
+
+    def test_no_device_fails_and_other_hosts_need_no_apple_gpu(self):
+        self.assertEqual(self.doctor()["vulkan"], ("FAIL", "vulkaninfo finds no device"))
+        self.assertEqual(self.doctor(NVIDIA, arch="x86_64")["vulkan devices"],
+                         ("ok", "NVIDIA GeForce RTX 5070 (NVIDIA)"))
+
+    def test_it_says_when_the_gpus_firmware_is_too_old_for_the_native_build(self):
+        self.assertNotIn("gpu firmware", self.doctor(M3_PRO))
+        self.says("g15s", 0, compute=3)
+        for env in {}, {"ISIM_AGX_SOCKET": str(self.root / "none.sock")}:
+            found = self.doctor(M3_PRO, **env)
+            self.assertEqual(found["native build"], ("ok", "supports this GPU, G15S"))
+            word, said = found["gpu firmware"]
+            self.assertEqual(word, "warn")
+            for part in ("macOS 27.2", "refuses most native shaders, for drawing too", "the default build works",
+                         "sudo aurora-stub upgrade-stub --version beta"):
+                self.assertIn(part, said)
+        self.says("g15s", 0, compute=5)  # the driver did not answer the second time: nothing is known
+        self.assertNotIn("gpu firmware", self.doctor(M3_PRO))
+        self.says("g13g", 3, compute=3)  # the chip is the reason there, not the firmware
+        self.assertNotIn("gpu firmware", self.doctor(OLD_DRIVER))
+
+    def test_it_says_whether_the_native_build_supports_the_chip(self):
+        self.assertEqual(self.doctor(M3_PRO)["native build"], ("ok", "supports this GPU, G15S"))
+        self.says("g17p g16s untested", 0)  # an M4 Pro, which goes by the A18 Pro's name
+        self.assertEqual(self.doctor(M3_PRO)["native build"],
+                         ("warn", "runs this GPU, G16S, as G17P, but is not tested on it yet"))
+        self.says("g15s g15c untested", 0)  # an M3 Max, which runs the code of an M3 Pro
+        self.assertEqual(self.doctor(M3_PRO)["native build"],
+                         ("warn", "runs this GPU, G15C, as G15S, but is not tested on it yet"))
+        self.says("g15s g15c", 0)  # the same once it has been tested
+        self.assertEqual(self.doctor(M3_PRO)["native build"], ("ok", "runs this GPU, G15C, as G15S"))
+        self.says("g15g untested", 0)
+        self.assertEqual(self.doctor(M3_PRO)["native build"],
+                         ("warn", "supports this GPU, G15G, but is not tested on it yet"))
+        self.says("g13g", 3)
+        self.assertEqual(self.doctor(OLD_DRIVER)["native build"],
+                         ("warn", "does not support this GPU, G13G: use the default build"))
+        word, said = self.doctor(OLD_DRIVER, ISIM_AGX_SOCKET=str(self.root / "none.sock"))["native build"]
+        self.assertEqual(word, "FAIL")
+        self.assertIn("G13G: go back to the default build", said)
+        self.says("", 4)
+        self.assertNotIn("native build", self.doctor(NVIDIA, arch="x86_64"))
+        self.says("cannot ask the GPU's driver (/dev/dri/renderD128: Permission denied)", 5, "stderr")
+        word, said = self.doctor(M3_PRO)["native build"]
+        self.assertEqual(word, "warn")
+        self.assertIn("renderD128: Permission denied", said)
+        self.chip.write_text("import no_such_module\n")  # a broken install is not an unsupported chip
+        word, said = self.doctor(M3_PRO)["native build"]
+        self.assertEqual((word, "support" in said), ("warn", False))
+
+
+if __name__ == "__main__":
+    unittest.main()

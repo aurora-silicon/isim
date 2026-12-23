@@ -99,6 +99,8 @@ step() { echo "== $1 ($(( $(date +%s) - t0 )) s)"; }
 die() { echo "build.sh: $*" >&2; exit 1; }
 . "$N/native-env.sh"
 native_env
+# shellcheck source=cores.sh
+. "$N/cores.sh"
 
 DSRC=${ISIM_DARLING_SRC:-$X/external/darling}
 CROSS=
@@ -344,6 +346,7 @@ do_view() {
 	[ -x "$bin" ] || die "no $bin (step viewer builds it)"
 	[ -n "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/wayland-0" ] || die "no Wayland session (WAYLAND_DISPLAY)"
 	step "view: $DEV"
+	cores_ask
 	# shellcheck disable=SC2086 # ISIM_VIEW_ARGS is a list of options
 	"$bin" "$DEV" ${ISIM_VIEW_ARGS:-}
 }
@@ -536,6 +539,7 @@ do_boot() {
 		"$W/bin/darling" --bind-dev "$(sed -n 1p "$DEV/.isim-stable")" "$(sed -n 2p "$DEV/.isim-stable")" \
 			|| die "could not bind the device at /opt/isim/dev"
 	fi
+	cores_ask   # mtlvk and every process of the phone inherit it
 	start_mtlvk
 	step "boot: $DEV (log $W/runs/$T.log)"
 	local t0b t1b
@@ -564,6 +568,10 @@ do_home() {
 	th=$(date +%s.%N)
 	echo "$th" > "$W/run/home.t"
 	echo "   home after $(python3 -c "print(round($th - $t0, 2))") s"
+	# half a minute on, the start's own work is done. Not when another boot has begun by then: what its phone starts from
+	# would go back to 0, and all of that phone with it; its own `home` does this
+	(sleep 30; [ "$(cat "$(ls -t "$W"/runs/boot-*.t0 | head -1)")" != "$t0" ] ||
+		cores_rest "${ISIM_DARLING_TREE:-$W/dinst/opt}/isim/darling/bin/darlingserver") < /dev/null > /dev/null 2>&1 &
 }
 do_screenshot() {
 	mkdir -p "$W/shots"

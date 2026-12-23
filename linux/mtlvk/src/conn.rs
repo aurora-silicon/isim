@@ -1765,7 +1765,12 @@ impl State {
             }
             MESH_RPS_NEW => {
                 let id = r.u64();
-                match self.mesh_rps_new(id, &mut r) {
+                let made = self.mesh_rps_new(id, &mut r);
+                // Its compile runs on: the serve loop answers once the compiler is done.
+                if made.is_err() && compile_runs_on() {
+                    return None;
+                }
+                match made {
                     Ok(()) => {
                         w.i32(0).u32(0);
                     }
@@ -1774,7 +1779,7 @@ impl State {
                         let name = self.pso_names.get(&id).map_or("?", String::as_str);
                         eprintln!("mtlvk: {}MESH_RPS_NEW {id:#x} {name} failed: {e}", refusal());
                         self.objs.insert(id, Obj::RpsFailed);
-                        w.i32(-1).u32(0).text(&e);
+                        w.i32(-1).u32(0).text(&refused_text(&e));
                     }
                 }
                 Some(w.0)
@@ -2553,10 +2558,7 @@ impl State {
             }
         }
         self.pso_names.insert(id, names);
-        let amp_uses = match self.func_src.get(&vf) {
-            Some(&(lib, _)) => self.amp.library(lib, self.lib_bytes.get(&lib).map_or(&[][..], |b| b)),
-            None => Default::default(),
-        };
+        let amp_uses = self.amp_function(vf).and(self.amp_function(ff));
         let mut amp_source = None;
         let mut desc = RenderPipelineDescriptor::new(StageSource::Function(self.with_dynamic_libraries(self.func(vf)?.clone())));
         if ff != 0 {
@@ -2724,7 +2726,7 @@ impl State {
         self.objs.insert(id, Obj::Rps(p));
         self.fragment_linked_made(id, frag_linked.table());
         self.tess.insert(id, tess);
-        if amp_uses.id || amp_uses.layer {
+        if amp_uses != amplify::Uses::default() {
             self.amp.uses.insert(id, amp_uses);
             if let Some(s) = amp_source {
                 self.amp.sources.insert(id, s);
@@ -3141,11 +3143,19 @@ impl State {
                     let Enc::Render(re) = &mut enc else {
                         return Err(format!("render command {kind} outside a render encoder"));
                     };
-                    // x86Sim modern-raster: mesh and patch draws are not replayed per view or zone
-                    if amplify::is_mesh_draw(kind) && (amp.count > 1 || rate.active()) {
-                        return Err("REFUSED: a mesh or patch draw under vertex amplification or a rate map".into());
+                    let run = |re: &mut RenderCommandEncoder| {
+                        self.mesh_command(re, kind, &mut Rd::new(body)).map_err(|e| format!("render command {kind}: {e}"))
+                    };
+                    // x86Sim modern-raster: a draw is replayed per zone (raster.rs) or view (amplify.rs)
+                    if !amplify::is_mesh_draw(kind) {
+                        run(re)?;
+                    } else if rate.active() {
+                        rate.draw(re, run)?;
+                    } else {
+                        for _ in 0..self.amp_views(&amp)? {
+                            run(re)?;
+                        }
                     }
-                    self.mesh_command(re, kind, &mut c).map_err(|e| format!("render command {kind}: {e}"))?;
                 }
                 // a render encoder call of the simulator client that is not carried (metalhostd's mesh stream):
                 // the command buffer fails with it, none of its work runs
@@ -4493,7 +4503,7 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     crate::bufstate::indices(true);
     let mut reader = &stream;
     eprintln!("{} mtlvk: conn{n}: connected ({peer}); {}", log_time(), index_use());
-    // Render, tile and compute pipelines whose compile runs on (agx_deferring), each with its message and its request's
+    // Render, mesh, tile and compute pipelines whose compile runs on (agx_deferring), each with its message and its request's
     // digest, while this loop serves the app's other messages; the compiling thread wakes the loop.
     #[cfg(feature = "native-agx")]
     let wake = compile_waker();
@@ -4562,11 +4572,11 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         if state.log {
             eprintln!("mtlvk: conn{n}: op {op} size {size} seq {seq}{}", if passed.is_some() { " +fd" } else { "" });
         }
-        // A render, tile or compute pipeline that needs the live compiler compiles while this loop serves on, so
+        // A render, mesh, tile or compute pipeline that needs the live compiler compiles while this loop serves on, so
         // the app's other threads and their pipelines do not queue behind it (the thread that asked waits for
         // its reply in any case). The reply goes out once the compiler is done, with the bytes a wait would give.
         #[cfg(feature = "native-agx")]
-        if let (RPS_NEW | CPS_NEW | CPS_LINK | TILE_RPS_NEW, true, None, Some((_, waker))) = (op, seq != 0, passed, &wake) {
+        if let (RPS_NEW | MESH_RPS_NEW | CPS_NEW | CPS_LINK | TILE_RPS_NEW, true, None, Some((_, waker))) = (op, seq != 0, passed, &wake) {
             let (reply, deferred) =
                 metal2vulkan_runtime::agx_deferring(waker.clone(), || state.handle(op, &payload, None));
             match (deferred, reply) {

@@ -36,9 +36,10 @@ def mesh_pipe(c, ms, fs, colors, object_=0, threads=(0, 0), payload=0, **more):
     return c.mesh_pipeline(ms, fs, colors, os_=object_, max_object=threads[0], max_mesh=threads[1], payload=payload, **more)
 
 
-def rects_buffer(c, rects, z=0.0):
-    """(clip x0, y0, x1, y1) of window rectangles, one float4 each."""
-    return c.buffer(b"".join(f32(2.0 * x0 / c.w - 1.0, 1.0 - 2.0 * y0 / c.h, 2.0 * x1 / c.w - 1.0, 1.0 - 2.0 * y1 / c.h)
+def rects_buffer(c, rects, size=None):
+    """(clip x0, y0, x1, y1) of rectangles in a window of `size` (the case's), one float4 each."""
+    w, h = size or (c.w, c.h)
+    return c.buffer(b"".join(f32(2.0 * x0 / w - 1.0, 1.0 - 2.0 * y0 / h, 2.0 * x1 / w - 1.0, 1.0 - 2.0 * y1 / h)
                              for x0, y0, x1, y1 in rects))
 
 
@@ -340,7 +341,54 @@ def depth():
     return c
 
 
-CASES = [only_triangle, only_rects, only_unread, only_culled, line, one_record, largest, blended, fetch, alpha_to_coverage,
+# A pass that draws everything more than once ------------------------------------------------------------------------
+
+def rate_map():
+    sw, sh, pw = 256, 64, 160
+    c = Case("mesh_rate_map", "modern",
+             "mesh draws through a rasterization rate map: screen 256x64, columns [1.0, 0.25], a target of 160x64, a screen "
+             "x of 128 on at 128 + (x - 128) / 4; a scissor in screen space for the second draw", w=pw, h=sh)
+    rects = [(0, 0, 132, 32), (140, 8, 256, 40), (60, 40, 148, 64)]
+    t, rid = c.texture(FMT, pw, sh), c.new_id()
+    p = mesh_pipe(c, c.function(rect_source(), "mesh"), c.function(C.FS_CONST, "fragment"), [FMT], threads=(0, 4))
+    c.records.append((wire.RRM_NEW, wire.rate_map_new(rid, sw, sh, [1.0, 0.25], [1.0])))
+    c.commit(target_pass(t, pw, sh), wire.rate_map(rid), wire.viewport(0, 0, sw, sh), wire.pipeline(p),
+             wire.mesh_buffer(wire.MESH_STAGE, 0, rects_buffer(c, rects, (sw, sh))),
+             wire.set_bytes(FRAGMENT, 0, f32(*PALETTE[6])), wire.draw_mesh_threadgroups(*DRAW),
+             wire.scissor(100, 0, 60, 64), wire.set_bytes(FRAGMENT, 0, f32(*PALETTE[7])), wire.draw_mesh_threadgroups(*DRAW),
+             wire.end())
+    img = Image(pw, sh, CLEAR)
+    for px in range(pw):
+        sx = px + 0.5 if px < 128 else 128 + (px - 127.5) * 4
+        for py in range(sh):
+            for x0, y0, x1, y1 in rects:
+                if x0 < sx < x1 and y0 <= py < y1:
+                    img[px, py] = PALETTE[7] if 100 <= sx < 160 else PALETTE[6]
+                elif sx in (x0, x1) and y0 <= py < y1:
+                    img[px, py] = None
+    c.check("physical", t, FMT, img)
+    return c
+
+
+def two_views():
+    c = Case("mesh_two_views", "modern",
+             "a mesh draw whose functions read no amplification id under a vertex amplification count of 2, then one under 1: "
+             "added up, three times the colour")
+    a = Color("RGBA16Float", blend=True, src="One", dst="One")
+    colour = (0.25, 0.125, 0.5, 0.0625)
+    t = c.texture("RGBA16Float")
+    p = mesh_pipe(c, c.function(rect_source(), "mesh"), c.function(C.FS_CONST, "fragment"), [a], threads=(0, 4))
+    c.commit(target_pass(t, 64, 64, clear=(0.0, 0.0, 0.0, 0.0)), wire.pipeline(p),
+             wire.mesh_buffer(wire.MESH_STAGE, 0, rects_buffer(c, RECTS)), wire.set_bytes(FRAGMENT, 0, f32(*colour)),
+             wire.amplify(2), wire.draw_mesh_threadgroups(*DRAW), wire.amplify(1), wire.draw_mesh_threadgroups(*DRAW), wire.end())
+    img = Image(64, 64, (0.0, 0.0, 0.0, 0.0))
+    for r in RECTS:
+        ref.fill_rect(img, *r, tuple(3 * v for v in colour))
+    c.check("color", t, "RGBA16Float", img)
+    return c
+
+
+CASES = [rate_map, two_views, only_triangle, only_rects, only_unread, only_culled, line, one_record, largest, blended, fetch, alpha_to_coverage,
          depth,
          *(lambda n=n, a=a: targets(n, "the formats a vertex pipeline draws to", a) for n, a in format_groups()),
          lambda: targets("gaps", "attachments 1, 3 and 6 alone", [None, "RGBA8Unorm", None, "RG16Float", None, None, "R32Uint"])]

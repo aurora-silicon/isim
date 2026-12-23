@@ -11,12 +11,12 @@
 // - its commands (X86SimIndirectRenderCommand, X86SimIndirectComputeCommand) queue each encoding call; a buffer's
 //   queue goes to metalhostd as one XI_OP_ENCODE before any command buffer is submitted (MTLSimCommandQueue's
 //   submitCommandBuffers:count:), so a commit that executes a buffer always follows its encodings. A call that is not
-//   carried (patches, mesh draws, attribute strides, imageblocks, render barriers) is encoded as a refusal: executing
+//   carried (patches, mesh draws, attribute strides, imageblocks) is encoded as a refusal: executing
 //   that command fails the command buffer, never skips it;
 // - MetalSerializer's compute encoder (every compute encoder here is one; its executes abort) executes them with
 //   simshim_icbwire.h's commands; its render encoder writes its own, which metalhostd now reads. A range read from a
 //   buffer (executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:) is refused by mtlvk;
-// - for kernels that encode them on the GPU (native AGX build only, into a buffer no CPU encoding touched): the
+// - for kernels that encode them on the GPU (the native AGX build also into a buffer the CPU encodes): the
 //   buffer's and its pipelines' gpuResourceID (mtlvk's resource IDs) and MTLSimArgumentEncoder's indirect command
 //   buffer and pipeline state setters (they raise on their own);
 // - a command buffer that fails on a refusal named here has that reason as its error's NSLocalizedDescription
@@ -298,14 +298,6 @@ static void ic_clear(struct ic_icb* b, uint64_t location, uint64_t length)
 	pthread_mutex_unlock(&b->lock);
 }
 
-// A command encoded on the CPU into a buffer kernels encode: mtlvk refuses it (icb.rs), named here
-static int ic_cpu_ok(struct ic_icb* b, uint64_t index)
-{
-	if (!b || __atomic_load_n(&b->gpu, __ATOMIC_ACQUIRE) != 1) return b != NULL;
-	ic_refuse(b, index, "CPU encoding into an indirect command buffer encoded on the GPU (its gpuResourceID was taken) is not implemented");
-	return 0;
-}
-
 // MetalSerializer's buffer delete, as -[MTLSimBuffer dealloc] sends it (message type 14 on the
 // resource connection); with no connection, only the client's reference is released
 static void ic_delete(id dev, uint32_t ref, int send)
@@ -348,7 +340,7 @@ static uint32_t icb_ref(id self, SEL _cmd)
 }
 
 // For kernels that encode into the buffer: mtlvk's resource ID, once (XI_OP_GPU_ID). Refused where kernels cannot
-// encode it (the plain build, a buffer encoded on the CPU): 0, a line, and executing it fails with the reason
+// encode it (on the plain build, one the CPU encoded): 0, a line, and executing it fails with the reason
 static MTLResourceID icb_gpu_id(id self, SEL _cmd)
 {
 	(void)_cmd;
@@ -357,7 +349,7 @@ static MTLResourceID icb_gpu_id(id self, SEL _cmd)
 	if (!b) return r;
 	int g = __atomic_load_n(&b->gpu, __ATOMIC_ACQUIRE);
 	if (!g) {
-		ic_flush_all();  // its CPU encodings first: mtlvk refuses mixing them
+		ic_flush_all();  // its CPU encodings first: mtlvk writes them where kernels do (the plain build refuses both)
 		struct xi_ref op = { { XI_OP_GPU_ID, sizeof op }, b->ref, 0 };
 		struct xi_reply rep;
 		char why[512], t[640];
@@ -437,7 +429,7 @@ static void icb_dealloc(id self, SEL _cmd)
 
 static void ic_obj(struct ic_icb* b, uint64_t index, uint32_t call, id o, SEL getter, const char* what)
 {
-	if (!ic_cpu_ok(b, index)) return;
+	if (!b) return;
 	int64_t r = ic_ref(o, getter);
 	if (r < 0) {
 		ic_refuse(b, index, "%s: an object of class %s, not the simulator's", what, object_getClassName(o));
@@ -449,7 +441,7 @@ static void ic_obj(struct ic_icb* b, uint64_t index, uint32_t call, id o, SEL ge
 
 static void ic_buffer(struct ic_icb* b, uint64_t index, uint32_t call, id buf, NSUInteger offset, NSUInteger slot, const char* what)
 {
-	if (!ic_cpu_ok(b, index)) return;
+	if (!b) return;
 	int64_t r = ic_ref(buf, s_buffer_ref);
 	if (r < 0) {
 		ic_refuse(b, index, "%s: a buffer of class %s, not the simulator's", what, object_getClassName(buf));
@@ -461,14 +453,14 @@ static void ic_buffer(struct ic_icb* b, uint64_t index, uint32_t call, id buf, N
 
 static void ic_value(struct ic_icb* b, uint64_t index, uint32_t call, NSUInteger v)
 {
-	if (!ic_cpu_ok(b, index)) return;
+	if (!b) return;
 	struct xi_value c = { (uint32_t)v, 0 };
 	ic_put(b, index, call, &c, sizeof c, nil);
 }
 
 static void ic_empty(struct ic_icb* b, uint64_t index, uint32_t call)
 {
-	if (ic_cpu_ok(b, index)) ic_put(b, index, call, NULL, 0, nil);
+	if (b) ic_put(b, index, call, NULL, 0, nil);
 }
 
 static void ic_cmd_reset(struct ic_icb* b, uint64_t index)
@@ -525,7 +517,7 @@ tessellationFactorBufferInstanceStride:(NSUInteger)factorStride
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount
          instanceCount:(NSUInteger)instanceCount baseInstance:(NSUInteger)baseInstance
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	struct xi_draw c = { primitiveType, vertexStart, vertexCount, instanceCount, baseInstance };
 	ic_put(_b, _index, XI_DRAW, &c, sizeof c, nil);
 }
@@ -533,7 +525,7 @@ tessellationFactorBufferInstanceStride:(NSUInteger)factorStride
                   indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset
                 instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	int64_t r = ic_ref(indexBuffer, s_buffer_ref);
 	if (r < 0) {
 		ic_refuse(_b, _index, "drawIndexedPrimitives: an index buffer of class %s, not the simulator's", object_getClassName(indexBuffer));
@@ -572,11 +564,11 @@ tessellationFactorBufferInstanceStride:(NSUInteger)factorStride
 }
 - (void)setBarrier
 {
-	ic_refuse(_b, _index, "setBarrier of a render command in an indirect command buffer is not implemented");
+	ic_empty(_b, _index, XI_BARRIER);
 }
 - (void)clearBarrier
 {
-	ic_refuse(_b, _index, "clearBarrier of a render command in an indirect command buffer is not implemented");
+	ic_empty(_b, _index, XI_CLEAR_BARRIER);
 }
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state
 {
@@ -584,7 +576,7 @@ tessellationFactorBufferInstanceStride:(NSUInteger)factorStride
 }
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	struct xi_depth_bias c = { depthBias, slopeScale, clamp, 0 };
 	ic_put(_b, _index, XI_DEPTH_BIAS, &c, sizeof c, nil);
 }
@@ -631,14 +623,14 @@ tessellationFactorBufferInstanceStride:(NSUInteger)factorStride
 }
 - (void)concurrentDispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	struct xi_dispatch c = { { threadgroupsPerGrid.width, threadgroupsPerGrid.height, threadgroupsPerGrid.depth },
 		{ threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth } };
 	ic_put(_b, _index, XI_DISPATCH_THREADGROUPS, &c, sizeof c, nil);
 }
 - (void)concurrentDispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	struct xi_dispatch c = { { threadsPerGrid.width, threadsPerGrid.height, threadsPerGrid.depth },
 		{ threadsPerThreadgroup.width, threadsPerThreadgroup.height, threadsPerThreadgroup.depth } };
 	ic_put(_b, _index, XI_DISPATCH_THREADS, &c, sizeof c, nil);
@@ -662,13 +654,13 @@ tessellationFactorBufferInstanceStride:(NSUInteger)factorStride
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	struct xi_tg_memory c = { length, index };
 	ic_put(_b, _index, XI_TG_MEMORY, &c, sizeof c, nil);
 }
 - (void)setStageInRegion:(MTLRegion)region
 {
-	if (!ic_cpu_ok(_b, _index)) return;
+	if (!_b) return;
 	struct xi_region c = { { region.origin.x, region.origin.y, region.origin.z },
 		{ region.size.width, region.size.height, region.size.depth } };
 	ic_put(_b, _index, XI_STAGE_IN, &c, sizeof c, nil);

@@ -70,7 +70,7 @@ and end times and its error.
 | `setAddress:attributeStride:atIndex:` | The address is handled as above. On the vertex stage and in compute, the stride goes to `setVertexBuffer:offset:attributeStride:atIndex:` / `setBuffer:offset:attributeStride:atIndex:` | `C_RE_BUFFER_STRIDE` / `C_CS_BUFFER_STRIDE` (see "Attribute strides") |
 | Barriers (`barrierAfterQueueStages:...`, producer and consumer barriers), `MTLFence` update and wait | Metal 3 orders encoders: mtlvk hazard-tracks every resource it makes (`vk_tracked`), an encoder that wrote owes the next one a barrier, a concurrent compute encoder begins after what came before it, and a blit records its own. That is at least what a barrier between encoders asks for. Inside an encoder, a consumer or encoder barrier after a dispatch, from dispatch to dispatch, becomes `memoryBarrierWithScope:` on the concurrent compute encoder. After a draw, one from render stages to render stages becomes `memoryBarrierWithScope:afterStages:beforeStages:` on the Metal 3 render encoder, and mtlvk ends the rendering, records one barrier and begins it again. On a tiler, a later draw's vertex stage otherwise runs before an earlier draw's fragments. Fences and producer barriers send nothing | `C_CS_BARRIER`; `C_RE_BARRIER` (97, with HELLO's `FEATURE_RE_BARRIER` 0x200) |
 | Mesh draws (`drawMeshThreadgroups:...`, `drawMeshThreads:...`, the indirect form) with object and mesh argument tables | The same calls on the Metal 3 render encoder. Object and mesh tables bind like the others: addresses as `setObjectBuffer` / `setMeshBuffer`, textures and samplers as `setObject*` / `setMesh*` | `C_RE_MESH_BUFFER` (stages 2 and 3), `C_RE_TEXTURE` / `C_RE_SAMPLER` with stage 2 or 3, `C_RE_DRAW_MESH_*` |
-| `setObjectThreadgroupMemoryLength:atIndex:` | The same call | `C_RE_TGMEM` (99), refused by mtlvk (see "Mesh and tile render pipelines") |
+| `setObjectThreadgroupMemoryLength:atIndex:` | The same call | `C_RE_TGMEM` (99) with stage 2 (`mesh_tess.md`) |
 | The tile stage: tile argument table, `dispatchThreadsPerTile:`, `setThreadgroupMemoryLength:offset:atIndex:` | The same calls | `C_RE_BUFFER` / `_TEXTURE` / `_SAMPLER` with stage 4 and `C_RE_DISPATCH_TILE` (98): run by a native mtlvk (`tile.md`), refused by the plain build; `C_RE_TGMEM` (99) stage 4 refused by name |
 | Queue `signalEvent:value:` / `waitForEvent:value:` | `encodeSignalEvent:` / `encodeWaitForEvent:`, each in a command buffer of its own | `C_SIGNAL` / `C_WAIT` |
 | `waitForDrawable:`, `signalDrawable:`, `[drawable present]` | `signalDrawable:` stores a command buffer on the drawable. `present` then encodes `presentDrawable:` in that command buffer and commits it | The simulator's present path |
@@ -304,7 +304,7 @@ sends these selectors. Each of the following reaches mtlvk (`linux/mtlvk/src/con
 | Command | Body | Metal | mtlvk |
 | --- | --- | --- | --- |
 | `C_RE_DISPATCH_TILE` 98 | `{u32 width, u32 height}` | `dispatchThreadsPerTile:` | A native build runs the bound tile render pipeline (`tile.md`); the plain build makes no tile render pipeline |
-| `C_RE_TGMEM` 99 | `{u32 stage, u32 index, u32 length, u32 offset}` | `setObjectThreadgroupMemoryLength:atIndex:` (stage 2, offset 0), `setThreadgroupMemoryLength:offset:atIndex:` (stage 4) | Refused by name: the runtime's render encoder has no object threadgroup memory arguments, and drm/aurora's render command has no tile local memory size |
+| `C_RE_TGMEM` 99 | `{u32 stage, u32 index, u32 length, u32 offset}` | `setObjectThreadgroupMemoryLength:atIndex:` (stage 2, offset 0), `setThreadgroupMemoryLength:offset:atIndex:` (stage 4) | Stage 2: the lengths of the object function's threadgroup memory from the next draw on (`mesh_tess.md`); the plain build refuses a pipeline whose object function takes any. Stage 4: a native build's tile functions take it (`tile.md`), the plain build refuses it by name |
 | `C_RE_BUFFER` / `_BUFFER_OFFSET` / `_BYTES` / `_TEXTURE` / `_SAMPLER` with stage 4 (`TILE_STAGE`) | As for the other stages | `setTile*` | Bound to the tile function's tables in a native build |
 
 `TILE_RPS_NEW` (45) carries the tile descriptor `{u64 id, u64 tile function, 8 x u32 colour pixel formats, u32
@@ -575,7 +575,6 @@ These are the refused features:
 * Tile threadgroup memory (`setThreadgroupMemoryLength:offset:atIndex:`, `[[threadgroup(n)]]` tile arguments),
   threadgroup barriers in tile functions, multisampled tile pipelines and the other tile refusals of `tile.md`.
   Tile render pipelines themselves run natively.
-* `setObjectThreadgroupMemoryLength:atIndex:` (`C_RE_TGMEM` at the object stage).
 * Binary linking, and a call stack depth or preloaded libraries, on a mesh render pipeline.
 * Counter heaps of a type other than timestamp. Every counter heap where mtlvk refuses `TS_INFO` (timestamps with
   fewer than 64 valid bits) or where metalhostd or mtlvk predates timestamps: `newCounterHeapWithDescriptor:error:`

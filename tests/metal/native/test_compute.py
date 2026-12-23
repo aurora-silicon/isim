@@ -1004,7 +1004,7 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(set(tokens), {"ISC1", "CF", "CP", "T1", "RI92"} | {form for form, _, _ in compute.ACCEPT_FORMS})
         self.assertEqual({without for _, _, without in compute.CONTRACT}, {"refused", "occupancy bound", "trial"})
         self.assertEqual([t for t, _, w in compute.CONTRACT if w == "occupancy bound"], [compute.THREADS_ANY_REGISTERS])
-        self.assertEqual([t for t, _, w in compute.CONTRACT if w == "trial"], [compute.RT_IFT_ACCEPT, compute.RT_INSTANCE_BOX_ACCEPT,
+        self.assertEqual([t for t, _, w in compute.CONTRACT if w == "trial"], [*compute.RT_TRIALS,
                                                                                     compute.LINKED_PROGRAM])
 
     def test_check_accepted(self):

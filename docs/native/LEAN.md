@@ -299,7 +299,20 @@ Scheduling also affects latency.
   device's slice, with `CPUWeight` `ISIM_DS_WEIGHT` (default 1000 against the container's 100; nice -10 is 9.3
   times nice 0). This needs no privilege, and the slice still freezes, thaws and reclaims as one.
 
-Nothing else in isim's boot, scopes or park/thaw changes nice values, weights or real-time priorities.
+- **Small cores.** A frame is many short tasks in several processes, and on a Mac with small and big cores the kernel
+  ran most of them on the small ones at a low clock: on an M3 Pro at 120 Hz, 93 to 98 % of a drag's samples, at a
+  median of 1044 of 2748 MHz. Darling passes on no iOS thread priority that would say otherwise. `boot` and `view` now
+  ask for a minimum utilisation (uclamp, `tools/native/cores.sh`), one more than the smallest core can give by
+  `/sys/devices/system/cpu/cpu*/cpu_capacity`. mtlvk, the whole phone and the viewer inherit it. Half a minute after
+  Home it stays with the processes a frame passes: darlingserver, both launchds and xpcproxy (an app opened later
+  inherits it), backboardd, iosurfaced, indigohid, metalhostd, WebKit's processes, and every app and extension,
+  SpringBoard and the keyboard among them. The rest goes back to 0; a daemon that starts later keeps what it inherits.
+  It counts only while a task runs. With v13 and this script 43 of 7211 refreshes were missed instead of
+  180 to 294, and Home came after 24 s instead of 32 to 35. An idle phone took as much power as before
+  (median 8.1 to 8.2 W either way). It needs no privilege. Where all cores are equal, or the smallest does three
+  quarters of the biggest, nothing is asked; where the kernel or util-linux has no uclamp, one line says so.
+
+Nothing else in isim's boot, scopes or park/thaw changes nice values, weights, utilisation or real-time priorities.
 
 ## Tools (`tools/native/lean/`)
 

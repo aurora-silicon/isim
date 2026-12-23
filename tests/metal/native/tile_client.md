@@ -25,7 +25,7 @@ Metal's own answer, NO.
 | `setRenderPipelineState:` with a tile state | MetalSerializer's own command (0x74, the state's `pipelineRef`) | binds the `VKMTLRenderPipelineState`, which is marked as a tile state; the encoder remembers it | `C_RE_PIPELINE` | - |
 | `setTileBuffer:` / `setTileBuffers:` / `setTileBufferOffset:` / `setTileBytes:` / `setTileTexture:` / `setTileTextures:` / `setTileSamplerState:` (four forms) | writes an `XT_*` command into the render stream | records it on the encoder (`vk_tile_record`: the last bind of each slot; an offset moves the buffer recorded there) | at the next tile dispatch: stage 4 binds | nothing: the bind is kept |
 | `setThreadgroupMemoryLength:offset:atIndex:` | `XT_TGMEM` | records it, and at the next tile dispatch sends it | native: kept for the dispatch, in 16-byte steps; a driver without DISPATCH version 4 has already refused the pipeline (`tile.md`). Plain: `TILE_PIPELINE_ERROR` | an encoder that only sets it completes; a tile dispatch whose argument is outside the pass's `threadgroupMemoryLength` fails its command buffer by name |
-| `dispatchThreadsPerTile:` with a tile state bound | `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
+| `dispatchThreadsPerTile:` with a tile state bound | `XT_PASS` before the encoder's first, if its pass names a tile size or length; `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
 | `dispatchThreadsPerTile:` with no tile state bound | `XT_DISPATCH` | refuses: "dispatchThreadsPerTile:{w, h, d}: no tile render pipeline is bound", `VKMTL_C_RE_REFUSE` (94) | fails the command buffer with the text | the command buffer fails with that error; none of its work runs |
 | `requiredThreadsPerTileThreadgroup` | a tile state: the descriptor's; any other: `{0, 0, 0}` | - | - | `{0, 0, 0}`: this runtime's descriptor has no `requiredThreadsPerThreadgroup`, and a nonzero one is refused by name |
 | `threadgroupSizeMatchesTileSize` | Metal's own initializer keeps it | - | - | the descriptor's |
@@ -68,6 +68,15 @@ encoder is libsimshim's own and answers by the same function.
 - Otherwise 32x32 where a pixel holds at most 32 bytes, else 16x16. A pixel holds its colours, or the pass's
   `imageblockSampleLength` where that is more, in steps of 8 bytes. In tile memory a packed 16-bit format takes 6 or 8
   bytes, RGB10A2Uint 8, and R8Unorm_sRGB and RG8Unorm_sRGB 4 (`xt_tile_bytes`).
+
+MetalSerializer's copy of a render pass descriptor has none of `tileWidth`, `tileHeight`, `imageblockSampleLength` and
+`threadgroupMemoryLength`: its code reads the other properties and not these (iOS 27.3). libsimshim keeps what the
+app's descriptor names on the encoder (`cb_render_encoder`) and sends all four in front of the encoder's first tile
+dispatch (`XT_PASS`, `struct xt_pass`). metalhostd puts them into the pass, which goes to mtlvk as the encoder ends. An
+encoder with no tile dispatch sends nothing: nothing it draws depends on them, and mtlvk's plain build would refuse a
+pass that has them. Before `XT_PASS`, a pass with a length above 32 bytes or a named 16x16 tile was begun at 32x32 and its
+first tile dispatch refused (seen on an M5, coverage test `render/tile_size`, 22 December 2026), and a tile function
+with threadgroup memory was refused in any pass: "outside the pass's threadgroupMemoryLength".
 
 mtlvk makes that true. A pass with no tile dispatch keeps the driver's own tile, which nothing can see. Where the size
 is 16x16 and the pass's first tile dispatch names it, mtlvk begins the pass with it (`small_tile`): Borealis alone would

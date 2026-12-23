@@ -73,6 +73,17 @@ class WorkerTests(unittest.TestCase):
             dynamic.check_linkage(b"\x02", dynamic.accepted(self.root / "1.accept"))
         (self.root / "1.accept").write_bytes(b"ISR1 ISR2 01 10 L2")
         dynamic.check_linkage(b"\x02", dynamic.accepted(self.root / "1.accept"))
+        # A varying's spec is no code; the weights are, and need a driver that says BC.
+        plain, weights = bytes([2, 0, 8, 5, 1, 0, 2, 0xf0, 0, 0, 3]), bytes([2, 0, 4, 2, 0, 0, 1, 0xf5, 9])
+        for forms in (b"ISR1 L2 IBC", b"ISR1 L2 IBC BC"):
+            (self.root / "1.accept").write_bytes(forms)
+            accept = dynamic.accepted(self.root / "1.accept")
+            dynamic.check_linkage(plain, accept)
+            if b" BC" in forms:
+                dynamic.check_linkage(weights, accept)
+            else:
+                with self.assertRaisesRegex(ValueError, "driver accepts no barycentric coordinates \\(BC\\)"):
+                    dynamic.check_linkage(weights, accept)
 
     def test_aot_skips_failed_copies(self):
         import aot

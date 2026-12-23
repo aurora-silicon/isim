@@ -1,7 +1,7 @@
 # Apple-compiled Metal ray tracing on Borealis
 
 How a ray-tracing kernel made by Apple's Metal compiler runs on Borealis: what it needs from the driver, what the
-worker checks, and what is refused. **UNPROVEN** marks what still needs a hardware run.
+worker checks, and what is refused.
 
 Ray tracing is for the test suite. The device enables it only in an mtlvk built with the `ray-tracing-test` feature, and
 no environment variable turns it on. A shipping build makes no ray tracing state and refuses the `modern_rt_*` cases by
@@ -77,11 +77,16 @@ retains the ISF1 entry addresses and adds an IFT3 launch record:
 
 | Driver bytes | Boxes, 1 or 2 functions | Triangles, 1 function | Boxes behind an instance, 1 to 4 functions |
 | --- | --- | --- | --- |
-| g15s | 72 | 92 (RI92) | refused |
+| g15s | 72 | 92 (RI92) | 92, needs IB3G |
+| g16g, g17p | 72 | 92 | 92, needs IB3G |
 | g17s | 40 | 72 | 72, needs IB3 |
 
-Every other combination is refused, and so are g16g and g17p. A driver that decodes the record names IF3 in its accept
-string.
+Every other combination is refused. A driver that decodes the record names it in its accept string: IF3 on g15s and
+g17s, IF3H on g16g and g17p, whose kernels link another version of the ray-tracing runtime than g15s's. Apple's compiler
+still gives the three GEN1 chips the same launch: over the four suite cases with linked functions and the eleven of
+`suite/cases/rt_box_instances.py`, 14 of the 15 replies differ from g15s's in the chip's name and in one constant of the
+traversal that belongs to the runtime's version, and the fifteenth (`modern_rt_opaque_anyhit_mask`) in the immediates of
+that same traversal. All fifteen pass on the three chips.
 
 The runtime's table buffer holds a small header, one or two native function addresses and 31 buffer addresses. The bound
 functions must match the linked order. The encoder checks the owner, the kind of structure and the table storage again at
@@ -105,11 +110,14 @@ Measured on an M5 Pro:
 
 #### Boxes behind an instance
 
-G17S only, and only with a driver that names IB3 (`suite/cases/rt_box_instances.py`, outside the default suite).
+Only with a driver that names IB3 (g17s) or IB3G (g15s, g16g, g17p) (`suite/cases/rt_box_instances.py`, outside the
+default suite). They pass on all four chips.
 
 The function to call is table entry *instance offset + geometry offset*. The geometry's offset is kept in the box leaf's
-record and written by `agx3c_legacy_leaf.comp` from the array given to `isim_cmd_build_boxes()`. The instance's offset is
-kept in its instance record and written by the second pass of `isim_instances.comp`. The translated path reads the
+record, above the marker in the low byte of its first word, and written by `agx3_leaf.comp` (GEN1) or
+`agx3c_legacy_leaf.comp` (G17S) from the array given to `isim_cmd_build_boxes()`. The instance's offset is
+kept in its instance record, above the four options, and written by the second pass of `isim_instances.comp`. The compiled
+launch reads both in the same places on all four chips. The translated path reads the
 instance's offset as Vulkan's 24-bit SBT record offset. Both kinds must be below 2^24. An index past the table accepts
 nothing (undefined in Metal).
 
@@ -123,12 +131,11 @@ function, which is undefined for a box function.
 
 Refused by name:
 
-* g15s;
 * more than 4 functions, or functions of different kinds in one table;
 * two functions that read one table buffer as different types;
 * a function that writes a table buffer, takes a ray payload, or reads a `constant` reference that needs a constant
   program of its own;
-* offsets of 2^24 and more, and any nonzero offset off G17S;
+* offsets of 2^24 and more;
 * a structure built where the driver could not write its offsets.
 
 **Non-opaque triangles.** Only the GPU sees an instance's options, which beat its geometry's opacity. So the instance pass
@@ -156,8 +163,8 @@ App-side tables of the plain (non-native) translator are not part of this.
 * Intersectors over static instances: the bytes per thread above and one kind of trace. On g15s the driver must name RI92.
 * Mixed requests, instanced queries, motion and other kinds are refused.
 * Fragment stages are decoded and refused.
-* Intersection function tables: g15s and g17s, one table at buffer 1, and only the shapes of "Native wire and launch". The
-  driver must name IF3. Binding a table whose pipeline is not native, visible function tables in ray-tracing kernels, and
+* Intersection function tables: one table at buffer 1, and only the shapes of "Native wire and launch". The driver must
+  name the chip's word there. Binding a table whose pipeline is not native, visible function tables in ray-tracing kernels, and
   curves are refused.
 
 ## g17s

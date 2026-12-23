@@ -25,7 +25,7 @@ HANDLES_DRIVER = LITERALS_DRIVER + " HD"
 INSTANCE_DRIVER = HANDLES_DRIVER + " RI92"
 QUERY_DRIVER = HANDLES_DRIVER + " RQ3"
 RQ_DRIVER = INSTANCE_DRIVER + " RQ3"
-ALL_DRIVER = RQ_DRIVER + " IF3 IB3 CP"
+ALL_DRIVER = RQ_DRIVER + " IF3 IB3 IF3H IB3G CP"
 # compute.py of int-3.5-c2's worker (cf2cd30d): 1024 threads at any register count, whatever the driver.
 OCCUPANCY_WORKER = '''MAX_THREADS = 1024
 ACCEPT_FORMS = (("CH", "the texture heap", None), ("CL", "the literal address range", None))
@@ -73,21 +73,26 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(run(HERE, "g17s", "--accept", INSTANCE_DRIVER)[0], 1)
         self.assertEqual(run(HERE, "g17s", "--accept", QUERY_DRIVER)[0], 0)
         self.assertEqual(run(HERE, "g15s", "--accept", QUERY_DRIVER)[0], 1)
-        self.assertEqual([r[0] for r in contract.missing(rows, HANDLES_DRIVER)], ["RQ3", "IF3", "IB3", "CP", "RI92"])
+        self.assertEqual([r[0] for r in contract.missing(rows, HANDLES_DRIVER)], ["RQ3", "IF3", "IF3H", "IB3", "IB3G", "CP", "RI92"])
         self.assertEqual(run(HERE, "g15s", "--accept", HANDLES_DRIVER)[0], 1)
         self.assertEqual(run(HERE, "g16g", "--accept", HANDLES_DRIVER)[0], 0)
-        self.assertEqual([r[0] for r in contract.missing(rows, LITERALS_DRIVER)], ["RQ3", "IF3", "IB3", "HD", "CP", "RI92"])
-        self.assertEqual(sorted(r[0] for r in contract.missing(rows, THREADS_DRIVER)), ["CP", "HD", "IB3", "IF3", "LS", "RI92", "RQ3"])
-        self.assertEqual(sorted(r[0] for r in contract.missing(rows, UNNAMED_DRIVER)), ["CP", "HD", "IB3", "IF3", "LS", "RI92", "RQ3", "T1"])
-        self.assertEqual(sorted(r[0] for r in contract.missing(rows, OCCUPANCY_DRIVER)), ["CP", "HD", "IB3", "IF3", "LS", "RI92", "RQ3", "T1"])
-        # Linked intersection functions: named where a driver lacks them, on the two chips that have them, and
-        # required of none while they are a trial.
+        self.assertEqual([r[0] for r in contract.missing(rows, LITERALS_DRIVER)], ["RQ3", "IF3", "IF3H", "IB3", "IB3G", "HD", "CP", "RI92"])
+        self.assertEqual(sorted(r[0] for r in contract.missing(rows, THREADS_DRIVER)), ["CP", "HD", "IB3", "IB3G", "IF3", "IF3H", "LS", "RI92", "RQ3"])
+        self.assertEqual(sorted(r[0] for r in contract.missing(rows, UNNAMED_DRIVER)), ["CP", "HD", "IB3", "IB3G", "IF3", "IF3H", "LS", "RI92", "RQ3", "T1"])
+        self.assertEqual(sorted(r[0] for r in contract.missing(rows, OCCUPANCY_DRIVER)), ["CP", "HD", "IB3", "IB3G", "IF3", "IF3H", "LS", "RI92", "RQ3", "T1"])
+        # Linked intersection functions: named where a driver lacks them, by the word of the chip, and required of
+        # none while they are a trial. The two of G17P and the M4 say nothing about the other two, nor they about them.
         self.assertEqual([r for r in rows if r[0] == "IF3"], [("IF3", "linked intersection functions", "trial")])
         for chip, driver, lacks in (("g15s", INSTANCE_DRIVER, True), ("g17s", QUERY_DRIVER, True),
-                                    ("g15s", ALL_DRIVER, False), ("g16g", HANDLES_DRIVER, False)):
+                                    ("g15s", ALL_DRIVER, False), ("g16g", HANDLES_DRIVER, True),
+                                    ("g17p", ALL_DRIVER, False)):
             code, out, _ = run(HERE, chip, "--accept", driver)
             self.assertEqual(code, 0, out)
-            self.assertEqual("lacks IF3 (linked intersection functions): a trial form" in out, lacks)
+            word, what = (("IF3H", "linked intersection functions on G16G and G17P") if chip in ("g16g", "g17p") else
+                          ("IF3", "linked intersection functions"))
+            self.assertEqual(f"lacks {word} ({what}): a trial form" in out, lacks)
+            self.assertEqual("behind an instance" in out, lacks)
+            self.assertNotIn(f"lacks {'IF3 ' if word == 'IF3H' else 'IF3H '}", out)
         # A driver without an accept string takes ISR1 alone: every compute token is missing.
         self.assertEqual(len(contract.missing(rows, None)), len(rows))
         code, out, _ = run(HERE, "--accept", ALL_DRIVER)
@@ -136,7 +141,7 @@ class ContractTests(unittest.TestCase):
         self.assertEqual([r[0] for r in contract.worker_contract(bounded)[1]], ["ISC1", "CH", "CL", "CF"])
 
     def test_one_chip_fails(self):
-        drivers = self.driver("g15s", INSTANCE_DRIVER + " IF3 CP")
+        drivers = self.driver("g15s", INSTANCE_DRIVER + " IF3 IB3G CP")
         self.driver("g17p", UNNAMED_DRIVER)
         code, out, _ = run(HERE, "g15s", "g17p", "--driver", drivers)
         self.assertEqual(code, 1)

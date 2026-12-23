@@ -32,10 +32,13 @@ NO_RECORD = 0xFFFFFFFF
 PERSPECTIVE, FLAT, LINEAR = 0, 1, 2
 # Coefficient sources (kind, index, width) that the rasterizer generates.
 W, Z, COORD, PRIMITIVE = (0, 0, 1), (6, 0, 1), (5, 0, 2), (7, 0, 1)
+# [[barycentric_coord]]: the weights of vertices 0 and 1; the function takes the third from 1. The perspective-correct ones
+# are over w. Apple's code multiplies them by w where the fragment reads 1/W for something else too, and else does not.
+BARY, BARY_LINEAR = (8, 0, 2), (8, 1, 2)
 # Linkage blob version 2: binding codes and fixed specs of those sources.
 # User varyings use their physical slot (0..31) as the code.
-CODES = {W: 0xF0, Z: 0xF1, COORD: 0xF2, PRIMITIVE: 0xF3}
-SPECS = {W: 0, Z: 0, COORD: 1, PRIMITIVE: FLAT << 2}
+CODES = {W: 0xF0, Z: 0xF1, COORD: 0xF2, PRIMITIVE: 0xF3, BARY: 0xF4, BARY_LINEAR: 0xF5}
+SPECS = {W: 0, Z: 0, COORD: 1, PRIMITIVE: FLAT << 2, BARY: 1, BARY_LINEAR: LINEAR << 2 | 1}
 # Version 2 header flags.
 POINT_SIZE, LAYER, VIEWPORT = 1, 2, 4
 
@@ -112,7 +115,7 @@ def interface(vertex, fragment, cf, arch=None):
             pass
         elif source == Z and sources in ([], [W]):
             pass
-        elif source in (COORD, PRIMITIVE) and source not in sources:
+        elif source in (COORD, PRIMITIVE, BARY, BARY_LINEAR) and source not in sources:
             pass
         elif kind == 1 and index in argument and argument[index] not in widths:
             source = argument[index]
@@ -191,6 +194,9 @@ def _initializers(f):
             fields = ".slot = VARYING_SLOT_PNTC, .smooth = true"
         elif source == PRIMITIVE:
             fields = ".slot = VARYING_SLOT_PRIMITIVE_ID"
+        elif source in (BARY, BARY_LINEAR):
+            slot_name, persp = ("LINEAR", 0) if source == BARY_LINEAR else ("PERSP", 1)
+            fields = f".slot = AGX_BARYCENTRIC_{slot_name}_SLOT, .smooth = true, .perspective = {persp}, .barycentric = 1"
         else:
             mode = inputs[source][2]
             fields = f".slot = {slot[source]}, .smooth = {int(mode != FLAT)}, .perspective = {int(mode == PERSPECTIVE)}"
@@ -198,7 +204,9 @@ def _initializers(f):
         bindings.append(f"{{.cf_base = {base}, .count = {width}, {fields}}},")
         base += width
     fs = [f"s->b.info.varyings.fs = (struct agx_varyings_fs){{.nr_cf = {f['count']}, "
-          f".nr_bindings = {len(bindings)}, .reads_z = {reads_z}, .bindings = {{", *bindings, "}};"] if bindings else []
+          f".nr_bindings = {len(bindings)}, .reads_z = {reads_z}, "
+          f".reads_barycentrics = {int(BARY in f['sources'] or BARY_LINEAR in f['sources'])}, .bindings = {{",
+          *bindings, "}};"] if bindings else []
     vs = ["struct agx_unlinked_uvs_layout *uvs = &s->info.uvs;",
           "uvs->components[VARYING_SLOT_POS] = 4;",
           "s->b.info.outputs = VARYING_BIT_POS;"]

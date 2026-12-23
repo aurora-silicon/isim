@@ -32,8 +32,9 @@
 #                   meanwhile (isim boot, view, resume) is left up
 #   status [--cpu]  up or down, processes, PSS, CPU (--cpu: a 1 s sample too), frames, boot times
 #   doctor [--fix] [--du]   what this host has and lacks: Darling install and holder, user namespaces, runtime, golden,
-#                   Vulkan (ICD and device), mtlvk, isim-view and Wayland, audio (every sink 0 % and muted; --fix mutes
-#                   them), free disk (--du: the work dir's size too), page size, systemd user manager, toolchain
+#                   Vulkan (ICD and device), whether the native build supports this GPU and its firmware, mtlvk,
+#                   isim-view and Wayland, audio (every sink 0 % and muted; --fix mutes them), free disk (--du: the work
+#                   dir's size too), page size, systemd user manager, toolchain
 #   help
 #
 # DEVICE: a name under $ISIM_WORK/devices (default iphone, or $ISIM_DEVICE) or a path. An x86sim device
@@ -55,6 +56,8 @@ TREE=${ISIM_DARLING_TREE:-$W/dinst/opt}
 die() { echo "isim: $*" >&2; exit 1; }
 . "$N/native-env.sh"
 native_env
+# shellcheck source=cores.sh
+. "$N/cores.sh"
 setdev() {
 	case $1 in */*) DEV=${1%/} ;; *) DEV=$W/devices/$1 ;; esac
 	case $DEV in /*) ;; *) DEV=$PWD/$DEV ;; esac
@@ -393,6 +396,7 @@ cmd_view() {
 	[ -x "$bin" ] || die "no isim-view (tools/native/build.sh viewer, or ISIM_VIEW_BIN)"
 	[ -n "${WAYLAND_DISPLAY:-}" ] || [ -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/wayland-0" ] || die "no Wayland session"
 	[ -d "$DEV" ] || die "no device $DEV (isim boot)"
+	cores_ask
 	[ -z "$XDEV" ] && [ "${ISIM_PARK_ON_CLOSE:-1}" != 0 ] || exec "$bin" "$DEV" "$@"
 	# a parked device thaws when its window opens, and parks again when its last window closes: no window, no wakeups
 	want
@@ -744,7 +748,7 @@ ok() { echo "ok    $*"; }
 warn() { echo "warn  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
 cmd_doctor() {
-	local fix= du= a m p s v f icds= free mute
+	local fix= du= a m p s v f icds= free mute rc=0
 	for a in "$@"; do
 		case $a in --fix) fix=1 ;; --du) du=1 ;; *) die "usage: isim doctor [--fix] [--du]" ;; esac
 	done
@@ -778,14 +782,53 @@ cmd_doctor() {
 	done
 	[ -n "$icds" ] && ok "vulkan ICDs:$icds" || fail "vulkan: no ICD (Mesa's Vulkan drivers: vulkan-asahi / mesa-vulkan-drivers)"
 	if command -v vulkaninfo > /dev/null; then
-		v=$(timeout 15 vulkaninfo --summary 2>/dev/null | sed -n 's/^[[:space:]]*\(deviceName\|driverName\)[[:space:]]*= \(.*\)/\2/p' | paste -sd' ' -)
-		case $v in
-		"") fail "vulkan: vulkaninfo finds no device" ;;
-		*[Hh]oneykrisp* | *[Aa]sahi*) ok "vulkan devices: $v" ;;
-		*) case $m in aarch64 | arm64) warn "vulkan devices: $v (no Honeykrisp: Metal runs on the CPU or not at all)" ;; *) ok "vulkan devices: $v" ;; esac ;;
+		# "NAME (DRIVER)" of each device, and in s what they are: apple (Mesa names the Mac's own GPU "Apple M3 Pro
+		# (G15S B1)", whatever the driver is called), gpu (another one) and cpu (a software driver, as llvmpipe is)
+		v=$(timeout 15 vulkaninfo --summary 2>/dev/null | awk -F ' = ' '
+			function device() {
+				if (name == "") return
+				kind = type ~ /_CPU$/ ? "cpu" : name ~ /^Apple / ? "apple" : "gpu"
+				kinds = kinds " " kind
+				list = list (list == "" ? "" : ", ") name (driver == "" ? "" : " (" driver ")")
+				name = type = driver = ""
+			}
+			{ key = $1; gsub(/[[:space:]]/, "", key) }
+			key ~ /^GPU[0-9]+:$/ { device() }
+			key == "deviceType" { type = $2 }
+			key == "deviceName" { name = $2 }
+			key == "driverName" { driver = $2 }
+			END { device(); if (list != "") print kinds " |" list }')
+		s=${v%%|*} v=${v#*|}
+		case $m:$s in
+		*:) fail "vulkan: vulkaninfo finds no device" ;;
+		aarch64:*apple* | arm64:*apple*) ok "vulkan devices: $v" ;;
+		aarch64:*gpu* | arm64:*gpu*) warn "vulkan devices: $v (none is the Mac's own GPU)" ;;
+		aarch64:* | arm64:*) warn "vulkan devices: $v (software only: Metal runs on the CPU)" ;;
+		*) ok "vulkan devices: $v" ;;
 		esac
 	else
 		warn "vulkan: no vulkaninfo to list the devices"
+	fi
+	# gpuchip.py's status: 3 a chip the native build does not support, 4 no Apple GPU; the rest is an error
+	v=$(python3 -B "$N/../../tests/metal/native/gpuchip.py" 2>&1) || rc=$?
+	case $rc in
+	0) s=${v% untested}
+		case $s in # "g17p g16s": the hardware's own name is another one
+		*' '*) f=${s#* } s=${s% *} s="runs this GPU, ${f^^}, as ${s^^}" ;;
+		*) s="supports this GPU, ${s^^}" ;;
+		esac
+		case $v in
+		*' untested') warn "native build: $s, but is not tested on it yet" ;;
+		*) ok "native build: $s" ;;
+		esac ;;
+	3) if [ -n "${ISIM_AGX_SOCKET:-}" ]; then fail "native build: does not support this GPU, ${v^^}: go back to the default build (docs/NATIVE.md, Native AGX)"
+		else warn "native build: does not support this GPU, ${v^^}: use the default build"; fi ;;
+	4) ;;
+	*) warn "native build: ${v##*$'\n'}" ;;
+	esac
+	if [ "$rc" = 0 ]; then # a chip it supports: the M3 generation needs the GPU firmware of macOS 27.2 too
+		python3 -B "$N/../../tests/metal/native/gpuchip.py" --compute > /dev/null 2>&1 || rc=$?
+		[ "$rc" != 3 ] || warn "gpu firmware: the native build needs the GPU firmware of macOS 27.2 here, and a kernel that reports it. Without, Mesa refuses most native shaders, for drawing too; the default build works. To upgrade: sudo aurora-stub upgrade-stub --version beta (package aurora-stub-tools)"
 	fi
 	ls /dev/dri/renderD* > /dev/null 2>&1 && ok "render nodes: $(cd /dev/dri && echo renderD*)" || warn "render nodes: none in /dev/dri"
 	f=${ISIM_MTLVK_BIN:-$N/../../linux/mtlvk/target/release/mtlvk}

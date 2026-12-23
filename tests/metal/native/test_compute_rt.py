@@ -404,14 +404,15 @@ class IntersectionFunctionTests(unittest.TestCase):
             31: 64, 38: 20 if skip else 12, 40: 1, 42: 20 if skip else 12}})
         return md, kernel(linker={27: driver, 35: instance, 32: 232 if instance else 112})[1]
 
-    def test_table_profiles_name_their_chip(self):
-        for driver, instance, chip in ((40, 0, "g17s"), (72, 1, "g17s"), (72, 0, "g15s"), (92, 1, "g15s")):
+    def test_table_profiles_name_their_chips(self):
+        gen1 = ("g15s", "g16g", "g17p")
+        for driver, instance, chips in ((40, 0, ("g17s",)), (72, 1, ("g17s",)), (72, 0, gen1), (92, 1, gen1)):
             with self.subTest(driver=driver, instance=instance):
-                skip = (120,) if chip == "g17s" else ()
+                skip = (120,) if chips == ("g17s",) else ()
                 md, ld = self.table_kernel(driver, instance, skip)
                 plan = compute.inspect(md, ld, "k", ift=True)
                 self.assertEqual((plan["pointers"], plan["intersection"]),
-                                 ([(0, 168, 0), (1, 176, 0)], (chip, bool(instance))))
+                                 ([(0, 168, 0), (1, 176, 0)], (chips, bool(instance))))
                 with self.assertRaisesRegex(ValueError, "intersection function table"):
                     compute.inspect(md, ld, "k")
                 # The other chip's runtime words with this payload.
@@ -419,21 +420,23 @@ class IntersectionFunctionTests(unittest.TestCase):
                 try:
                     named = compute.inspect(*other, "k", ift=True)["intersection"][0]
                 except ValueError:
-                    named = None
-                self.assertNotEqual(named, chip)
+                    named = ()
+                self.assertFalse(set(named) & set(chips))
                 trailer = b"ISF1" + pack("<BBH", 1, 0, 1)
-                accept = {"ISC1", "RT", "CF", "RI92", "IF3"}
-                recipe = compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer, accept=(accept, set()))
-                self.assertEqual(recipe[84], plan["flags"] | compute.FLAG_LINKED)
-                for missing in ("ISC1", "RT", "CF", "IF3"):
-                    with self.assertRaisesRegex(ValueError, "IF3"):
-                        compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer,
-                                       accept=(accept - {missing}, set()))
-                with self.assertRaisesRegex(ValueError, "IF3"):
-                    compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer)
+                accept = {"ISC1", "RT", "CF", "RI92", "IF3", "IF3H"}
+                for chip in chips:
+                    recipe = compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer, accept=(accept, set()))
+                    self.assertEqual((recipe[4:8], recipe[84]), (chip.encode(), plan["flags"] | compute.FLAG_LINKED))
+                    word = "IF3H" if chip in ("g16g", "g17p") else "IF3"
+                    for missing in ("ISC1", "RT", "CF", word):
+                        with self.assertRaisesRegex(ValueError, rf"\({word}\)"):
+                            compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer,
+                                           accept=(accept - {missing}, set()))
+                    with self.assertRaisesRegex(ValueError, rf"\({word}\)"):
+                        compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer)
                 with self.assertRaisesRegex(ValueError, "without its linked programs"):
                     compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), accept=(accept, set()))
-                for wrong in {"g15s", "g16g", "g17p", "g17s"} - {chip}:
+                for wrong in {*gen1, "g17s"} - {*chips}:
                     with self.assertRaisesRegex(ValueError, "intersection function table on " + wrong):
                         compute.encode(wrong, plan, bytes(256), 64, 8, bytes(32), trailer, accept=(accept, set()))
         for driver, instance in ((40, 1), (92, 0), (276, 0), (244, 0), (88, 0)):
@@ -490,6 +493,19 @@ class IntersectionFunctionTests(unittest.TestCase):
                              dict(names={0: "_agc.main"})):
                     with self.assertRaisesRegex(ValueError, "leaf identity"):
                         decode(md, **args)
+
+    def test_a_driver_names_what_it_launches_on_the_chip(self):
+        plan = {"flags": compute.FLAG_RAY_TRACING, "pointers": [], "ranges": [], "constants": [], "intersection": ((), True)}
+        words = {"g15s": ("IF3", "IB3G"), "g16g": ("IF3H", "IB3G"), "g17p": ("IF3H", "IB3G"), "g17s": ("IF3", "IB3")}
+        for chip, (plain, boxes) in words.items():
+            for behind, needed in ((False, {plain}), (True, {plain, boxes})):
+                with self.subTest(chip=chip, behind=behind):
+                    named = plan | {"chip": chip, "instance_boxes": behind}
+                    compute.check_accepted(named, ({"ISC1", "RT"} | needed, set()))
+                    for word in needed:
+                        others = set(compute.RT_TRIALS) - {word}
+                        with self.assertRaisesRegex(ValueError, rf"\({word}\)"):
+                            compute.check_accepted(named, ({"ISC1", "RT"} | others, set()))
 
     def test_duplicate_data_sections_preserve_order(self):
         header = pack("<8I", 0xfeedfacf, 0x1000013, 355, 1, 1, 232, 0, 0)

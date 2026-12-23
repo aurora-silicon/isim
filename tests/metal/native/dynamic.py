@@ -422,10 +422,10 @@ def accepted(path):
 
 
 def tile_strip(chip, accept):
-    """A v2 strip needs both the dispatch record and the chip's driver support."""
+    """Whether a driver draws a tile function as a strip (DISPATCH v2): form TQ, which drivers from before one build
+    for all chips also name where they lack the passes behind it. A driver that has them on every chip adds TQ3."""
     forms, tags = accept
-    return (DISPATCH in tags and "TQ" in forms
-            and (chip == "g15s" or (chip == "g17s" and "TQ3" in forms)))
+    return DISPATCH in tags and "TQ" in forms and (chip == "g15s" or "TQ3" in forms)
 
 
 def tile_compute(chip, accept):
@@ -455,6 +455,15 @@ def check_linkage(blob, accept):
     version = blob[0] if blob else 1
     if version != 1 and f"L{version}" not in accept[0]:
         raise ValueError(f"driver accepts linkage 1, worker emits linkage {version}")
+    if version == 2 and {0xF4, 0xF5} & set(blob[7::2]):
+        check_barycentric(accept)
+
+
+def check_barycentric(accept):
+    """Refuse, by name, a fragment that reads [[barycentric_coord]] for a driver whose linkage blobs have no code for the
+    rasterizer's weights."""
+    if "BC" not in accept[0]:
+        raise ValueError("driver accepts no barycentric coordinates (BC)")
 
 
 def check_colourless(accept):

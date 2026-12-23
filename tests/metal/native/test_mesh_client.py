@@ -68,12 +68,12 @@ int main(void)
 			uint64_t n = unhex(strtok(NULL, " "));
 			printf("%d\n", xms_has_marker(buf, n));
 		} else if (!strcmp(w, "consts")) {
-			printf("%#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %d %d %d %d\n", XMS_BUFFER, XMS_BUFFER_OFFSET, XMS_BYTES,
-				XMS_TEXTURE, XMS_SAMPLER, XMS_DRAW, XMS_DRAW_INDIRECT, XMS_REFUSE, XMS_LAST, XMS_RESERVED_LAST,
+			printf("%#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %d %d %d %d\n", XMS_BUFFER, XMS_BUFFER_OFFSET, XMS_BYTES,
+				XMS_TEXTURE, XMS_SAMPLER, XMS_DRAW, XMS_DRAW_INDIRECT, XMS_REFUSE, XMS_OBJECT_MEMORY, XMS_LAST, XMS_RESERVED_LAST,
 				XMS_STAGE_OBJECT, XMS_STAGE_MESH, XMS_DRAW_THREADGROUPS, XMS_DRAW_THREADS);
-			printf("%zu %zu %zu %zu %zu %zu %zu %zu %d %s\n", sizeof(struct xms_buffer), sizeof(struct xms_buffer_offset),
+			printf("%zu %zu %zu %zu %zu %zu %zu %zu %zu %d %s\n", sizeof(struct xms_buffer), sizeof(struct xms_buffer_offset),
 				sizeof(struct xms_bytes), sizeof(struct xms_texture), sizeof(struct xms_sampler), sizeof(struct xms_draw),
-				sizeof(struct xms_draw_indirect), sizeof(struct xms_refuse), XMS_MESH_RPD_MARKER_LEN, XMS_MESH_RPD_MARKER);
+				sizeof(struct xms_draw_indirect), sizeof(struct xms_refuse), sizeof(struct xms_object_memory), XMS_MESH_RPD_MARKER_LEN, XMS_MESH_RPD_MARKER);
 		}
 	}
 	return 0;
@@ -82,6 +82,7 @@ int main(void)
 
 XMS_BUFFER, XMS_BUFFER_OFFSET, XMS_BYTES, XMS_TEXTURE = 0x584d0001, 0x584d0002, 0x584d0003, 0x584d0004
 XMS_SAMPLER, XMS_DRAW, XMS_DRAW_INDIRECT, XMS_REFUSE = 0x584d0005, 0x584d0006, 0x584d0007, 0x584d0008
+XMS_OBJECT_MEMORY = 0x584d0009
 OBJECT, MESH = 2, 3
 # MetalSerializer's own render command types end at 0x98 (its decoder's jump table): two of them
 APPLE_DRAW, APPLE_BUFFER = 0x10, 0x98
@@ -121,10 +122,10 @@ class MeshStream(unittest.TestCase):
     def test_numbers(self):
         types, sizes = self.ask("consts")
         self.assertEqual(types.split(), ["0x584d0001", "0x584d0002", "0x584d0003", "0x584d0004", "0x584d0005",
-                                         "0x584d0006", "0x584d0007", "0x584d0008", "0x584d0008", "0x584d00ff",
+                                         "0x584d0006", "0x584d0007", "0x584d0008", "0x584d0009", "0x584d0009", "0x584d00ff",
                                          "2", "3", "0", "1"])
         # the payload layouts the header documents, which metalhostd reads with memcpy
-        self.assertEqual(sizes.split(), ["24", "16", "16", "16", "24", "40", "40", "4", "16", "x86sim-mesh-rpd"])
+        self.assertEqual(sizes.split(), ["24", "16", "16", "16", "24", "40", "40", "4", "8", "16", "x86sim-mesh-rpd"])
 
     def test_find(self):
         a = command(APPLE_DRAW, b"\1" * 20) + command(APPLE_BUFFER, b"\2" * 12)
@@ -176,8 +177,10 @@ class MeshStream(unittest.TestCase):
         self.assertTrue(self.ok(XMS_REFUSE, struct.pack("<I", 0)))
         self.assertFalse(self.ok(XMS_REFUSE, struct.pack("<I", 4) + b"why"))
         self.assertFalse(self.ok(XMS_REFUSE, b""))
+        self.assertTrue(self.ok(XMS_OBJECT_MEMORY, struct.pack("<II", 2, 4096)))
+        self.assertFalse(self.ok(XMS_OBJECT_MEMORY, struct.pack("<I", 2)))
         # a type a newer libsimshim might write: not read
-        self.assertFalse(self.ok(XMS_REFUSE + 1, struct.pack("<I", 0) * 16))
+        self.assertFalse(self.ok(XMS_OBJECT_MEMORY + 1, struct.pack("<I", 0) * 16))
         self.assertFalse(self.ok(APPLE_DRAW, struct.pack("<I", 0) * 16))
 
     def test_sizes(self):
@@ -403,6 +406,26 @@ class MeshWire(unittest.TestCase):
         self.assertRegex(build, r"simshim_mesh\.m simshim_meshstream\.h simshim_meshcc\.h")
         self.assertRegex(build, r'-C "\$X/host/simshim/compat" [^|]*\bsimshim_meshstream\.h')
         self.assertIn('"host/simshim/compat/simshim_meshstream.h"', read("tests", "ci", "guest-binaries.toml"))
+
+    def test_a_pipeline_for_more_views_is_refused_when_it_is_made(self):
+        """A mesh draw is repeated for a second view and no more: metalhostd refuses a pipeline for more, with a reason,
+        before mtlvk sees it. The descriptor's count reaches it (simshim_mesh.m's mesh_fields)."""
+        src = read("host", "metalhostd", "vkmtl.m")
+        body = src[src.index("- (id<MTLRenderPipelineState>)vkMeshWithDescriptor:(MTLMeshRenderPipelineDescriptor*)d error:(NSError**)error {"):]
+        gate = re.search(r"if \(d\.maxVertexAmplificationCount > 2\) \{(.*?)\n\t\}", body, re.S)
+        self.assertIsNotNone(gate, "no refusal of more than two views")
+        self.assertLess(gate.start(), body.index("vk_call(VKMTL_MESH_RPS_NEW"))
+        self.assertRegex(gate[1], r"\*error = vk_error\(MTLLibraryErrorDomain")
+        self.assertRegex(gate[1], r"return nil;")
+        self.assertIn('{ "maxVertexAmplificationCount", "setMaxVertexAmplificationCount:", "Q" }', read("host", "simshim", "compat", "simshim_mesh.m"))
+
+    def test_a_compile_that_runs_on_defers_the_reply(self):
+        """mtlvk answers a mesh pipeline when its compile is done, and serves the app's other requests meanwhile"""
+        conn = read("linux", "mtlvk", "src", "conn.rs")
+        arm = conn[conn.index("            MESH_RPS_NEW => {"):conn.index("            DSS_NEW => {")]
+        self.assertRegex(arm, r"if made\.is_err\(\) && compile_runs_on\(\) \{\s*return None;")
+        self.assertLess(arm.index("compile_runs_on()"), arm.index("RpsFailed"))
+        self.assertRegex(conn, r"if let \(RPS_NEW \| MESH_RPS_NEW \|[^,]*, true, None, Some")
 
     def test_stages_match_the_wire(self):
         proto = read("host", "metalhostd", "vkmtl_proto.h")

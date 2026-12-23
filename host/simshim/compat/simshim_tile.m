@@ -34,7 +34,9 @@
 // - the encoder's tileWidth and tileHeight answer the pass's tile size (xt_tile_size): MetalSerializer's encoder
 //   declares both, answers them, and never sets them. They are set as MTLSimCommandBuffer makes the encoder, which it
 //   does for a parallel render encoder's too. The usual dispatchThreadsPerTile:{enc.tileWidth, enc.tileHeight, 1}
-//   covers each tile so.
+//   covers each tile so. What the pass itself names (its tile size, imageblockSampleLength and threadgroupMemoryLength)
+//   goes in front of the encoder's first tile dispatch (XT_PASS): MetalSerializer's copy of the descriptor leaves all
+//   four out, and nothing but a tile dispatch depends on them.
 // A method is replaced or added only where the runtime's is the one described above (its own aborting entry point,
 // MetalSerializer's raising method, its own 0 answer, none at all) and its type encoding is the one written for (for
 // one it has none of, the protocol's where this runtime's Metal declares it, else the SDK's: iOS 27.3's
@@ -589,6 +591,17 @@ static void enc_tgmem(id self, SEL _cmd, NSUInteger length, NSUInteger offset, N
 	if (c) *c = (struct xt_tgmem){ (uint32_t)index, (uint32_t)length, (uint32_t)offset };
 }
 
+static char k_pass;  // on an encoder: the struct xt_pass its first tile dispatch sends (cb_render_encoder), as NSData
+
+static void xt_send_pass(id enc)
+{
+	NSData* pass = objc_getAssociatedObject(enc, &k_pass);
+	if (!pass) return;
+	struct xt_pass* c = xt_cmd(enc, XT_PASS, sizeof *c);
+	if (c) memcpy(c, [pass bytes], sizeof *c);
+	objc_setAssociatedObject(enc, &k_pass, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 // dispatchThreadsPerTile:, written as MetalSerializer writes a draw: handleSplits (the encoder's state again after its
 // stream split) then the command, twice
 static void enc_dispatch(id self, SEL _cmd, MTLSize s)
@@ -597,6 +610,7 @@ static void enc_dispatch(id self, SEL _cmd, MTLSize s)
 		xt_refuse(self, "%s: a size past 32 bits", sel_getName(_cmd));
 		return;
 	}
+	xt_send_pass(self);
 	for (int i = 0; i < 2; i++) {
 		if (!((BOOL(*)(id, SEL))objc_msgSend)(self, s_splits)) continue;
 		struct xt_dispatch* c = ((void* (*)(id, SEL, uint64_t, uint32_t))objc_msgSend)(self, s_bytes, sizeof *c, XT_DISPATCH);
@@ -637,8 +651,12 @@ static ptrdiff_t off_tile_width, off_tile_height;  // MTLSerializerRenderCommand
 static id cb_render_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* d)
 {
 	id enc = ((id(*)(id, SEL, id))cb_render_was)(self, _cmd, d);
-	if (enc && d)
-		shim_tile_size(d, (NSUInteger*)((char*)enc + off_tile_width), (NSUInteger*)((char*)enc + off_tile_height));
+	if (!enc || !d) return enc;
+	shim_tile_size(d, (NSUInteger*)((char*)enc + off_tile_width), (NSUInteger*)((char*)enc + off_tile_height));
+	struct xt_pass c = { [d tileWidth], [d tileHeight], [d imageblockSampleLength], [d threadgroupMemoryLength] };
+	if (c.tile_width || c.tile_height || c.sample_length || c.threadgroup_length)
+		objc_setAssociatedObject(enc, &k_pass, [CLS(NSData) dataWithBytes:&c length:sizeof c],
+		                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 	return enc;
 }
 
