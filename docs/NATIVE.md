@@ -17,7 +17,9 @@ on M3 Pro and M5 Pro so far. M4 Pro and M4 Max are untested.
 
 ## Quick start
 
-After a build (`tools/native/build.sh`, see "Building and running"), on the aarch64 Mac:
+After a build (see "Building and running"), on the aarch64 Mac. Before the first `isim view`, run `tools/native/build.sh viewer`.
+Before the first `isim dev`, run `tools/native/toolchain.sh` ("App dev loop"). That one needs Apple's `Xcode_27.3.xip` in
+`~/Downloads`, and to download it you need a free Apple ID.
 
 ```sh
 tools/native/isim doctor                    # what is missing: Darling, holder, runtime, Vulkan, audio muted, disk
@@ -198,15 +200,26 @@ imageblocks in a render pass and, in the ray tracing test build, intersection fu
 tiles of 16x16 or 32x32 pixels, no other size. Sparse resources need a kernel driver with GPU soft faults, and on G15S and
 G16G that driver has to be `aurora-agx`.
 
-**Steps 1 to 4 were followed from a clean checkout on an x86_64 build host, all but the boot in step 1. That boot and
-steps 5 and 6 need the Mac, and nobody has yet followed them there from a clean checkout.**
+**Followed on an M3 Pro on 22 December 2026, from a clean checkout to a complete Home screen, with nothing refused.** Darling
+was built on that Mac. No other Mac has been through these steps yet, and this wasn't part of the test:
+
+- The iOS runtime was already on the Mac, so the 9 GB download wasn't repeated.
+- All packages were installed before, so the package lists haven't been tried on an empty system.
+- Some steps ran side by side and not in this order, and `build.sh` ran step by step, not as one command.
+- The user unit in step 5 and the start at login weren't tried.
+- The default build was only booted with a Darling built elsewhere, from the same commits.
+
+With six fast cores at low priority, the commands took about 45 minutes added up: 9 for isim's sources, 21 for Darling, 7 for
+the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, with nothing compiled yet, reached Home after
+33 seconds.
 
 1. **Build isim** with `tools/native/build.sh` and boot it once ("Building and running").
 2. **Borealis with the native import.** It is a tag of its own in aurora-silicon/mesa, for this version of isim: the branch
-   `aurora-wip` takes that code in parts and doesn't have all of it yet.
+   `aurora-wip` takes that code in parts and doesn't have all of it yet. Clone it next to the isim checkout, not into it.
+   `--depth 1` leaves out Mesa's history: 409 MB instead of 1.2 GB.
 
    ```sh
-   git clone --branch isim-native-13-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
+   git clone --depth 1 --branch isim-native-13-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
    meson setup build -Dvulkan-drivers=aurora -Dgallium-drivers= -Dplatforms=x11,wayland \
        -Dmesa-clc=enabled -Dprecomp-compiler=enabled && ninja -C build
    ```
@@ -218,11 +231,15 @@ steps 5 and 6 need the Mac, and nobody has yet followed them there from a clean 
    distributions. Your distribution's build dependencies for Mesa cover most of it: `dnf builddep mesa` on Fedora, the
    `makedepends` of the `mesa` package on Arch.
 
-   Do not install this driver system-wide. Point an overlay at it, with an absolute path:
+   The driver is `build/src/aurora/vulkan/libvulkan_aurora.so` in the Mesa tree. Do not install it system-wide. Point an
+   overlay at it, with an absolute path. Still in the Mesa tree:
 
    ```sh
-   echo '{"file_format_version":"1.0.0","ICD":{"library_path":"/abs/libvulkan_aurora.so","api_version":"1.4.0"}}' > overlay.json
+   printf '{"file_format_version":"1.0.0","ICD":{"library_path":"%s","api_version":"1.4.0"}}\n' \
+       "$PWD/build/src/aurora/vulkan/libvulkan_aurora.so" > overlay.json
    ```
+
+   Then go back to the isim checkout. All further steps start there.
 3. **mtlvk,** in a target directory of its own, so that it does not replace the default build's:
 
    ```sh
@@ -235,6 +252,14 @@ steps 5 and 6 need the Mac, and nobody has yet followed them there from a clean 
    ```sh
    cli/x86sim dev setup sdks             # sdks/MacOSX.sdk: two small libraries for the compiler are built with it
    cli/x86sim dev setup metal --native   # about 840 MB; the Metal toolchain, this Mac's slice of it
+   ```
+
+   `dev setup sdks` looks for the iOS runtime under `runtimes/`, where the `runtime` step puts it, and doesn't know `ISIM_RT`.
+   If you gave step 1 a runtime of your own that way, link it there first:
+
+   ```sh
+   mkdir -p runtimes/ios-27.3-24C64-arm64
+   ln -s "$(realpath ~/isim-native/rt)" runtimes/ios-27.3-24C64-arm64/RuntimeRoot
    ```
 
    The toolchain is Apple's: never pass it on, nor what it compiles.
@@ -275,15 +300,15 @@ steps 5 and 6 need the Mac, and nobody has yet followed them there from a clean 
    WantedBy=default.target
    ```
 6. **Boot with it.** Its settings are the lines of `~/isim-native/native.env` (`$ISIM_WORK/native.env`), which `build.sh` and
-   `isim` read on every start, from a shell or at login:
+   `isim` read on every start, from a shell or at login. `/abs/mesa` is the Mesa tree of step 2:
 
    ```sh
    cat > ~/isim-native/native.env << END
    ISIM_AGX_SOCKET=$HOME/isim-native/agx/oncc.sock
    ISIM_AGX_COMPILER=$PWD/tests/metal/native/oncc_client.py
-   ISIM_AGX_ICD=/abs/libvulkan_aurora.so
+   ISIM_AGX_ICD=/abs/mesa/build/src/aurora/vulkan/libvulkan_aurora.so
    ISIM_MTLVK_BIN=$PWD/linux/mtlvk/target/native-agx/release/mtlvk
-   VK_DRIVER_FILES=/abs/overlay.json
+   VK_DRIVER_FILES=/abs/mesa/overlay.json
    VK_LOADER_LAYERS_DISABLE=~all~
    MESA_SHADER_CACHE_DISABLE=true
    END
@@ -488,20 +513,27 @@ sudo pacman -S --needed bison flex pkgconf xz libcap libbsd dbus fuse2 openssl l
 It has to be FUSE **2** (`libfuse.so`), not FUSE 3, and OpenSSL 3 or newer. For other distributions, Darling's
 [build instructions](https://docs.darlinghq.org/build-instructions.html) have the package names and say what to leave out on arm64.
 
-If there's no iOS runtime on the Mac yet, the `runtime` step downloads 8 GB from Apple.
+If there's no iOS runtime on the Mac yet, the `runtime` step downloads 9 GB from Apple.
 For that it needs [`ipsw`](https://github.com/blacktop/ipsw) and 7-Zip under the name `7z`. Install both first, because the
-step looks for them only after the download. It also needs 45 GB of free disk space, of which about 30 GB stay in use.
-Everything goes under `$ISIM_WORK` (default `~/isim-native`).
+step looks for them only after the download. 7-Zip's own download for Linux has only `7zz`: make a link to it named `7z`.
+The step also needs 45 GB of free disk space, of which about 30 GB stay in use. Sources, builds and, for the native build,
+Mesa and Apple's compiler take about 20 GB more. What isim installs or makes goes under `$ISIM_WORK` (default `~/isim-native`).
 
 Clone with git. GitHub's source archives leave out the submodules, so they can't be built. Don't use
 `--recurse-submodules`: the `fetch` step gets Darling and metal2vulkan, without the nested parts that the build never uses.
 
 ```sh
 git clone --branch isim-native-13-pre1 https://github.com/aurora-silicon/isim.git && cd isim
-tools/native/build.sh                      # fetch darling install holder mtlvk launcher runtime device
-tools/native/build.sh boot screenshot      # boot in the background, wait for the first frame, PNG in $ISIM_WORK/shots/
+ISIM_METAL=all tools/native/build.sh       # fetch darling install holder mtlvk launcher runtime device
+tools/native/build.sh boot home            # boot in the background, wait for Home
+sleep 20                                   # until all icons are drawn
+tools/native/build.sh screenshot           # PNG in $ISIM_WORK/shots/
 tools/native/build.sh measure shutdown
 ```
+
+`ISIM_METAL=all` counts when the phone is made, in the step `device`. Without it, the phone draws on the CPU and apps get no
+Metal. To add it later, stop the phone and make it again: `tools/native/build.sh shutdown`, then
+`ISIM_METAL=all tools/native/build.sh device boot home`. A screenshot taken right after `home` can still show the Apple logo.
 
 | Step | What it does |
 |---|---|
@@ -512,7 +544,7 @@ tools/native/build.sh measure shutdown
 | `shims` | only after changing host/: rebuilds `host/<name>/arm64` and `host/simhost/simhost-arm64` on Linux (needs sdks/). The committed binaries are built by these scripts |
 | `mtlvk`, `launcher` | `cargo build --release` of linux/mtlvk and tools/launcher. On aarch64 the launcher defaults to native mode: no AOT, translator or JIT placement |
 | `runtime` | `$ISIM_RT` if set, else `runtimes/ios-*-$ISIM_RUNTIME_BUILD-arm64`, else `cli/x86sim runtime fetch 24C64` (Apple's CDN, no Apple ID). The result is linked as `$ISIM_WORK/rt` |
-| `device` | `mkdev.py --runtime $ISIM_WORK/rt $ISIM_DEVICE ${ISIM_JOBSET:-sb}` (`ISIM_METAL=all` for Metal) |
+| `device` | `mkdev.py --runtime $ISIM_WORK/rt $ISIM_DEVICE ${ISIM_JOBSET:-lean}` (`ISIM_METAL=all` for Metal) |
 | `boot` | `darling shutdown`, rotates the device's logs, then runs `setsid timeout 1800 darling shell <dev>/boot.sh` (logs in `$ISIM_WORK/runs/`). Starts mtlvk if the device uses Metal, and waits for `simfb.ring` |
 | `home` | waits for backboardd's "Dismissing boot logo" and prints the time since boot |
 | `screenshot`, `measure`, `shutdown` | simfb2png.py on the ring; measure.py inside the holder's namespaces (PSS/RSS/CPU of mldr and darlingserver); stop the container and mtlvk |
