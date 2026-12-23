@@ -445,7 +445,7 @@ start_mtlvk() {
 	local bin sock p t0 cache=${ISIM_MTLVK_CACHE:-$DEV/data/var/isim/mtlvk}
 	bin=$(mtlvk_bin)
 	[ -x "$bin" ] || die "the device uses Metal but mtlvk is not built (step mtlvk, or ISIM_MTLVK_BIN)"
-	sock=$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
+	sock=$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
 		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist")
 	mkdir -p "$W/run" "$W/runs"
 	stop_mtlvk
@@ -463,7 +463,7 @@ start_mtlvk() {
 	# the subshell, systemd-run, setsid and env exec in turn, so $! is mtlvk itself (setsid forks only for a group
 	# leader)
 	[ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$(realpath "$bin")" ] || echo "   (warning: pid $p is not mtlvk yet)"
-	echo "   mtlvk pid $p on $sock, listening after $(python3 -c "import sys,time;print('%.2f' % (time.time() - float(sys.argv[1])))" "$t0") s (cache ${cache})"
+	echo "   mtlvk pid $p on $sock, listening after $(python3 -I -c "import sys,time;print('%.2f' % (time.time() - float(sys.argv[1])))" "$t0") s (cache ${cache})"
 }
 # stop the mtlvk this script started (same pid, still that binary); it quiesces on SIGTERM, writing its pipeline
 # cache, so wait for it (at most 5 s)
@@ -558,7 +558,7 @@ do_boot() {
 	t1b=$(date +%s.%N)
 	echo "$t1b" > "$W/run/frame.t"
 	[ -e "$DEV/simfb.ring" ] || die "no framebuffer after 300 s; see $W/runs/$T.log and $DEV/data/var/log/"
-	echo "   first frame after $(python3 -c "print(round($t1b - $t0b, 2))") s; home screen: tools/native/build.sh screenshot"
+	echo "   first frame after $(python3 -I -c "print(round($t1b - $t0b, 2))") s; home screen: tools/native/build.sh screenshot"
 }
 do_home() {
 	local log=$DEV/data/var/log/com.apple.backboardd.log t0 th
@@ -567,7 +567,7 @@ do_home() {
 	grep -q "Dismissing boot logo" "$log" 2>/dev/null || die "no home screen after ${ISIM_HOME_WAIT:-600} s; see $log"
 	th=$(date +%s.%N)
 	echo "$th" > "$W/run/home.t"
-	echo "   home after $(python3 -c "print(round($th - $t0, 2))") s"
+	echo "   home after $(python3 -I -c "print(round($th - $t0, 2))") s"
 	# half a minute on, the start's own work is done. Not when another boot has begun by then: what its phone starts from
 	# would go back to 0, and all of that phone with it; its own `home` does this
 	(sleep 30; [ "$(cat "$(ls -t "$W"/runs/boot-*.t0 | head -1)")" != "$t0" ] ||
@@ -595,14 +595,29 @@ thaw_prev() {
 # drop_socket_links PREFIX: Darling reaches a socket whose path is too long for Linux through a short link to its directory
 # in /tmp/.x86sim-afu, and removes none (libsystem_kernel's duct.c). So a stop removes those to its own prefix, once that
 # container's darlingserver is gone; the next boot makes what it needs. Other links stay: those phones may run.
+# The folder is shared by all users, as /tmp is. It is opened once, not through a link, and all the rest goes through the
+# open folder; only the user's own links go (the launcher's container.rs does the same). python3 starts in /, not in the
+# folder the user is in.
 drop_socket_links() {
-	local p=${1%/} real l to s i
+	local p=${1%/} real s i
 	real=$(realpath -e "$p" 2>/dev/null) || return 0
 	for i in {1..50}; do
 		for s in /proc/[0-9]*; do ! is_server "${s#/proc/}" "$p" || { sleep 0.1; continue 2; }; done
-		while IFS= read -r -d '' l && IFS= read -r -d '' to; do
-			case $to/ in "$p"/* | "$real"/*) rm -f -- "$l" || true ;; esac
-		done < <(find /tmp/.x86sim-afu -maxdepth 1 -type l -printf '%p\0%l\0' 2>/dev/null)
+		(cd / && python3 - "$p" "$real") <<-'EOF' || echo "   python3 failed: the links of this phone in /tmp/.x86sim-afu stay" >&2
+			import os, sys
+			ours = tuple(d + "/" for d in sys.argv[1:])
+			try:
+			    folder = os.open("/tmp/.x86sim-afu", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+			except OSError:
+			    sys.exit()  # there is none, or something else has its name
+			for name in os.listdir(folder):
+			    try:
+			        mine = os.lstat(name, dir_fd=folder).st_uid == os.geteuid()
+			        if mine and (os.readlink(name, dir_fd=folder) + "/").startswith(ours):
+			            os.unlink(name, dir_fd=folder)
+			    except OSError:
+			        pass  # no link, or gone meanwhile
+		EOF
 		return 0
 	done
 }
@@ -628,7 +643,7 @@ do_shutdown() {
 # pipelines, migration), stop, strip logs/runtime state, record the files that hold the UDID. `device` then seeds
 # every new device of that key from it.
 golden_snapshot() {
-	python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkdev; s = mkdev.SCALE
+	python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import mkdev; s = mkdev.SCALE
 sys.exit(0 if mkdev.has_snapshot(sys.argv[2], 1206 * s // 3, 2622 * s // 3) else 1)' "$N" "$1"
 }
 # total CPU ticks of the MTLCompilerService processes (empty when there are none)
@@ -677,7 +692,7 @@ do_golden() {
 	sync
 	udid=$(sed -n 2p "$tmp/golden.key")
 	(cd "$tmp/data" && rm -rf var/log tmp var/run Library/Logs var/db/diagnostics var/db/uuidtext && find . -name '*.lock' -delete)
-	python3 - "$tmp" "$udid" "$(cat "$W/run/home.t")" "$(cat "$(ls -t "$W"/runs/boot-*.t0 | head -1)")" <<-'EOF'
+	python3 -I - "$tmp" "$udid" "$(cat "$W/run/home.t")" "$(cat "$(ls -t "$W"/runs/boot-*.t0 | head -1)")" <<-'EOF'
 	import json, os, sys, time
 	tmp, udid, th, t0 = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
 	files, u = [], udid.encode()
@@ -709,7 +724,7 @@ scope_cg() {
 	echo "/sys/fs/cgroup$cg"
 }
 scope_mem() {
-	python3 - "$1" <<-'EOF'
+	python3 -I - "$1" <<-'EOF'
 	import os, sys
 	cg = sys.argv[1]
 	def rd(f):
@@ -749,7 +764,7 @@ do_suspend() {
 		# EAGAIN when less than asked could be reclaimed: fine, report what is left
 		echo "$want" > "$cg/memory.reclaim" 2>/dev/null || true
 		b=$(date +%s.%N)
-		echo "   reclaim $ISIM_RECLAIM took $(python3 -c "print(round($b - $a, 2))") s"
+		echo "   reclaim $ISIM_RECLAIM took $(python3 -I -c "print(round($b - $a, 2))") s"
 		scope_mem "$cg"
 	fi
 }

@@ -35,7 +35,7 @@ if [ "${ISIM_DARLING_DAEMONS:-}" = restore ]; then
 	for n in $ONDEMAND $OFF; do rm -f "$DST/$n.plist"; done
 	echo "restored the installed daemon plists"; exit 0
 fi
-python3 - "$SRC" "$DST" "$ONDEMAND" "$OFF" <<'EOF'
+python3 -I - "$SRC" "$DST" "$ONDEMAND" "$OFF" <<'EOF'
 import os, plistlib, sys
 src, dst, ondemand, off = sys.argv[1], sys.argv[2], sys.argv[3].split(), sys.argv[4].split()
 for n in ondemand + off:

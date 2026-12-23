@@ -66,7 +66,7 @@ timeit() { # timeit NAME CMD...: median of RUNS runs
 D=$W/dinst/opt/isim/darling/bin
 mkdir -p "$D" "$ISIM_DEVICE/data" "$ISIM_DEVICE/LaunchDaemons"
 # darlingserver has its name and its prefix as its first argument: python, which runs that directory's __main__.py
-ln -s "$(python3 -c "import sys; print(sys.executable)")" "$D/darlingserver"
+ln -s "$(python3 -I -c "import sys; print(sys.executable)")" "$D/darlingserver"
 mkdir -p "$DPREFIX"
 echo "import time; time.sleep(2**31 - 1)" > "$DPREFIX/__main__.py"
 cat > "$D/darling" << EOF
@@ -88,7 +88,7 @@ echo "#!/bin/sh" > "$ISIM_DEVICE/boot.sh"
 echo "exec /usr/bin/env 'HOME=/fake path' /fake/launchd_sim" >> "$ISIM_DEVICE/boot.sh"
 cp "$ISIM_DEVICE/boot.sh" "$ISIM_DEVICE/direct.sh"
 mkdir -p "$ISIM_DEVICE/data/var/run"
-python3 - "$ISIM_DEVICE" <<'PY'
+python3 -I - "$ISIM_DEVICE" <<'PY'
 import pathlib, plistlib, sys
 dev = pathlib.Path(sys.argv[1])
 (dev / "capabilities.plist").write_bytes(plistlib.dumps({"capabilities": {"displays": [{"refreshRate": 60}]}}))
@@ -100,7 +100,7 @@ mkdir -p "$DPREFIX/${fw%/*}"
 ln -s /old/runtime/"$fw" "$DPREFIX/$fw"
 touch "$ISIM_DEVICE/LaunchDaemons/com.x86sim.openurl.plist"
 mkdir -p "$T/Hello.app"
-python3 -c 'import plistlib,sys; plistlib.dump({"CFBundleIdentifier": "org.aurorasilicon.isim.test", "CFBundleExecutable": "Hello"}, open(sys.argv[1], "wb"))' "$T/Hello.app/Info.plist"
+python3 -I -c 'import plistlib,sys; plistlib.dump({"CFBundleIdentifier": "org.aurorasilicon.isim.test", "CFBundleExecutable": "Hello"}, open(sys.argv[1], "wb"))' "$T/Hello.app/Info.plist"
 # the holder in its own scope when the user manager runs, as isim boots do (systemd-run --scope expands $VARIABLES)
 hs=0
 [ ! -S "${XDG_RUNTIME_DIR:-/run/user/$UID}/systemd/private" ] || hs=1
@@ -116,7 +116,7 @@ timeit "status (no device running)" "$I" status
 check "status: down" "$I" status
 expect "status says down" "$DEVN: down"
 ISIM_HZ=120 check "boot" "$I" boot
-check "120 Hz on an existing device" python3 - "$ISIM_DEVICE" <<'PY'
+check "120 Hz on an existing device" python3 -I - "$ISIM_DEVICE" <<'PY'
 import pathlib, plistlib, shlex, sys
 dev = pathlib.Path(sys.argv[1])
 boot = plistlib.loads((dev / "data/var/run/launchd_bootstrap.plist").read_bytes())["Bootstrap"]
@@ -329,7 +329,7 @@ check "panelhz.py clamps" env WAYLAND_DISPLAY="$T/wl.sock" python3 "$N/panelhz.p
 expect "panelhz clamps to the device's range" "60"
 env -u WAYLAND_DISPLAY -u DISPLAY python3 "$N/panelhz.py" > /dev/null 2>&1 && { echo "FAIL  panelhz.py answered with no display"; fails=$((fails + 1)); } || echo "ok    panelhz.py: no display, no rate"
 # (the stand-in device rewrites sim.env when it starts: launchd's environment says what it runs at)
-hz_of() { python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))["Bootstrap"]["Self"]["SIMFB_HZ"])' "$ISIM_DEVICE/data/var/run/launchd_bootstrap.plist"; }
+hz_of() { python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1], "rb"))["Bootstrap"]["Self"]["SIMFB_HZ"])' "$ISIM_DEVICE/data/var/run/launchd_bootstrap.plist"; }
 check "boot at the panel's rate" env WAYLAND_DISPLAY="$T/wl.sock" "$I" boot
 check "the device's rate" hz_of
 expect "the device runs at the panel's 90 Hz" "90"

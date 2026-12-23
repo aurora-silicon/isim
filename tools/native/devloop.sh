@@ -96,12 +96,13 @@ TRIPLE=arm64-apple-ios-simulator
 
 die() { echo "devloop: $*" >&2; exit 1; }
 now() { date +%s.%N; }
-since() { python3 -c "import sys;print('%.1f' % (float(sys.argv[2]) - float(sys.argv[1])))" "$1" "$(now)"; }
+since() { python3 -I -c "import sys;print('%.1f' % (float(sys.argv[2]) - float(sys.argv[1])))" "$1" "$(now)"; }
 
 # ------------------------------------------------------------------ device protocol (python, shared)
 proto() { # proto <cmd> <data> [args...]   (launch / tap watch the frame ring $DEVLOOP_RING, when set)
-	PYTHONPATH=$N python3 - "$@" <<'PY'
+	python3 -I - "$N" "$@" <<'PY'
 import json, mmap, os, secrets, socket, struct, sys, threading, time, zlib
+sys.path.insert(0, sys.argv.pop(1))
 import phonequeue
 cmd, data = sys.argv[1], sys.argv[2]
 queue = phonequeue.Queue(data)
@@ -335,7 +336,7 @@ app=$(ls -td xtool/*.app 2>/dev/null | head -1)
 [ -n "$app" ] || no "no xtool/*.app"
 xc=$(ls -t xtool/.xtool-tmp/DerivedData/Intermediates.noindex/*.build/Debug-iphonesimulator/*-App.build/*.app-Simulated.xcent 2>/dev/null | head -1)
 [ -n "$xc" ] && [ -f "$xc.der" ] || no "no entitlements of the last xtool build"
-read -r exe minos <<<"$(python3 -c 'import plistlib,sys;p=plistlib.load(open(sys.argv[1],"rb"));print(p["CFBundleExecutable"],p.get("MinimumOSVersion","17.0"))' "$app/Info.plist")"
+read -r exe minos <<<"$(python3 -I -c 'import plistlib,sys;p=plistlib.load(open(sys.argv[1],"rb"));print(p["CFBundleExecutable"],p.get("MinimumOSVersion","17.0"))' "$app/Info.plist")"
 X=$HOME/.config/xtool/darwin.xtoolsdk TS=$HOME/.config/xtool/darwin.xtoolsdk/toolset
 XC=$X/Xcode.app/Contents/Developer
 sdk=$(ls -d "$XC"/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator[0-9]*.sdk | tail -1)
@@ -494,7 +495,7 @@ watch_loop() {
 	[ -f "$src/Package.swift" ] || die "watch: $src: no Package.swift (an xtool app dir)"
 	local log=$W/devloop/watch.log fd line t0= files=
 	mkdir -p "$W/devloop"
-	coproc WATCH { exec python3 -c "$WATCHPY" "$src" "${WATCH_QUIET:-0.15}"; }
+	coproc WATCH { exec python3 -I -c "$WATCHPY" "$src" "${WATCH_QUIET:-0.15}"; }
 	fd=${WATCH[0]}
 	# shellcheck disable=SC2064
 	trap "kill $WATCH_PID 2>/dev/null; exit 130" INT TERM
@@ -592,7 +593,7 @@ else
 	app=$(last_build "$src")
 fi
 [ -f "$app/Info.plist" ] || die "$app: no Info.plist (not an .app)"
-bid=$(python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$app/Info.plist")
+bid=$(python3 -I -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$app/Info.plist")
 
 if ! device_up; then
 	[ $doboot = 1 ] || die "$DEV is not up (or its openurl job does not answer); drop --no-boot to boot it"
@@ -654,7 +655,7 @@ calm=() # a full install killed the running app: let its exit animation finish b
 [ $inst = delta ] || calm=(calm)
 r=$(proto launch "$data" "$bid" "${calm[@]}") || die "launch failed (see $data/var/log/x86sim-openurl.log)"
 read -r _ tl ls <<<"$(grep '^T ' <<<"$r" | tail -1)"
-[ "$ls" = - ] || ready=$(python3 -c "import sys;print('%.1f' % (float(sys.argv[1]) - float(sys.argv[2]) + float(sys.argv[3])))" "$t" "$T0" "$ls")
+[ "$ls" = - ] || ready=$(python3 -I -c "import sys;print('%.1f' % (float(sys.argv[1]) - float(sys.argv[2]) + float(sys.argv[3])))" "$t" "$T0" "$ls")
 echo "==> launched $bid (answer $tl s, settled $ls s; edit -> running app $ready s)"
 
 shot() { # shot <name>: prints T0 -> written

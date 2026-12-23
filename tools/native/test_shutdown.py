@@ -48,6 +48,7 @@ class Shutdown(unittest.TestCase):
                            env={k: v for k, v in os.environ.items() if not k.startswith(ours)} | env,
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.err = r.stderr
         self.assertEqual((self.tmp / "calls").read_text(), "darling shutdown\n")
         return sorted(p.name for p in self.links.iterdir()) if self.links.exists() else []
 
@@ -78,6 +79,51 @@ class Shutdown(unittest.TestCase):
     def test_no_folder(self):
         shutil.rmtree(self.links)
         self.assertEqual(self.stop(), [])
+
+    def test_a_link_in_place_of_the_folder_stays(self):
+        shutil.rmtree(self.links)
+        self.links.symlink_to("/tmp/work/dprefix/private/var/tmp")
+        own = self.phone / "private/var/tmp/own"
+        own.symlink_to("/tmp/work/dprefix/private/var/tmp/com.apple.launchd.a")
+        self.stop()
+        self.assertTrue(self.links.is_symlink())
+        self.assertTrue(own.is_symlink(), "a link among the phone's own files")
+
+    def stand_in(self, name, text):
+        """a program or a Python start file that the stop finds first"""
+        f = self.tmp / "first" / name
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(text)
+        f.chmod(0o755)
+        return {"PATH": f"/tmp/first:{os.environ['PATH']}", "PYTHONPATH": "/tmp/first"}
+
+    def test_only_the_folder_it_opened_loses_links(self):
+        """whatever has the folder's name afterwards"""
+        (self.tmp / "mine").mkdir()
+        for name in ("1", "2 gone", "5"):
+            (self.tmp / "mine" / name).write_text("keep")
+        self.stand_in("swap", "#!/bin/sh\n[ -e /tmp/moved ] || { mv /tmp/.x86sim-afu /tmp/moved && ln -s mine /tmp/.x86sim-afu; }\n")
+        self.stand_in("rm", f'#!/bin/sh\ncase "$*" in */.x86sim-afu/*) /tmp/first/swap ;; esac\nexec {shutil.which("rm")} "$@"\n')
+        self.assertEqual(self.stop(**self.stand_in("sitecustomize.py", "import subprocess, sys\nsys.addaudithook(lambda event, args: "
+                                                   "event == 'os.remove' and subprocess.run(['/tmp/first/swap']))\n")), ["1", "2 gone", "5"])
+        self.assertEqual(sorted(p.name for p in (self.tmp / "moved").iterdir()), ["3 other", "4 gone", "5", "6"])
+
+    def test_another_users_links_stay(self):
+        """the test has one user, so the stop takes itself for another"""
+        self.assertEqual(self.stop(**self.stand_in("sitecustomize.py", "import os\nos.geteuid = lambda: 12345\n")),
+                         ["1", "2 gone", "3 other", "4 gone", "5", "6"])
+
+    def test_a_failure_loads_nothing_from_the_users_folder(self):
+        """the stop's Python program takes no module from there, not even when it fails"""
+        (self.tmp / "traceback.py").write_text("open('/tmp/loaded', 'w')\n")
+        self.stop(**self.stand_in("sitecustomize.py", "import os\ndef fail(folder):\n    raise RuntimeError\nos.listdir = fail\n"))
+        self.assertIn("python3 failed", self.err)
+        self.assertFalse((self.tmp / "loaded").exists())
+
+    def test_no_python(self):
+        """the links stay, and the stop says so"""
+        self.assertEqual(self.stop(**self.stand_in("python3", "#!/bin/sh\nexit 127\n")), ["1", "2 gone", "3 other", "4 gone", "5", "6"])
+        self.assertIn("python3 failed: the links of this phone in /tmp/.x86sim-afu stay", self.err)
 
     def test_no_prefix(self):
         shutil.rmtree(self.phone)

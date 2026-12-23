@@ -45,7 +45,7 @@ echo "mtlvk-ab: $out (device $DEV, mtlvk ${ISIM_MTLVK_BIN:-default}, cache $cach
 
 # the first frame simfb presents in the boot's new ring: polled every 5 ms (a reader's want_ns kept up, as a viewer's)
 ring_watch() { # ring_watch <outfile>
-	python3 - "$DEV/simfb.ring" "$1" <<-'EOF' &
+	python3 -I - "$DEV/simfb.ring" "$1" <<-'EOF' &
 	import mmap, os, struct, sys, time
 	ring, outp = sys.argv[1], sys.argv[2]
 	end = time.time() + 900
@@ -105,7 +105,7 @@ one coldv
 if [ $early = 1 ]; then for i in $(seq "$runs"); do one "early$i" ISIM_MTLVK_EARLY=1; done; fi
 "$N/build.sh" shutdown > /dev/null 2>&1 || true
 
-python3 - "$out" <<-'EOF' | tee "$out/table.txt"
+python3 -I - "$out" <<-'EOF' | tee "$out/table.txt"
 import glob, os, re, sys
 out = sys.argv[1]
 def rd(p):

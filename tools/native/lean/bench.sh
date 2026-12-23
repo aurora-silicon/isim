@@ -100,11 +100,11 @@ fi
 quiet
 T0F=$(ls -t "$W"/runs/boot-*.t0 | head -1)
 T0=$(cat "$T0F")
-d() { python3 -c "import sys; print('%.2f' % (float(sys.argv[1]) - float(sys.argv[2])))" "$1" "$T0"; }
+d() { python3 -I -c "import sys; print('%.2f' % (float(sys.argv[1]) - float(sys.argv[2])))" "$1" "$T0"; }
 frame=$(d "$(cat "$W/run/frame.t")")
 home=$(d "$(cat "$W/run/home.t")")
 python3 "$L/workload.py" "$DEV" --out "$OUT" --steps settle --t0 "$T0" > "$OUT/settle.txt" 2>&1
-settled=$(python3 -c "import json,sys; s=json.load(open(sys.argv[1]))['steps'][0]; print('%.2f' % (s['settled_ms']/1000) if s.get('settled_ms') else '?')" "$OUT/workload.json" 2>/dev/null)
+settled=$(python3 -I -c "import json,sys; s=json.load(open(sys.argv[1]))['steps'][0]; print('%.2f' % (s['settled_ms']/1000) if s.get('settled_ms') else '?')" "$OUT/workload.json" 2>/dev/null)
 mv "$OUT/workload.json" "$OUT/settle.json" 2>/dev/null
 python3 "$L/devprofile.py" "$DEV" --starts "$T0" > "$OUT/starts.txt" 2>&1
 first() { awk -v n="$1" '$4 == n { print $1; exit }' "$OUT/starts.txt"; }
@@ -145,7 +145,7 @@ if [ -z "$quick" ]; then
 	hostload on
 	python3 "$X/host/simfb/drag_latency.py" "$DEV" -n 5 > "$OUT/drag.csv" 2> "$OUT/drag.err"
 	hostload off
-	sum "drag: $(python3 - "$OUT/drag.csv" <<-'EOF'
+	sum "drag: $(python3 -I - "$OUT/drag.csv" <<-'EOF'
 	import csv, statistics, sys
 	rows = list(csv.reader(open(sys.argv[1])))
 	hdr = rows[0] if rows else []

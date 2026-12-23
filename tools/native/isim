@@ -254,7 +254,7 @@ prepare_shaders() {
 }
 # native_answers SECONDS: the native compiler's server takes connections, or does within that time
 native_answers() {
-	python3 - "$ISIM_AGX_SOCKET" "$1" << 'PY'
+	python3 -I - "$ISIM_AGX_SOCKET" "$1" << 'PY'
 import socket, sys, time
 end, said = time.monotonic() + float(sys.argv[2]), False
 while True:
@@ -425,7 +425,7 @@ cmd_shot() {
 	[ -z "$park" ] || build suspend > /dev/null
 	echo "$out"
 }
-plist_bid() { python3 -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$1/Info.plist"; }
+plist_bid() { python3 -I -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["CFBundleIdentifier"])' "$1/Info.plist"; }
 app_of() { # APP: the .app of an app dir's last build, or the .app itself
 	APP=${1%/}
 	if [ -f "$APP/Package.swift" ]; then

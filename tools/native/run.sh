@@ -61,7 +61,7 @@ echo "run: $run"
 "$N/build.sh" shutdown "${pre[@]}" $gold $mk boot home
 th=$(cat "$W/run/home.t")
 for s in "${shots[@]}"; do
-	python3 - "$th" "$s" <<'EOF'
+	python3 -I - "$th" "$s" <<'EOF'
 import sys, time
 t = float(sys.argv[1]) + float(sys.argv[2]) - time.time()
 if t > 0:

@@ -51,7 +51,7 @@ tar -xJf "$SRC" -C "$DL"
 M=$DL/mesa-$MESA_VER
 # VK_KHR_swapchain without a window system (see above): the #if around the define goes
 F=$M/src/gallium/frontends/lavapipe/lvp_device.c
-python3 - "$F" <<'EOF'
+python3 -I - "$F" <<'EOF'
 import re, sys
 p = sys.argv[1]
 s = open(p).read()
@@ -83,7 +83,7 @@ for l in libdrm.so.2 libvulkan.so.1; do
 	cp -L "$p" "$T/$l"
 done
 patchelf --set-rpath '$ORIGIN' "$T/libvulkan_lvp.so"
-API=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["api_version"])' "$DL"/inst/share/vulkan/icd.d/lvp_icd*.json)
+API=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["api_version"])' "$DL"/inst/share/vulkan/icd.d/lvp_icd*.json)
 cat > "$T/lvp_icd.json" <<EOF
 {
     "ICD": {

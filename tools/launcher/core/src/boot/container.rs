@@ -8,6 +8,7 @@
 //! reparented to the session's subreaper, with every daemon and app of the old boot under it. All of these run as the
 //! user: plain kill works where sudo is not available.
 use super::proc::{self, Proc, ProcId};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -109,7 +110,7 @@ pub fn stop(darling: &Path, dev: &Path, st: &Path, prefix: &Path) {
         let _ = std::fs::remove_file(prefix.join(".darlingserver.sock"));
     }
     if leftovers(prefix).is_empty() {
-        drop_socket_links(Path::new(SOCKET_LINKS), prefix);
+        drop_socket_links(Path::new(SOCKET_LINKS), prefix, unsafe { libc::geteuid() });
     }
 }
 
@@ -118,11 +119,23 @@ pub fn stop(darling: &Path, dev: &Path, st: &Path, prefix: &Path) {
 const SOCKET_LINKS: &str = "/tmp/.x86sim-afu";
 
 /// Removes the links in `links` to directories of `prefix`, whose container has stopped. Darling makes one again where a
-/// later boot needs it. Another prefix's, whose phone may run, stay, and so does what is no link.
-fn drop_socket_links(links: &Path, prefix: &Path) {
+/// later boot needs it. Another prefix's, whose phone may run, stay, and so does what is no link. The folder is shared by
+/// all users, as /tmp is. It is opened once, not through a link, and all the rest goes through the open folder; only links
+/// of user `me` go.
+fn drop_socket_links(links: &Path, prefix: &Path, me: u32) {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Ok(dir) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(links) {
+        drop_links_in(&dir, prefix, me);
+    }
+}
+
+/// drop_socket_links() in the open folder. It doesn't get the path, so that it can't look it up again.
+fn drop_links_in(dir: &std::fs::File, prefix: &Path, me: u32) {
+    use std::os::unix::fs::MetadataExt;
     let real = proc::realpath(prefix);
-    for link in std::fs::read_dir(links).into_iter().flatten().flatten().map(|e| e.path()) {
-        if std::fs::read_link(&link).is_ok_and(|to| to.starts_with(prefix) || to.starts_with(&real)) {
+    for link in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd())).into_iter().flatten().flatten().map(|e| e.path()) {
+        let mine = std::fs::symlink_metadata(&link).is_ok_and(|m| m.uid() == me);
+        if mine && std::fs::read_link(&link).is_ok_and(|to| to.starts_with(prefix) || to.starts_with(&real)) {
             let _ = std::fs::remove_file(link);
         }
     }
@@ -327,12 +340,60 @@ mod tests {
         symlink(named.join("private/var/tmp/com.apple.launchd.a"), links.join("3-3")).unwrap();
         symlink(t.join("a64prefix-phone2"), links.join("4-4")).unwrap();
         std::fs::write(links.join("5-5"), "").unwrap();
-        drop_socket_links(&links, &named);
+        let me = unsafe { libc::geteuid() };
+        drop_socket_links(&links, &named, me);
         let mut left: Vec<_> = std::fs::read_dir(&links).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         left.sort();
-        drop_socket_links(&t.join("none"), &phone);
+        drop_socket_links(&t.join("none"), &phone, me);
         let _ = std::fs::remove_dir_all(&t);
         assert_eq!(left, ["4-4", "5-5"]);
+    }
+
+    /// The folder is shared: another user's link stays, even one to this prefix. A link in place of the folder stays, too,
+    /// and so do the links where it leads.
+    #[test]
+    fn a_stop_keeps_other_users_links_and_follows_no_linked_folder() {
+        use std::os::unix::fs::symlink;
+        let t = std::env::temp_dir().join(format!("x86sim-socket-links-kept-{}", std::process::id()));
+        let (links, phone, linked) = (t.join("links"), t.join("a64prefix-phone"), t.join("linked"));
+        let inside = phone.join("private/var/tmp");
+        for d in [&links, &inside.join("com.apple.launchd.a")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        symlink(inside.join("com.apple.launchd.a"), links.join("1-1")).unwrap();
+        symlink(inside.join("com.apple.launchd.a"), inside.join("own")).unwrap();
+        symlink(&inside, &linked).unwrap();
+        let there = |p: &Path| p.symlink_metadata().is_ok();
+        let me = unsafe { libc::geteuid() };
+        drop_socket_links(&links, &phone, me + 1);
+        let others = there(&links.join("1-1"));
+        drop_socket_links(&linked, &phone, me);
+        let (folder, own) = (there(&linked), there(&inside.join("own")));
+        drop_socket_links(&links, &phone, me);
+        let mine = there(&links.join("1-1"));
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!((others, folder, own, mine), (true, true, true, false));
+    }
+
+    /// Only the folder that was opened loses a link, whatever has its name afterwards.
+    #[test]
+    fn a_stop_keeps_to_the_folder_it_opened() {
+        use std::os::unix::fs::symlink;
+        let t = std::env::temp_dir().join(format!("x86sim-socket-links-swapped-{}", std::process::id()));
+        let (links, moved, phone, files) = (t.join("links"), t.join("moved"), t.join("a64prefix-phone"), t.join("files"));
+        for d in [&links, &phone, &files] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        symlink(phone.join("a"), links.join("1-1")).unwrap();
+        symlink(phone.join("a"), files.join("1-1")).unwrap();
+        let dir = std::fs::File::open(&links).unwrap();
+        std::fs::rename(&links, &moved).unwrap();
+        symlink(&files, &links).unwrap();
+        drop_links_in(&dir, &phone, unsafe { libc::geteuid() });
+        let there = |p: &Path| p.symlink_metadata().is_ok();
+        let left = (there(&files.join("1-1")), there(&moved.join("1-1")));
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!(left, (true, false));
     }
 
     /// Issue #122: the scan survives processes that end between listing /proc and reading them

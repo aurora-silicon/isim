@@ -203,7 +203,7 @@ for P in iPhoneOS iPhoneSimulator MacOSX; do
   "linker": { "extraCLIOptions": ["-F", "$F"] } }
 EOF
 done
-python3 - "$B" <<'PY'
+python3 -I - "$B" <<'PY'
 import json, sys
 b = sys.argv[1]
 def t(p):

@@ -70,9 +70,9 @@ for i in $(seq "${KSM_WAIT:-180}"); do
 	last=$cur
 done
 c1=$(ticks) t1=$(date +%s.%N)
-conv=$(python3 -c "import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 1))" "$t0" "$t1")
+conv=$(python3 -I -c "import sys; print(round(float(sys.argv[2]) - float(sys.argv[1]), 1))" "$t0" "$t1")
 hz=$(getconf CLK_TCK)
-sum "ksm merging: converged in ${conv} s ($(tail -1 "$P/ksm.log")); ksmd CPU $(python3 -c "print(round(($c1 - $c0) / $hz / $conv * 100, 1))")% of a core meanwhile"
+sum "ksm merging: converged in ${conv} s ($(tail -1 "$P/ksm.log")); ksmd CPU $(python3 -I -c "print(round(($c1 - $c0) / $hz / $conv * 100, 1))")% of a core meanwhile"
 sum "ksm merged: $(ksmstat merged); general_profit $(($(cat "$K"/general_profit 2>/dev/null || echo 0) / 1048576)) MB"
 sum "ksm running: $(prof running)"
 setk run 0
