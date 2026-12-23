@@ -11,6 +11,10 @@ AIR to SPIR-V. The [native AGX build](#native-agx) runs code from Apple's compil
 on the same Linux host. On M3 Pro it rendered Home, a swipe to widgets, Settings, a Safari page and Maps
 with translation disabled. Unsupported pipelines still fail.
 
+**Which Macs:** the native AGX build runs on M3 Pro, M4, A18 Pro and M5 Pro. On M3, M3 Max, M5, M5 Max and every M1 and M2
+it refuses every shader for now. Use the default build there: it has no such list of chips, but v13's has only been started
+on M3 Pro and M5 Pro so far. M4 Pro and M4 Max are untested.
+
 ## Quick start
 
 After a build (`tools/native/build.sh`, see "Building and running"), on the aarch64 Mac:
@@ -237,6 +241,9 @@ steps 5 and 6 need the Mac, and nobody has yet followed them there from a clean 
 5. **Start the compiler server** and wait for `oncc: ready on ...`. It needs Python 3 and `libblake3.so` (some distributions
    have that name only in the development package), and an instruction decoder built from the Mesa tree of step 2. The
    [compiler notes](../tests/metal/native/README.md#compile-on-the-mac-itself) say what the server does.
+
+   **Set `chip` to your Mac's,** here and in the unit below: `g15s` for M3 Pro, `g16g` for M4, `g17p` for A18 Pro, `g17s` for
+   M5 Pro. With another chip's name every shader is refused.
 
    ```sh
    chip=g15s src=$PWD/tests/metal/native private=~/isim-native/agx; mkdir -p -m 700 "$private"
