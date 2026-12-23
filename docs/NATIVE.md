@@ -466,13 +466,31 @@ docs/native/LEAN.md lists it, the other memory/CPU knobs and the tools in tools/
 
 ## Building and running
 
-On the aarch64 Mac, as a normal user, with clang, cmake, ninja, cargo, python3, util-linux (`unshare`,
-`nsenter`) and, optionally, ccache. If there's no iOS runtime on the Mac yet, the `runtime` step downloads 8 GB from Apple.
-For that it needs [`ipsw`](https://github.com/blacktop/ipsw) and 7-Zip under the name `7z`. Install both first, because the
-step looks for them only after the download. It also needs 45 GB of free disk space, of which about 30 GB stay in use.
-Everything goes under `$ISIM_WORK` (default `~/isim-native`):
+On the aarch64 Mac, as a normal user, with git, curl, clang, lld, LLVM, cmake, ninja, cargo, python3, util-linux (`unshare`,
+`nsenter`) and, optionally, ccache.
+
+Darling's build needs more packages. If some are missing, its configure step names only the first of them, so install them
+all before. On Arch Linux:
 
 ```sh
+sudo pacman -S --needed bison flex pkgconf xz libcap libbsd dbus fuse2 openssl libxml2 ffmpeg libpulse cairo freetype2 \
+    fontconfig libjpeg-turbo libpng libtiff giflib libx11 libxext libxrandr libxi libxcursor libxkbfile libxkbcommon \
+    wayland libglvnd glu
+```
+
+It has to be FUSE **2** (`libfuse.so`), not FUSE 3, and OpenSSL 3 or newer. For other distributions, Darling's
+[build instructions](https://docs.darlinghq.org/build-instructions.html) have the package names and say what to leave out on arm64.
+
+If there's no iOS runtime on the Mac yet, the `runtime` step downloads 8 GB from Apple.
+For that it needs [`ipsw`](https://github.com/blacktop/ipsw) and 7-Zip under the name `7z`. Install both first, because the
+step looks for them only after the download. It also needs 45 GB of free disk space, of which about 30 GB stay in use.
+Everything goes under `$ISIM_WORK` (default `~/isim-native`).
+
+Clone with git. GitHub's source archives leave out the submodules, so they can't be built. Don't use
+`--recurse-submodules`: the `fetch` step gets Darling and metal2vulkan, without the nested parts that the build never uses.
+
+```sh
+git clone --branch isim-native-13-pre1 https://github.com/aurora-silicon/isim.git && cd isim
 tools/native/build.sh                      # fetch darling install holder mtlvk launcher runtime device
 tools/native/build.sh boot screenshot      # boot in the background, wait for the first frame, PNG in $ISIM_WORK/shots/
 tools/native/build.sh measure shutdown
