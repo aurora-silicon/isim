@@ -15,12 +15,17 @@
 #import <Metal/Metal.h>
 #import <xpc/xpc.h>
 #import <dlfcn.h>
+#import <objc/message.h>
+#import <objc/runtime.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/mman.h>
 #include <errno.h>
+#include <signal.h>
 #include <libkern/OSCacheControl.h>
+#include "vkmtl_client.h"
 #include "simshim_tilestream.h"
+#include "vkmtl_places.h"
 
 // marked unavailable on iOS in the SDK, but libxpc in the simulator runtime has it (MTLSimDriverHost's peer
 // listener API needs the XPC-service bootstrap we don't have)
@@ -33,6 +38,9 @@ extern int VKMTLRebind(const char* image_name_part, void* real, void* ours);
 extern void VKMTLSocketAddress(struct sockaddr_un* a);
 extern uint32_t VKMTLFormatHolds(MTLTextureDescriptor* d);
 extern int VKMTLTileSample(uint64_t ask, uint64_t* sample);
+// This thread works for that app from now on. Returns the one before.
+extern vkmtl_client* VKMTLClientEnter(vkmtl_client* client);
+extern void VKMTLClientGone(vkmtl_client* client);
 
 #define RT_MTLSIMIMPL "/System/Library/PrivateFrameworks/MTLSimImplementation.framework/MTLSimImplementation"
 
@@ -46,6 +54,40 @@ extern int VKMTLTileSample(uint64_t ask, uint64_t* sample);
 // client sees XPC_ERROR_CONNECTION_INVALID) and logged.
 extern pid_t x86_xpc_connection_get_pid(xpc_connection_t c) __asm__("_xpc_connection_get_pid");
 static void (*real_set_event_handler)(xpc_connection_t, xpc_handler_t);
+// x86Sim: whose work it is, and when an app is gone (vkmtl_client.h). An app's process is gone, however it ended, or has
+// let go of its device: then its connections end, and each one's last event is XPC_ERROR_CONNECTION_INVALID.
+// MTLSimImplementation lets go of the app's objects at the last one; its command buffers are ended here before that.
+static xpc_handler_t for_client(xpc_handler_t h) {
+	__block vkmtl_client* client = vkmtl_client_new();
+	return Block_copy(^(xpc_object_t e) {
+		const bool ended = e == XPC_ERROR_CONNECTION_INVALID;
+		if (ended) VKMTLClientGone(client);
+		else if (client && !client->pid && xpc_get_type(e) == XPC_TYPE_DICTIONARY) {
+			xpc_connection_t r = xpc_dictionary_get_remote_connection(e);
+			if (r) {
+				client->pid = x86_xpc_connection_get_pid(r);
+				client->found = client->pid > 0 && (kill(client->pid, 0) == 0 || errno != ESRCH);
+			}
+		}
+		vkmtl_client* before = VKMTLClientEnter(client);
+		h(e);
+		VKMTLClientEnter(before);
+		if (ended) { vkmtl_client_release(client); client = NULL; }
+	});
+}
+// what MTLSimImplementation hands to a worker (message 51) it does for the same app
+static void (*real_handoff_reply)(xpc_object_t, dispatch_queue_t, dispatch_block_t);
+static void client_handoff_reply(xpc_object_t e, dispatch_queue_t q, dispatch_block_t work) {
+	vkmtl_client* now = VKMTLClientEnter(NULL);
+	VKMTLClientEnter(now);
+	vkmtl_client* client = vkmtl_client_retain(now);
+	real_handoff_reply(e, q, ^{
+		vkmtl_client* before = VKMTLClientEnter(client);
+		work();
+		VKMTLClientEnter(before);
+		vkmtl_client_release(client);
+	});
+}
 // x86Sim: simshim's ask whether mtlvk holds an ETC2 or EAC texture's descriptor directly (host/simshim/compat/simshim.c,
 // shim_etc_ask): a dictionary with x86simFormatHolds on a connection of simshim's own, which never sends an init. It is
 // answered here, before MTLSimImplementation, which knows no such message, from mtlvk's FMT_HOLDS (VKMTLFormatHolds).
@@ -78,8 +120,59 @@ static void answer_tile_sample(xpc_connection_t r, xpc_object_t e) {
 	xpc_connection_send_message(r, reply);
 	xpc_release(reply);
 }
+// x86Sim: an app's pipelines side by side. MTLSimDriver asks for each pipeline with message 12, which MTLSimImplementation
+// answers on the connection's own queue: one after the other for a whole app, also when several of its threads ask at once.
+// Message 51 is the same request with the same answer, given from a worker queue of MTLSimImplementation's own, one for
+// each request (docs/protocols/METAL.md); MTLSimDriver sends it for shared event waits only. The thread that asks waits for
+// its answer either way, so what it does next still comes after its pipeline. Pipelines with a completion handler still
+// come one after the other (measured: 12 of 200 ms each take 2.5 s, and 0.33 s from 12 threads).
+// No more than VKMTL_PLACES do so at once (vkmtl_places.h says why). The others keep message 12.
+//
+// A server aborts at a message it does not know, so all of them keep 12 where this runtime's does not answer 51. MTLSimDriver
+// finds that out from its MTLSerializer, which knows it from the version the server says it has. That version is the
+// runtime's own MTLDeserializerVersion, so the same question can be asked here. What it cannot tell is that the message still
+// has the number 51: it has in iOS 26.5 and 27.3.
+static bool g_server_async;
+static bool server_async(void) {
+	const uint32_t* version = dlsym(RTLD_DEFAULT, "MTLDeserializerVersion");
+	Class serializer = objc_getClass("MTLSerializer");
+	SEL init = sel_registerName("initWithDevice:deserializerGeneratesResourceRefs:deserializerVersion:");
+	SEL asks = sel_registerName("supportsAsyncWithReply");
+	if (!version || !serializer || !class_respondsToSelector(serializer, init) || !class_respondsToSelector(serializer, asks))
+		return false;
+	id s = class_createInstance(serializer, 0);
+	s = ((id (*)(id, SEL, id, BOOL, uint32_t))objc_msgSend)(s, init, nil, *version > 1, *version);
+	const bool yes = s && ((BOOL (*)(id, SEL))objc_msgSend)(s, asks);
+	((void (*)(id, SEL))objc_msgSend)(s, sel_registerName("release"));
+	return yes;
+}
+enum { XMS_ASK = 12, XMS_ASK_ON_WORKER = 51 };
+static vkmtl_places g_places;
+// The message E holds a place until it is freed.
+static void hold_place(xpc_object_t e) {
+	static const char any;
+	dispatch_data_t data = dispatch_data_create(&any, 1, NULL, ^{ vkmtl_place_give(&g_places); });
+	xpc_object_t place = xpc_data_create_with_dispatch_data(data);
+	xpc_dictionary_set_value(e, "x86simPlace", place);
+	xpc_release(place);
+	dispatch_release(data);
+}
+static void pipeline_on_worker(xpc_object_t e) {
+	if (!g_server_async || xpc_dictionary_get_uint64(e, "messageType") != XMS_ASK) return;
+	size_t n = 0;
+	const void* command = xpc_dictionary_get_data(e, "command", &n);
+	if (!vkmtl_makes_pipeline(vkmtl_operation(command, n))) return;
+	const int place = vkmtl_place_take(&g_places);
+	if (place == 1) {
+		hold_place(e);
+		xpc_dictionary_set_uint64(e, "messageType", XMS_ASK_ON_WORKER);
+	} else if (place < 0) {
+		fprintf(stderr, "metalhostd: %d pipelines are being made at once, no more: until all are done, others wait for the ones before them\n",
+			VKMTL_PLACES);
+	}
+}
 static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
-	xpc_handler_t hc = Block_copy(h);  // MRC: kept for the connection's lifetime
+	xpc_handler_t hc = for_client(h);  // MRC: kept for the connection's lifetime
 	real_set_event_handler(c, ^(xpc_object_t e) {
 		if (xpc_get_type(e) != XPC_TYPE_DICTIONARY) { hc(e); return; }
 		xpc_connection_t r = xpc_dictionary_get_remote_connection(e);
@@ -93,6 +186,7 @@ static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 			xpc_connection_cancel(r);
 			return;
 		}
+		pipeline_on_worker(e);
 		hc(e);
 		if (init && ctx && !ctx[2])
 			fprintf(stderr, "metalhostd: pid %d init (connectionType %lld, processRef %llu) found no application\n",
@@ -147,9 +241,17 @@ int main(int argc, char** argv) {
 			n = patch_entry(real_create, (void*)VKMTLCreateSystemDefaultDevice) + patch_entry(real_all, (void*)VKMTLCopyAllDevices);
 			fprintf(stderr, "metalhostd: %d device entry points patched (MTLSimImplementation in the shared cache)\n", n);
 		}
+		real_handoff_reply = dlsym(RTLD_DEFAULT, "xpc_dictionary_handoff_reply");
+		if (!real_handoff_reply || !VKMTLRebind("MTLSimImplementation", real_handoff_reply, (void*)client_handoff_reply))
+			fprintf(stderr, "metalhostd: an app that is killed while it waits for an event keeps its memory until the wait's limit\n");
 		real_set_event_handler = dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler");
-		fprintf(stderr, "metalhostd: %d connection handler guards\n",
-			VKMTLRebind("MTLSimImplementation", real_set_event_handler, (void*)guarded_set_event_handler));
+		const int guards = VKMTLRebind("MTLSimImplementation", real_set_event_handler, (void*)guarded_set_event_handler);
+		fprintf(stderr, "metalhostd: %d connection handler guards\n", guards);
+		if (guards) {  // before the first client: nothing reads it yet
+			g_server_async = server_async();
+			fprintf(stderr, "metalhostd: an app's pipelines are made %s\n", g_server_async ? "side by side" :
+				"one after the other: this runtime's Metal server does not say that it answers asynchronous requests");
+		}
 #endif
 
 		const char* names_env = getenv("X86SIM_METAL_NAMES");

@@ -180,8 +180,13 @@ pub(super) struct Cmd {
 }
 
 impl Cmd {
-    /// The encoding calls that make this command, but for its render state and stage-in region: what a buffer that
-    /// kernels encode holds in its memory (`Gpu::put`).
+    /// The command that sets this command's stage-in region (a zero region if it set none).
+    fn region_cmd(&self) -> (u32, &[u8]) {
+        (C_CS_STAGE_IN_REGION, self.state.get(&C_CS_STAGE_IN_REGION).map(Vec::as_slice).unwrap_or(&[0; 48]))
+    }
+
+    /// The encoding calls that make this command, but for its render state: what a buffer that kernels encode holds in
+    /// its memory (`Gpu::put`).
     pub(super) fn calls(&self, render: bool) -> Vec<(u32, Vec<u8>)> {
         let mut out = Vec::new();
         if let Some(p) = self.pipeline {
@@ -197,6 +202,9 @@ impl Cmd {
         }
         if self.barrier {
             out.push((C_CS_BARRIER, Vec::new()));
+        }
+        if let Some(region) = self.state.get(&C_CS_STAGE_IN_REGION) {
+            out.push((C_CS_STAGE_IN_REGION, region.clone()));
         }
         out.extend(self.work.clone());
         out
@@ -756,7 +764,9 @@ impl State {
         let mut set_pipeline = false;
         let mut set_binds: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut set_tgmem: BTreeSet<u32> = BTreeSet::new();
-        let mut set_region = false;
+        // The stage-in region is a part of the command, which inherits none: one that set none has none, whatever the
+        // encoder or the command before it set.
+        let mut region = sh.region_cmd();
         let mut dispatches = 0u32;
         for (i, cmd) in cmds.range(range) {
             if let Some(why) = &cmd.refused {
@@ -791,9 +801,10 @@ impl State {
                 run(C_CS_TGMEM, &w.0)?;
                 set_tgmem.insert(index);
             }
-            if let Some(region) = cmd.state.get(&C_CS_STAGE_IN_REGION) {
-                run(C_CS_STAGE_IN_REGION, region)?;
-                set_region = true;
+            let own = cmd.region_cmd();
+            if own != region {
+                run(own.0, own.1)?;
+                region = own;
             }
             run(*work, body)?;
             dispatches += 1;
@@ -812,7 +823,7 @@ impl State {
             w.u32(sh.tgmem.get(&index).copied().unwrap_or(0)).u32(index);
             run(C_CS_TGMEM, &w.0)?;
         }
-        if set_region {
+        if region != sh.region_cmd() {
             let (k, body) = sh.region_cmd();
             run(k, body)?;
         }

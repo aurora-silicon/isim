@@ -190,5 +190,79 @@ class Refusals(unittest.TestCase):
         self.assertEqual(R.error_text(struct.pack("<iII", -1, 0, 0)), "")
 
 
+class LastCommandBuffer(unittest.TestCase):
+    """A command buffer has no reply, only its EV_CB_DONE. A replay that stopped mtlvk without waiting for the last one
+    now and then had it refused ("the device is quiesced"), which no phone ever sees."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="refusals-")
+        self.addCleanup(tmp.cleanup)
+        self.out = R.Out(tmp.name)
+        self.addCleanup(self.out.messages.close)
+        ours, self.mtlvk = socket.socketpair()
+        self.addCleanup(ours.close)
+        self.addCleanup(self.mtlvk.close)
+        self.mtlvk.settimeout(20)
+        self.connect = lambda: ours
+        self.asked = R.Asked(self, self.out, 0)
+
+    def send(self, *cbs):
+        """The client commits CBS and is gone; mtlvk has read them."""
+        for cb in cbs:
+            self.asked.put(R.CB_COMMIT, 0, struct.pack("<QQII", 1, cb, 0, 0), [])
+        self.asked.close()
+        for cb in cbs:
+            op, _, payload, _ = R.read_message(self.mtlvk)
+            self.assertEqual((op, struct.unpack_from("<QQ", payload)[1]), (R.CB_COMMIT, cb))
+
+    def done(self, cb, status=4, error=0):
+        R.send_message(self.mtlvk, R.EV_CB_DONE, 0, struct.pack("<QIIdd", cb, status, error, 0, 0))
+
+    def ended(self, seconds=20):
+        self.asked.threads[0].join(seconds)
+        return not self.asked.threads[0].is_alive()
+
+    def events(self, what):
+        path = self.out.root / "events.jsonl"
+        return [e for e in map(json.loads, path.read_text().splitlines()) if e["what"] == what] if path.exists() else []
+
+    def test_waits_for_every_command_buffer(self):
+        self.send(7, 8)
+        self.assertFalse(self.ended(0.3))
+        self.done(8)
+        self.assertFalse(self.ended(0.3))
+        self.done(7)
+        self.assertTrue(self.ended())
+        self.assertRaises(EOFError, R.read_message, self.mtlvk)
+        self.assertEqual(self.events("unfinished"), [])
+
+    def test_a_failed_command_buffer_is_finished(self):
+        self.send(7)
+        self.assertFalse(self.ended(0.3))
+        self.done(7, status=5, error=1)
+        self.assertTrue(self.ended())
+        self.assertEqual([(e["cb"], e["error"]) for e in self.events("command buffer")], [(7, 1)])
+
+    def test_waits_for_replies_too(self):
+        self.asked.put(R.TEX_NEW, 3, bytes(64), [])
+        self.assertEqual(R.read_message(self.mtlvk)[:2], (R.TEX_NEW, 3))
+        self.send(7)
+        self.done(7)
+        self.assertFalse(self.ended(0.3))
+        R.send_message(self.mtlvk, R.TEX_NEW | R.REPLY, 3, bytes(4))
+        self.assertTrue(self.ended())
+
+    def test_a_dead_mtlvk_ends_the_wait(self):
+        self.send(7)
+        self.mtlvk.shutdown(socket.SHUT_RDWR)
+        self.assertTrue(self.ended())
+
+    def test_says_what_never_finished(self):
+        self.asked.patience = 0.2
+        self.send(7)
+        self.assertTrue(self.ended())
+        self.assertEqual([(e["requests"], e["cbs"]) for e in self.events("unfinished")], [(0, [7])])
+
+
 if __name__ == "__main__":
     unittest.main()

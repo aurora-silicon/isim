@@ -19,7 +19,8 @@
 //!
 //! Refused (exact or nothing): a zone whose physical size is not a whole number of pixels, a screen size the
 //! zone count does not divide, rates outside (0, 1], more than one layer, viewport or scissor arrays, a scissor
-//! edge that maps between physical pixels, and every render command this module does not know (each draw kind is
+//! edge that maps between physical pixels, a draw in more than one zone whose vertex, mesh or object function stores
+//! to memory (each zone would store again), and every render command this module does not know (each draw kind is
 //! listed: one it does not replay would draw once through the wrong mapping).
 use super::*;
 use std::sync::Arc;
@@ -146,12 +147,16 @@ impl Pass {
         let [sw, sh] = map.screen;
         let v = self.viewport.unwrap_or(Viewport { origin_x: 0.0, origin_y: 0.0, width: sw as f64, height: sh as f64, znear: 0.0, zfar: 1.0 });
         let sc = self.scissor.unwrap_or(ScissorRect { x: 0, y: 0, width: sw, height: sh });
+        let mut drawn = false;
         for zy in &map.y {
             let (y0, y1) = zy.cut(sc.y, sc.y.saturating_add(sc.height))?;
             for zx in &map.x {
                 let (x0, x1) = zx.cut(sc.x, sc.x.saturating_add(sc.width))?;
                 if x0 == x1 || y0 == y1 {
                     continue;
+                }
+                if std::mem::replace(&mut drawn, true) {
+                    amplify::once(enc)?;
                 }
                 let zv = zone_viewport(&v, zx, zy);
                 enc.set_viewport(zv).map_err(|e| format!("rate map zone viewport {zv:?}: {e}"))?;

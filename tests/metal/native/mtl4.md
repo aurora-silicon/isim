@@ -325,7 +325,7 @@ that case's remaining refusals:
 | `modern_mtl4_mesh_grid` | `modern_mesh_multi_threadgroup` | All four | None |
 | `modern_mtl4_mesh_fragment_attrs` | `modern_mesh_fragment_attrs` | All four | None |
 | `modern_mtl4_mesh_depth` | `modern_mesh_multi_tri` | All four (both depth variants) | None |
-| `modern_mtl4_object_payload` | `modern_object_payload_amplify` | g17s only | g15s, g16g, g17p: the compiler worker refuses it ("object functions import on G17S only": these chips run task stages in software) |
+| `modern_mtl4_object_payload` | `modern_object_payload_amplify` | All four, on g15s, g16g and g17p for a driver that takes `OBS` | None (not yet run on g15s, g16g, g17p) |
 | `modern_mtl4_mesh_indirect` | `modern_mesh_indirect` | All four | g15s, g16g, g17p: the driver import refuses an indirect mesh draw ("a draw with NativeMeshGrid is not built") |
 | `modern_mtl4_mesh_texture` | `modern_mesh_texture` | All four | All four at the driver import ("native mesh state ... isim_import_render ... failed: Requested feature is not available on this device") |
 
@@ -425,8 +425,8 @@ toolchain tests check this against `-stop-after metal-script -save-temps` on eve
 | Mesh fields | `object_descriptor` (always present) and `mesh_descriptor`, without the `object_` and `mesh_` prefixes, and `fragment_descriptor` as for render |
 | `shader_validation` (`MTLShaderValidation` Enabled 1, Disabled 2) | Default 0, Disabled 1, Enabled 2 |
 
-**AIR-NT archive.** A Mach-O file: `MH_MAGIC_64`, cputype `0x01000013` (AGX), cpusubtype the GPU (g15s 419, g16g 403,
-g17p 323, g17s 355), filetype 13. An `__AIR_DATA` segment holds the tables that eight `LC_NOTE`s point at. Each note
+**AIR-NT archive.** A Mach-O file: `MH_MAGIC_64`, cputype `0x01000013` (AGX), cpusubtype the GPU (g15g 275, g15s 419,
+g16g 403, g17p 323, g17g 339, g17s 355), filetype 13. An `__AIR_DATA` segment holds the tables that eight `LC_NOTE`s point at. Each note
 is 40 bytes (owner, offset, size 16) and points at `{u64 table offset, u64 count}`:
 
 | Note | Entry |
@@ -445,7 +445,7 @@ only `__descriptor` in `__TEXT`), no `AIR_OBJECT_INDEX` and no `AIR_HASHES` entr
 SHA-256 of the flatbuffer (how Apple derives them is not known), libraries referenced by path only (no embedded
 metallib of specialized functions, so a specialized function's object names no module: `0xffffffff`),
 `LC_BUILD_VERSION` iOS simulator at the runtime's version, and an `LC_UUID` from the file's SHA-256. Its cpusubtype
-is the device's GPU when `-[MTLDevice architecture]` names one of the four chips above, and 0 otherwise (as in the
+is the device's GPU when `-[MTLDevice architecture]` names one of the chips above, and 0 otherwise (as in the
 simulator). The layout, the order of the libraries and the library of each module, the pipelines in it, and the
 binary functions and their function scripts match applegpu-nt's for the same script on each chip
 (`test_mtl4_archive.py`).
@@ -673,7 +673,7 @@ faster when an encoder's dispatches are independent, and no slower when the app 
 
 Those numbers come from the suite, which builds its encoders in metalhostd. In an app, every compute encoder reached
 mtlvk serial, the replay's concurrent ones included: Apple's serializer drops the dispatch type (see "Serializer
-carriers"). On pc, the metal4 app's 962 compute encoders in one run all logged `dispatch type 0` (`MTLVK_LOG_PASSES`).
+carriers"). On an x86_64 PC, the metal4 app's 962 compute encoders in one run all logged `dispatch type 0` (`MTLVK_LOG_PASSES`).
 libsimshim now carries the type.
 
 A render barrier (`C_RE_BARRIER`, or Metal 3's `memoryBarrierWithScope:afterStages:beforeStages:`) ends the rendering

@@ -8,6 +8,7 @@ The report measures offline compilation only. Binding and executing shaders
 requires a compatible driver ABI. Keep the generated files private.
 """
 import argparse
+import errno
 import hashlib
 import json
 from pathlib import Path
@@ -23,7 +24,7 @@ import ftab
 import tensor
 import dylib
 import runtimelib
-from extract import CHIPS, METADATA, extract, section
+from extract import CHIPS, METADATA, extract, isa_of, section
 from relocate import pixel_loader, pixel_scan, relocate
 from metalenum import (BLENDFACTOR, BLENDOPERATION, PIXELFORMAT, PRIMITIVETOPOLOGYCLASS,
                        VERTEXFORMAT, VERTEXSTEPFUNCTION)
@@ -51,6 +52,8 @@ TESS_FORMAT = ("Half",)
 TESS_WINDING = ("Clockwise", "CounterClockwise")
 TESS_INDEX = ("None", "UInt16", "UInt32")
 TESS_DEFAULTS = (0, 0, 0, 16, 0, 0, 0)
+# What the machine lacked, room on the disk first of all: no pipeline is refused for it.
+MACHINE = (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.ENOMEM, errno.EMFILE, errno.ENFILE, errno.EAGAIN)
 
 
 def tessellation(values):
@@ -443,6 +446,36 @@ def stage_air(data, stage, name):
     return air(data, stage, name)
 
 
+def alone(module, name):
+    """Whether the AIR module holds the function NAME and nothing a linker has work with: its symbol table is one this
+    reads, NAME is the only name it defines for others, and all it asks of others is Apple's built-ins (air.*)."""
+    names = [(n, flags) for n, flags in module_symbols(module) or () if flags & FB_GLOBAL and not flags & FB_FORMAT]
+    return ([n for n, flags in names if not flags & FB_UNDEFINED] == [name]
+            and all(n.startswith("air.") for n, flags in names if flags & FB_UNDEFINED))
+
+
+def whole_libraries(path, pipeline):
+    """Whether Apple's compiler can take the libraries of the render request at ``path`` as the application sent them:
+    each has one entry, its stage's function (air()), nothing after its module, and nothing else in it (alone()).
+    Apple's linker would only wrap each module in such a library again, in a tool run for every pipeline. It has work
+    to do with all others. A library lists one function and its module defines a [[visible]] one too that nothing
+    calls: the compiler refuses that library, and takes the linker's. A function that is defined nowhere: the linker
+    refuses it by name, the compiler only says that something is missing. Linked functions and dynamic libraries need
+    the linker in any case."""
+    if "fragment_linked_functions" in pipeline or path.with_name(f"{path.stem}-dylib.metallibs").exists():
+        return False
+    try:
+        for stage in ("vertex", "fragment"):
+            if f"{stage}_function" in pipeline:
+                data = path.with_name(f"{path.stem}-{stage[:4]}.metallib").read_bytes()
+                name = pipeline[f"{stage}_function"]
+                if not alone(air(data, stage, name), name):
+                    return False
+    except (ValueError, StructError):
+        return False
+    return True
+
+
 # MTLB TYPE of each function kind function_air() takes.
 FUNCTION_TYPES = {"vertex": 0, "fragment": 1, "compute": 2, "extern": 3, "visible": 4, "intersection": 6}
 
@@ -615,11 +648,9 @@ def _block_blob(bitcode, start, width, length):
                 raise ValueError("unexpected bitcode operand")
 
 
-def defined_symbols(module):
-    """The names an AIR module defines as strong global symbols, from the symbol table LLVM writes beside the
-    module (its irsymtab: the SYMTAB block, whose names index the STRTAB block), or None for a module without one
-    this reads. LLVM's own bookkeeping (llvm.compiler.used, in every module of Apple's stitcher, is marked
-    specific to the object format) is no name a linker resolves."""
+def module_symbols(module):
+    """The (name, FB_ flags) pairs of an AIR module's symbols, from the symbol table LLVM writes beside the module (its
+    irsymtab: the SYMTAB block, whose names index the STRTAB block), or None for a module without one this reads."""
     try:
         if module[:4] == WRAPPER:
             offset, size = unpack_from("<II", module, 8)
@@ -644,16 +675,26 @@ def defined_symbols(module):
         at, count = unpack_from("<II", symtab, IRSYMTAB_SYMBOLS)
         if at + count * IRSYMTAB_SYMBOL > len(symtab):
             return None
-        names = set()
+        symbols = []
         for i in range(count):
             offset, size, _, _, _, flags = unpack_from("<IIIIiI", symtab, at + i * IRSYMTAB_SYMBOL)
             if offset + size > len(strtab):
                 return None
-            if flags & FB_GLOBAL and not flags & (FB_UNDEFINED | FB_WEAK | FB_COMMON | FB_FORMAT):
-                names.add(strtab[offset:offset + size].decode())
-        return frozenset(names)
-    except (StructError, ValueError, UnicodeDecodeError):
+            symbols.append((strtab[offset:offset + size].decode(errors="surrogateescape"), flags))
+        return symbols
+    except (StructError, ValueError):
         return None
+
+
+def defined_symbols(module):
+    """The names an AIR module defines as strong global symbols, or None without a symbol table (module_symbols).
+    LLVM's own bookkeeping (llvm.compiler.used, in every module of Apple's stitcher, is marked specific to the object
+    format) is no name a linker resolves."""
+    symbols = module_symbols(module)
+    if symbols is None:
+        return None
+    return frozenset(name for name, flags in symbols if flags & FB_GLOBAL
+                     and not flags & (FB_UNDEFINED | FB_WEAK | FB_COMMON | FB_FORMAT))
 
 
 def linked_modules(link, linked):
@@ -752,7 +793,7 @@ def render_linked(chip, directory, info, mesa):
             or any("image_heap_index" in r for r in b["ranges"])):
         raise ValueError("textures or samplers beside linked functions")
     image, functions, patches = ftab.render_layout(chip, text, names, relocs, mesa, info["fragment_linked"])
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     decoder, buckets = isa(mesa, arch)
     operands = ftab.uniform_fields(mesa, arch)
     tps = ftab.tps_inputs(b["constant_live_in_halfs"])
@@ -819,6 +860,30 @@ def dylib_script(pipeline):
     return script
 
 
+def names_libraries(data):
+    """Whether a stage's one-entry library (air()) names dynamic libraries after its module."""
+    size, (offset, length) = unpack_from("<Q", data, 16)[0], unpack_from("<QQ", data, 72)
+    return offset + length < size
+
+
+def name_libraries(path, out, stages):
+    """Apple's compiler takes a vertex and a fragment library that name the same dynamic libraries, or none of either
+    ("unexpected dynamic libraries"). Beside a function that calls some, one that was linked against none is linked
+    against them here: it calls nothing of theirs, and stays as it is."""
+    plain = [s for s in stages if not names_libraries((out / f"{s}.metallib").read_bytes())]
+    if not plain or len(plain) == len(stages):
+        return
+    names = []
+    for i, data in enumerate(dylib.bundle(path.with_name(f"{path.stem}-dylib.metallibs").read_bytes())):
+        names.append(f"dylib{i}.metallib")
+        (out / names[-1]).write_bytes(data)
+    for stage in plain:
+        library = out / f"{stage}.metallib"
+        (out / f"{stage}.air").write_bytes(air(library.read_bytes(), stage, stages[stage]["function"]))
+        library.unlink()
+        tool(out, "metal", f"{stage}.air", *names, "-o", library.name)
+
+
 def render_module(data, symbols):
     """One dynamic AIR module defining exactly the called exports (Mach-O adds an underscore)."""
     if data[10] != 2 or not symbols or any(not s.startswith(b"_") for s in symbols):
@@ -836,24 +901,25 @@ def inline_render(out, chip, stages, library, data, native, mesa):
     """Resolve one bound dynamic library with Apple's AIR linker before compiling the pipeline.
 
     Both stages keep their own dyld tables. Check each original object's install name and
-    direct calls before linking. Only accept a final pipeline with no calls or stack access.
+    direct calls before linking. A stage without calls is linked alone. Only accept a final pipeline with no calls or stack access.
     """
     inputs, symbols = {}, set()
     for stage, info in stages.items():
         sites = dylib.imports(data, chip, stage, sole_library=library["name"])
         names = {name for _, name in sites}
-        if not names or not names <= library["functions"].keys():
+        if not names <= library["functions"].keys():
             raise ValueError(f"unresolved dynamic render imports in {stage}")
-        dylib.reach(chip, library, names, mesa)
+        if names:
+            dylib.reach(chip, library, names, mesa)
         symbols.update(names)
         target = "pipeline.metallib" if stage == "vertex" else "fragment.metallib"
         source = air((out / target).read_bytes(), stage, info["function"], linked=True)
-        inputs[stage] = target, source
+        inputs[stage] = target, source, ("dynamic.air",) if names else ()
     module = render_module((out / "dylib0.metallib").read_bytes(), symbols)
     (out / "dynamic.air").write_bytes(module)
-    for stage, (target, source) in inputs.items():
+    for stage, (target, source, called) in inputs.items():
         (out / f"{stage}.air").write_bytes(source)
-        tool(out, "metallib", f"{stage}.air", "dynamic.air", "-o", target)
+        tool(out, "metallib", f"{stage}.air", *called, "-o", target)
     tool(out, *native)
     result = (out / "pipeline.gpubin").read_bytes()
     for stage in stages:
@@ -886,12 +952,13 @@ def runtime_functions(directory, module):
     return runtimelib.declared(directory, module, tool)
 
 
-def runtime_link(path, pipeline, chip, out, info, native, failed=None):
+def runtime_link(path, pipeline, chip, out, row, native, failed=None):
     """The compiled pipeline (pipeline.gpubin) of a kernel request. A kernel that calls functions
     only the runtime defines (runtimelib: Metal Shader ML tensor_ops) is recompiled from its module
     linked against them. Its first compile left those calls undefined, or it failed (`failed`)
     because they also size the kernel's thread storage: then the kernel's AIR must leave functions
     to the runtime, or that error stands."""
+    info = row["stages"]["compute"]
     library = path.with_name(f"{path.stem}-compute.metallib")
     called = None
     if failed:
@@ -915,6 +982,7 @@ def runtime_link(path, pipeline, chip, out, info, native, failed=None):
         raise ValueError("Shader ML runtime calls with function constants are not carried")
     module = function_air(library.read_bytes(), "compute", info["function"])
     summary = runtimelib.link(out, module, info["function"], tool, function_air)
+    row["linked"] = True
     if called is not None and summary["functions"] != called:
         raise ValueError("kernel AIR and compiled object name different runtime functions")
     tool(out, *native)
@@ -948,6 +1016,14 @@ def compile_one(path, chip, out, row, mesa=None):
     apart = kind == "render" and not calling and shared_name(pipeline)
     if apart and "fragment_linked_functions" in pipeline:
         raise ValueError("fragment linked functions beside a fragment function named as the vertex function")
+    # Stages whose libraries hold nothing else compile from those, without Apple's linker.
+    whole = kind == "render" and whole_libraries(path, pipeline)
+    apart = apart or whole
+
+    def link(*args):
+        tool(out, "metallib", *args)
+        row["linked"] = True  # by Apple's linker, not only compiled
+
     driver = driver_values(path)
     if driver:
         row["driver"] = dict(driver)
@@ -1005,14 +1081,18 @@ def compile_one(path, chip, out, row, mesa=None):
                         entry["linked_functions"] = {"functions": [*requested, launch]}
                         modules.append(f"{launch}.air")
                         (out / "pipeline.mtlp-json").write_text(json.dumps(script, indent=2) + "\n")
-                tool(out, "metallib", *modules, "-o", "pipeline.metallib")
+                link(*modules, "-o", "pipeline.metallib")
             elif pipeline.get("constants"):
                 (out / "compute.air").write_bytes(function_air(data, stage, name))
-                tool(out, "metallib", "compute.air", "-o", "pipeline.metallib")
+                link("compute.air", "-o", "pipeline.metallib")
             elif data[:4] != b"MTLB" or len(data) < 88 or unpack_from("<Q", data, 16)[0] != len(data):
                 raise ValueError("invalid compute library")
             else:
                 (out / "pipeline.metallib").write_bytes(data)
+        elif whole:
+            (out / ("pipeline.metallib" if stage == "vertex" else "fragment.metallib")).write_bytes(data)
+            # As beside a linked library: tiles.imageblock_struct() looks for an explicit imageblock in the fragment's.
+            (out / f"{stage}.air").write_bytes(air(data, stage, name))
         elif calling:
             air(data, stage, name, linked=True)
             (out / f"{stage}.metallib").write_bytes(data)
@@ -1040,20 +1120,20 @@ def compile_one(path, chip, out, row, mesa=None):
             raise ValueError("vertex amplification replay refuses [[amplification_count]]: "
                              "the replayed view count would read the view index")
     if calling:
+        name_libraries(path, out, row["stages"])
         (out / "vertex.metallib").rename(out / "pipeline.metallib")
         (out / "pipeline.mtlp-json").write_text(json.dumps(dylib_script(pipeline), indent=2) + "\n")
-    elif kind != "compute":
-        tool(out, "metallib", *(f"{s}.air" for s in (("vertex",) if apart else stages)),
+    elif kind != "compute" and not whole:
+        link(*(f"{s}.air" for s in (("vertex",) if apart else stages)),
              *fragment_linked, "-o", "pipeline.metallib")
         if apart:
-            tool(out, "metallib", "fragment.air", "-o", "fragment.metallib")
-    row["linked"] = True
+            link("fragment.air", "-o", "fragment.metallib")
     native = ("applegpu-nt", "-arch", f"applegpu_{chip}", "-platform_version", "macos", "27.3", "27.3",
               "-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "pipeline.gpubin")
     failed = None
     try:
         if specialize and "fragment" in stages and not apart:
-            tool(out, "metallib", "fragment.air", "-o", "fragment.metallib")
+            link("fragment.air", "-o", "fragment.metallib")
         tool(out, *native)
     except ValueError as exc:
         if kind == "compute":
@@ -1070,14 +1150,14 @@ def compile_one(path, chip, out, row, mesa=None):
         else:
             specialize = True
             if "fragment" in stages and not apart:
-                tool(out, "metallib", "fragment.air", "-o", "fragment.metallib")
+                link("fragment.air", "-o", "fragment.metallib")
             (out / "pipeline.mtlp-json").write_text(json.dumps(render_script(compiler_pipeline(pipeline), True), indent=2) + "\n")
             tool(out, *native)
     if specialize and kind != "compute":
         for info in row["stages"].values():
             info["linked"] = compute.SPECIALIZED.format(info["function"])
     if kind == "compute" and not (pipeline.get("linked_functions") or pipeline.get("private_functions")):
-        data = runtime_link(path, pipeline, chip, out, row["stages"]["compute"], native, failed)
+        data = runtime_link(path, pipeline, chip, out, row, native, failed)
     else:
         data = (out / "pipeline.gpubin").read_bytes()
     row["compiled"] = True
@@ -1100,7 +1180,7 @@ def compile_one(path, chip, out, row, mesa=None):
         if not calling or len(dylibs) != 1:
             raise
     data = inline_render(out, chip, original, dylibs[0], data, native, mesa)
-    row["stages"] = original
+    row["linked"], row["stages"] = True, original
     row["inlined_library"] = dylibs[0]["name"].decode()
     return finish_stages(data, chip, out, row, mesa, kind, pipeline, driver, False, [])
 
@@ -1270,6 +1350,8 @@ def main(argv=None):
                 export_pair(directory, args.chip, pair, path, row["stages"])
                 row["runtime"] = pair
         except (ValueError, OSError, StructError, ImportError) as exc:
+            if getattr(exc, "errno", None) in MACHINE:
+                raise
             row["error"] = str(exc)
         rows.append(row)
     counts = {key: sum(r[key] for r in rows) for key in ("linked", "compiled", "standalone")}

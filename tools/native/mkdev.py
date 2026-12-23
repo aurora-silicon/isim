@@ -143,7 +143,7 @@ STABLE_RT = "/opt/isim/iOS.simruntime/Contents/Resources/RuntimeRoot"
 # The icon store: iconservicesagent draws every app icon on the GPU once (RenderBox; its pipelines go to the
 # __METAL_CACHE__ inside the store) and keeps the bitmaps in the lsd icons system group container. The store outlives
 # boots, goldens and kits, so a store drawn by an older render stack keeps that stack's pixels on every later Home:
-# Neo's agxtest device kept a Safari icon drawn as a plain blue circle by an older stack, and every later kit showed
+# one device kept a Safari icon drawn as a plain blue circle by an older stack, and every later build showed
 # it in both modes. ICONS_STAMP names the render stack that drew the store (build.sh boot: a hash of the binaries it
 # runs, plus the mode); a store drawn by another stack, or with no stamp, goes before the boot.
 ICONS_STAMP = "var/isim/icons.render"

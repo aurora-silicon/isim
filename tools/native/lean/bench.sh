@@ -1,7 +1,7 @@
 #!/bin/bash
-# tools/native/lean/bench.sh OUT [--quick] [--no-workload] [--no-suspend] [--no-park]: one measured boot of $ISIM_DEVICE
-# (docs/native/LEAN.md "Measuring"). Uses build.sh with its environment (ISIM_WORK, ISIM_DEVICE, ISIM_METAL, ...) and
-# ISIM_SCOPE=1, so the device's processes are one systemd slice.
+# tools/native/lean/bench.sh OUT [--quick] [--no-workload] [--no-suspend] [--no-park] [--lab]: one measured boot of
+# $ISIM_DEVICE (docs/native/LEAN.md "Measuring"). Uses build.sh with its environment (ISIM_WORK, ISIM_DEVICE,
+# ISIM_METAL, ...) and ISIM_SCOPE=1, so the device's processes are one systemd slice.
 #   1. boot + home (build.sh), then home settled (workload.py settle: the last frame change before 3 quiet s),
 #      process start times (devprofile.py --starts), launchd's critical path (bootline.py)
 #   2. idle profile, 30 s (devprofile.py --dedup: memory per process and kind, CPU, wakeups, mergeable pages)
@@ -19,15 +19,17 @@
 # device's own scheduling under contention shows; the idle profiles stay unloaded.
 # --quick: 1 and a 15 s profile only (a first boot that seeds the device). Everything goes to OUT; a summary line per
 # phase is appended to OUT/summary.txt.
+# --lab: a rule of our test lab, where nothing may play sound: stops (status 2) before the boot and after it unless every
+# sound output is at 0 % and muted. Without it, your sound is not looked at.
 set -uo pipefail
 N=$(cd "$(dirname "$0")/.." && pwd)
 L=$N/lean
 X=$(cd "$N/../.." && pwd)
-OUT=${1:?usage: bench.sh OUT [--quick] [--no-workload] [--no-suspend] [--no-park]}
+OUT=${1:?usage: bench.sh OUT [--quick] [--no-workload] [--no-suspend] [--no-park] [--lab]}
 shift
-quick= wl=1 sus=1 park=1
+quick= wl=1 sus=1 park=1 lab=
 for a in "$@"; do
-	case $a in --quick) quick=1 ;; --no-workload) wl= ;; --no-suspend) sus= ;; --no-park) park= ;; *) echo "bench.sh: unknown $a" >&2; exit 2 ;; esac
+	case $a in --quick) quick=1 ;; --no-workload) wl= ;; --no-suspend) sus= ;; --no-park) park= ;; --lab) lab=1 ;; *) echo "bench.sh: unknown $a" >&2; exit 2 ;; esac
 done
 W=${ISIM_WORK:?ISIM_WORK}
 DEV=${ISIM_DEVICE:?ISIM_DEVICE}
@@ -42,7 +44,7 @@ rm -rf "$TT"
 log() { echo "[$(date +%T)] $*" | tee -a "$OUT/bench.log"; }
 B() { "$N/build.sh" "$@" >> "$OUT/bench.log" 2>&1; }
 sum() { echo "$*" | tee -a "$S"; }
-# Read only. A sink can be an AirPlay link to someone's desktop, so nothing here ever sets one: "audible" names the
+# --lab. Read only. A sink can be an AirPlay link to someone's desktop, so nothing here ever sets one: "audible" names the
 # first sink that is not muted at 0 (or whose state cannot be read) and is false when there is none.
 audible() {
 	local s v
@@ -59,7 +61,7 @@ audible() {
 	fi
 	return 1
 }
-quiet() { local why; ! why=$(audible) || { echo "bench: $why: stopped"; exit 2; }; }
+quiet() { local why; [ -n "$lab" ] || return 0; ! why=$(audible) || { echo "bench: $why: stopped"; exit 2; }; }
 HL=()
 hostload() { # on | off: LEAN_HOSTLOAD busy loops (killed by pid)
 	if [ "$1" = off ]; then

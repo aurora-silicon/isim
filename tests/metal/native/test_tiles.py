@@ -139,6 +139,14 @@ class ExplicitImageblockTests(unittest.TestCase):
                                 raster_sample_count=samples, **rest)
                     return tiles.imageblock_struct(Path(d), "g15s", pipe, True, (set(forms.split()), {IMAGEBLOCK}))
         self.assertEqual(of("IB"), (24, 8))
+        # Without the function's AIR nobody knows. A dynamic library's stages have none, and a pass may have no fragment.
+        with tempfile.TemporaryDirectory() as d:
+            for tile, pipe in ((True, {}), (False, {"fragment_function": "f"})):
+                with self.assertRaisesRegex(ValueError, "no (tile|fragment).air to look for"):
+                    tiles.imageblock_struct(Path(d), "g15s", pipe, tile, (set(), set()))
+            self.assertEqual(tiles.imageblock_struct(Path(d), "g15s", {}, False, (set(), set())), (0, 0))
+            (Path(d) / "dylib0.metallib").touch()
+            self.assertEqual(tiles.imageblock_struct(Path(d), "g15s", pipe, False, (set(), set())), (0, 0))
         self.assertEqual(of("", size=4, align=4), (4, 8))
         for want, more in [((24, 16), dict(formats=("BGRA8Unorm", "RGBA16Float"))), ((24, 8), dict(formats=("RGBA16Float",))),
                            ((32, 16), dict(size=32, align=16)), ((24, 8), dict(depth_attachment_pixel_format="Depth32Float"))]:
@@ -160,10 +168,11 @@ class ExplicitImageblockTests(unittest.TestCase):
         for samples in (2, 4):
             self.assertEqual(stores(samples), [0, 15])
         self.assertEqual(stores(1, f43=1), [0, 15])
+        self.assertEqual(stores(1, f43=15), [0, 15])
         self.assertEqual(stores(4, f43=1), [0, 15])
         # The offset has a register, one of the three signs of it is there, or a register has no sample to pick.
         for samples, changed in [(4, dict(f65=2, f58=8, f69=1)), (4, dict(f65=2)), (4, dict(f58=8)), (4, dict(f69=1)),
-                                 (1, dict(f65=2, f58=8, f69=1)), (1, {})]:
+                                 (1, dict(f65=2, f58=8, f69=1)), (1, {}), (1, dict(f43=14))]:
             with self.subTest(samples=samples, changed=changed), \
                  self.assertRaisesRegex(ValueError, "indexed tile offset"):
                 stores(samples, **changed)
@@ -366,6 +375,15 @@ class PairZeroTests(unittest.TestCase):
                 self.rewrite([o if o[0] != 72 else op(72, "pixrel", final) for o in self.shape()] +
                              ([op(27, "pixrel", 0x4)] if final == 0x20c else []), 0x20b)
 
+    def test_a_loop_behind_the_final_release(self):
+        # A library function's code follows main's, and its loop stays there. One that reaches the release again,
+        # or what lies before it, would order the pixel twice.
+        op, plain = self.op, self.rewrite(self.shape())
+        self.assertEqual(self.rewrite(self.shape(op(84, "bn", offset=20), op(94, "b", offset=-10, size=10))), plain)
+        for target in (72, 60, 6):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "branch back over the final release"):
+                self.rewrite(self.shape(op(94, "b", offset=target - 94, size=10)))
+
     def test_loop_over_the_samples(self):
         # Three colours at 4x, one run a sample: every class awaited once, the stores in a loop, one plain release.
         op = self.op
@@ -486,7 +504,7 @@ class SplitTests(PairZeroTests):
         with self.assertRaisesRegex(ValueError, "unsupported form"):
             self.rewrite(twice, 0x2f2)
 
-    test_colour_waits_wait_for_pair_zero = test_refusals = None
+    test_colour_waits_wait_for_pair_zero = test_refusals = test_a_loop_behind_the_final_release = None
     test_read_only_attachment_zero = test_two_pairs_hold_pair_zero = test_loop_over_the_samples = None
 
 

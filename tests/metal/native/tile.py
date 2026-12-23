@@ -23,8 +23,8 @@ import re
 from struct import pack, unpack_from
 
 from bindings import LOCAL_ARGUMENT_OFFSET, Table, decode, launch_layout
-from dynamic import DISPATCH, tile_local, tile_plain, tile_strip
-from extract import CHIPS, METADATA, extract, section
+from dynamic import DISPATCH, SAMPLES, tile_layers, tile_local, tile_plain, tile_samples, tile_strip
+from extract import AGX3C, CHIPS, METADATA, extract, isa_of, section
 
 # The request's first line and Apple's pipeline-script entry it maps to.
 REQUEST = re.compile(r"tile colors (\[.*\]) samples (\d+) matches ([01])")
@@ -39,10 +39,23 @@ vertex float4 isim_tile_vertex(uint id [[vertex_id]]) {
 """
 # DISPATCH v2. Keep all four vertices inside clip space. With the oversized
 # triangle on G15S a 64x48 render pass lost the bottom right of its 64x64 grid.
+# Not in a pass with several samples a pixel: the strip's two triangles share the
+# pixels of its diagonal, each with some of their samples, and the function would
+# run twice in them. There the triangle draws it, and the driver refuses one that
+# writes to memory if the last tiles reach past the pass (hk_cmd_draw.c).
 STRIP_SOURCE = """#include <metal_stdlib>
 using namespace metal;
 vertex float4 isim_tile_vertex(uint id [[vertex_id]]) {
     return float4((id & 1u) ? 1.0f : -1.0f, (id & 2u) ? 1.0f : -1.0f, 0.0f, 1.0f);
+}
+"""
+# Either of them for a driver that draws an instance for each layer of the pass (form TLA). It writes the
+# layer in a pass with one too, which is layer 0.
+LAYERED_SOURCE = """#include <metal_stdlib>
+using namespace metal;
+struct V { float4 at [[position]]; uint layer [[render_target_array_index]]; };
+vertex V isim_tile_vertex(uint id [[vertex_id]], uint layer [[instance_id]]) {
+    return V{@AT@, layer};
 }
 """
 # The front end and library tool the suite compiles its functions with (suite/case.py TARGET).
@@ -52,6 +65,8 @@ DISPATCH_VERSION, MATCHES = 1, 1
 # Flag 2, with version 2 and form TC: a helper of tile_air.py. Its threads outside the pass have no
 # effect, and it may write the explicit imageblock word.
 HELPER = 2
+# Flag 4, with form TLA: the vertex function is a LAYERED_SOURCE.
+LAYERED = 4
 # DISPATCH v4: a tile function whose threads meet at barriers. Its fourth byte names the
 # function's [[threadgroup(n)]] argument, or this for none.
 LOCAL_VERSION, NO_THREADGROUP = 4, 255
@@ -71,14 +86,24 @@ SIMD_GROUP, LANE, ACTIVE_LANE = 6, 7, 34
 # thread_position_in_threadgroup; thread_position_in_grid, the pixel (Mesa's load_pixel_coord);
 # threadgroup_position_in_grid; and the active lane simd_is_first() compares.
 SUPPLIED = {LANE: 1, 9: 1, 10: 1, 23: 2, 24: 2, 26: 2, 27: 2, ACTIVE_LANE: 1}
+# The samples of its pixel that a fragment covers (Mesa's load_sample_mask), which the draw covers all. Apple's compiler
+# reads it with several samples a pixel, for pixinfo: how many colours the pixel has and which samples each of them.
+COVERED = {39: 1}
+# The layer, [[render_target_array_index]], which Apple's compiler reads as a half on all four chips. A fragment's launch
+# supplies the layer its tile is in there: Borealis's background programs, and its fragments that store a spilled
+# colour, find theirs in the same register (Mesa's AGX_SR_BACKGROUND_LAYER_ID).
+LAYER = {12: 1}
 # The others Apple's compiler reads; the SIMD groups, quad groups and threads per threadgroup or grid
 # are made from 17 and 18 too.
-SR_NAMES = {17: "threads_per_threadgroup", 18: "threads_per_threadgroup"}
+SR_NAMES = {12: "render_target_array_index", 17: "threads_per_threadgroup", 18: "threads_per_threadgroup"}
 # The registers position_index() takes above a program's own, in halves: x, y, x >> 3, y >> 2, two of
 # scratch, then the lane and the group, a word each.
 INDEX_GPRS, INDEX_LANE, INDEX_GROUP = 10, 6, 8
 # Load, store and atomic of threadgroup memory, by the names of agx3b and agx3c alike.
 THREADGROUP_OPS = frozenset({"ldtg", "sttg", "atomictg"})
+# What a function that asks for the pixel's colours has besides, all of it a thread's own: the question, and the
+# number and the place of the set bits in the answer.
+SAMPLE_OPS = frozenset({"pixinfo", "cbs", "ft1"})
 NOP = b"\x06\x00"
 # GPU_METADATA root fields set beside it on a tile program with threadgroup memory (modern_tile_average
 # on g17p: 18 = 1, 32 = 3, 33 = 1) and absent on every accepted one.
@@ -101,6 +126,11 @@ def parse(text):
     return labels, int(match[2]), match[3] == "1", lines[1][6:]
 
 
+def vertex_source(strip, layered):
+    source = STRIP_SOURCE if strip else VERTEX_SOURCE
+    return LAYERED_SOURCE.replace("@AT@", re.search(r"return (.*);", source)[1]) if layered else source
+
+
 def compile_vertex(directory, source=VERTEX_SOURCE):
     """The internal vertex function's one-function library, compiled with Apple's front end."""
     from batch import tool
@@ -115,24 +145,23 @@ def capture(capture, vertex=compile_vertex, *, chip=None):
     internal vertex function and the tile function as the fragment, with marker 1.tile."""
     from dynamic import accepted
     accept = accepted(capture / "1.accept")
-    strip = tile_strip(chip, accept)
-    check_dispatch(accept, strip, chip)
     labels, samples, matches, name = parse((capture / "1.txt").read_text())
-    if samples != 1:
-        raise ValueError(f"tile render pipeline with rasterSampleCount {samples}: multisampled tile dispatch "
-                         "is not imported")
+    strip, layered = samples == 1 and tile_strip(chip, accept), tile_layers(chip, accept)
+    check_dispatch(accept, strip, chip, samples)
     if (capture / "1-frag.metallib").exists():
         raise ValueError("a tile request carries one library")
     work = capture.parent / "tile-vertex"
     work.mkdir(mode=0o700, exist_ok=True)
     (capture / "1-vert.metallib").rename(capture / "1-frag.metallib")
-    (capture / "1-vert.metallib").write_bytes(vertex(work, STRIP_SOURCE) if strip else vertex(work))
-    header = (f"colors {json.dumps(labels)} depth 0 stencil 0 samples 1 topo 3 vd 0 layouts 0 attrs 0 "
-              "a2c 0 a2o 0 raster 1")
+    (capture / "1-vert.metallib").write_bytes(vertex(work, vertex_source(strip, layered)))
+    header = (f"colors {json.dumps(labels)} depth 0 stencil 0 samples {samples} topo 3 vd 0 layouts 0 attrs 0 "
+              "a2c 0 a2o 0 raster 1" + (" view 1 layered 1" if layered else ""))
     (capture / "1.txt").write_text(f"{header}\nvert: {VERTEX_NAME}\nfrag: {name}\n")
     opts = {"matches": matches}
     if strip:
         opts["strip"] = True
+    if layered:
+        opts["layered"] = True
     local = tile_local(chip, accept)
     if (capture / "1.helper").exists():
         opts["helper"] = True
@@ -152,13 +181,14 @@ def capture(capture, vertex=compile_vertex, *, chip=None):
 
 def options(path):
     value = json.loads(Path(path).read_text())
-    if (not isinstance(value, dict) or set(value) - {"matches", "strip", "local", "helper", "plain", "block"}
+    if (not isinstance(value, dict) or set(value) - {"matches", "strip", "local", "helper", "plain", "block", "layered"}
             or not isinstance(value.get("matches"), bool) or value.get("strip", True) is not True
-            or ("helper" in value and ({k: v for k, v in value.items() if k != "block"}
-                                       != {"matches": True, "strip": True, "helper": True}))
-            or ("block" in value and ("helper" not in value or type(value["block"]) is not int
+            or ("layered" in value and (value["layered"] is not True or not {"helper", "plain"} & set(value)))
+            or ("helper" in value and ({k: v for k, v in value.items() if k not in ("block", "strip", "layered")}
+                                       != {"matches": True, "helper": True}))
+            or ("block" in value and (not {"helper", "strip"} <= set(value) or type(value["block"]) is not int
                                       or not 0 < value["block"] <= 64 or value["block"] % 16 not in (0, 4, 8)))
-            or ("plain" in value and (value["plain"] is not True or "strip" not in value or "local" in value))
+            or ("plain" in value and (value["plain"] is not True or "local" in value))
             or ("local" in value and (type(value["local"]) is not int or value["local"] not in (TRIANGLE, STRIP)
                                       or "strip" not in value))):
         raise ValueError("invalid tile marker")
@@ -230,7 +260,7 @@ def own_pixels(data, chip, mesa, barriers=False):
     main = extract(data, chip, "fragment")
     if inner[text_at + entry:text_at + entry + len(main)] != main:
         raise ValueError("inconsistent tile program entry")
-    decoder, buckets = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(mesa, isa_of(chip))
     ops = list(instructions(main, decoder, buckets))
     count = 0
     if barriers:
@@ -345,7 +375,7 @@ def index_prologue(m5, base):
     ]
 
 
-def position_index(code, gprs, chip, mesa):
+def position_index(code, gprs, chip, mesa, samples=1, layered=False):
     """(code, half registers) of a tile program, its SIMD group and lane made from the thread's position.
 
     Metal gives each thread of a tile a unique index in [0, width * height), in no set order (Metal
@@ -366,23 +396,26 @@ def position_index(code, gprs, chip, mesa):
     This lane need not be the one the hardware runs the thread in, so a program that reads the SIMD
     group beside anything that depends on that one (SIMD and quad operations, or an instruction not
     known here) is refused, as is every value a fragment's launch is not known to supply. A program
-    that does not read the SIMD group comes back as it is."""
+    that does not read the SIMD group comes back as it is. `samples`: of the pass. `layered`: the driver draws the
+    function in every layer."""
     from compute import max_threads
     from relocate import isa, instructions
     from rendezvous import CONTROL, PLAIN
-    m5 = chip == "g17s"
+    m5 = chip in AGX3C
     decoder, walker = isa(mesa, "agx3c" if m5 else "agx3b")
     ops = list(instructions(code, decoder, walker))
+    supplied = SUPPLIED | (COVERED if samples > 1 else {}) | (LAYER if layered else {})
     reads = [op for op in ops if op[2] == "rld"]
     for pc, _, _, _, fields in reads:
         sr = fields[21]
-        if fields[23] != SR_SOURCE or (sr != SIMD_GROUP and fields[10] != SUPPLIED.get(sr)):
+        if fields[23] != SR_SOURCE or (sr != SIMD_GROUP and fields[10] != supplied.get(sr)):
             raise ValueError(f"tile function that reads {SR_NAMES.get(sr, 'a value')} (special register {sr}) at "
                              f"{pc:#x}: a tile function launched as a fragment is not known to get it (tile.md)")
     if not any(op[4][21] == SIMD_GROUP for op in reads):
         return code, gprs
     for pc, _, name, _, fields in ops:
-        if name not in PLAIN | CONTROL | {"atomicdev", "atomictg"} or name == "rld" and fields[21] == ACTIVE_LANE:
+        if (name not in PLAIN | CONTROL | {"atomicdev", "atomictg"} | SAMPLE_OPS
+                or name == "rld" and fields[21] == ACTIVE_LANE):
             what = "its active lane" if name == "rld" else name
             raise ValueError(f"tile function that reads its SIMD group beside {what} at {pc:#x}: the group comes from "
                              "the thread's position, not from the lanes that run together (tile.md)")
@@ -420,13 +453,13 @@ def position_index(code, gprs, chip, mesa):
     return out, gprs + INDEX_GPRS
 
 
-def indexed_program(program, image, code, metadata, chip, mesa):
+def indexed_program(program, image, code, metadata, chip, mesa, samples=1, layered=False):
     """(image, code, GPU_METADATA) of a tile function after position_index(), the metadata with the
     register count Borealis launches the program with (linkage.launch). `program`: its constant program."""
     at = Table(metadata).table(0).field(0)
     if at is None:
         raise ValueError("tile program without a register count")
-    out, gprs = position_index(code, 2 * unpack_from("<I", metadata, at)[0], chip, mesa)
+    out, gprs = position_index(code, 2 * unpack_from("<I", metadata, at)[0], chip, mesa, samples, layered)
     if out == code:
         return image, code, metadata
     if image != program + code:
@@ -475,13 +508,17 @@ def compile_one(path, chip, out, row, mesa):
     pipeline of the internal vertex function and the tile pipeline, each its own compile; then
     the plain render stage outputs batch.compile_one writes (no linked functions or dynamic
     library calls, which a tile request does not carry)."""
-    from batch import air, descriptor, function_air, sampler_sites, stage_image, tool
+    from batch import air, descriptor, driver_values, driver_words, function_air, sampler_sites, stage_image, tool
     import dylib
     if mesa is None:
         raise ValueError("tile render pipelines need the instruction tables (--mesa)")
     opts = options(path.with_suffix(".tile"))
     kind, pipeline = descriptor(path)
     if kind != "render" or pipeline.get("vertex_function") != VERTEX_NAME or "fragment_function" not in pipeline:
+        raise ValueError("invalid tile capture")
+    samples = pipeline["raster_sample_count"]
+    if (samples != 1 or "helper" in opts and "strip" not in opts) and (
+            samples == 1 or set(opts) - {"layered"} not in ({"matches", "plain"}, {"matches", "helper"})):
         raise ValueError("invalid tile capture")
     if pipeline.get("function_constants", {}).get("fragment"):
         raise ValueError("tile function constants are not imported")
@@ -503,11 +540,12 @@ def compile_one(path, chip, out, row, mesa):
         else:
             (out / "tile.air").write_bytes(function_air(data, "compute", name))
         sources[stage] = data
-    row["linked"] = True
 
     def build(label):
         (out / f"{label}.mtlp-json").write_text(json.dumps(script[label], indent=2) + "\n")
         tool(out, "metallib", f"{label}.air", "-o", f"{label}.metallib")
+        if label == "tile":  # the last of the two libraries
+            row["linked"] = True
         tool(out, "applegpu-nt", "-arch", f"applegpu_{chip}", "-platform_version", "macos", "27.3", "27.3",
              "-N", f"{label}.mtlp-json", f"{label}.metallib", "-o", f"{label}.gpubin")
 
@@ -534,6 +572,11 @@ def compile_one(path, chip, out, row, mesa):
             build("vertex")
     gpubins = {"vertex": (out / "vertex.gpubin").read_bytes(), "fragment": fragment}
     driver = {"view": 1, "layered": False, "layer_viewport": None}
+    if opts.get("layered"):
+        # The driver constant that lets the vertex function's layer through.
+        driver = driver_words(driver_values(path), path.with_name(f"{path.stem}-vert.metallib").read_bytes())
+        if driver["layer_viewport"] != 0xffffffff:
+            raise ValueError("invalid tile capture")
     for stage, info in row["stages"].items():
         data = gpubins[stage]
         prefix = f"{chip}.{stage}"
@@ -562,7 +605,8 @@ def compile_one(path, chip, out, row, mesa):
             (out / f"{prefix}.agx").write_bytes(code)
             info.update(sha256=hashlib.sha256(code).hexdigest(), sampler_heap_sites=len(sites))
         if tile:
-            image, code, launch = indexed_program(program, image, code, metadata["GPU_METADATA"], chip, mesa)
+            image, code, launch = indexed_program(program, image, code, metadata["GPU_METADATA"], chip, mesa,
+                                                  samples, bool(opts.get("layered")))
             if launch != metadata["GPU_METADATA"]:
                 (out / f"{prefix}.agx").write_bytes(code)
                 (out / f"{prefix}.GPU_METADATA").write_bytes(launch)
@@ -579,7 +623,7 @@ def compile_one(path, chip, out, row, mesa):
 
 
 def dispatch_record(opts, local=None):
-    """Record DISPATCH: u8 version, u8 flags (MATCHES: threadgroupSizeMatchesTileSize). For a
+    """Record DISPATCH: u8 version, u8 flags (MATCHES: threadgroupSizeMatchesTileSize; HELPER; LAYERED). For a
     function with barriers or threadgroup memory (`local`, compile_one's geometry and argument
     slot), version 4 adds u8 geometry and u8 slot."""
     if local is not None:
@@ -589,12 +633,19 @@ def dispatch_record(opts, local=None):
             raise ValueError("invalid tile dispatch")
         return pack("<BBBB", LOCAL_VERSION, MATCHES, geometry, slot)
     return pack("<BB", 2 if opts.get("strip") else DISPATCH_VERSION,
-                (MATCHES if opts["matches"] else 0) | (HELPER if opts.get("helper") else 0))
+                (MATCHES if opts["matches"] else 0) | (HELPER if opts.get("helper") else 0)
+                | (LAYERED if opts.get("layered") else 0))
 
 
-def check_dispatch(accept, strip=False, chip=None):
-    """Refuse, by name, a tile pipeline for a driver without isim_cmd_dispatch_tile (record 14)."""
+def check_dispatch(accept, strip=False, chip=None, samples=1):
+    """Refuse, by name, a tile pipeline for a driver without isim_cmd_dispatch_tile (record 14), or without the
+    dispatch its passes need."""
     if DISPATCH not in accept[1]:
         raise ValueError("driver accepts no tile dispatch (ISR2 record 14)")
     if strip and not tile_strip(chip, accept):
         raise ValueError("driver accepts no tile strip (TQ, plus TQ3 on every chip but G15S)")
+    if samples not in SAMPLES:
+        raise ValueError(f"tile render pipeline with rasterSampleCount {samples}")
+    if samples != 1 and not tile_samples(chip, accept):
+        raise ValueError(f"tile render pipeline with rasterSampleCount {samples}: driver accepts no tile dispatch in a "
+                         "pass with several samples a pixel (TMS)")

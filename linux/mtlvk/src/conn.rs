@@ -83,6 +83,16 @@ fn dynamic_by_install_name<'a, T>(libs: impl IntoIterator<Item = (u64, LibraryTy
     found
 }
 
+/// x86Sim: whether this message lets go of a dynamic library, which it takes out of `dylibs` then: no install name finds
+/// it any more. The rest of the message waits while a pipeline waits for its compiler: that pipeline's request is handled
+/// again when the compiler is done, with the `dylibs` there were when it came, and reads the library only then
+/// (`State::dynamic_record`). Nothing of the pipeline holds the library, as its functions hold theirs, and an app may
+/// drop it as soon as it has asked for the pipeline.
+#[cfg(any(feature = "native-agx", test))]
+fn drops_dynamic_library(dylibs: &mut BTreeSet<u64>, op: u32, seq: u64, payload: &[u8]) -> bool {
+    op == OBJ_DEL && seq == 0 && payload.first_chunk().is_some_and(|id| dylibs.remove(&u64::from_le_bytes(*id)))
+}
+
 /// x86Sim (plain): why a translation refused a pipeline stage over its dynamic libraries, by name; `None` for any
 /// other error. Either an install name the stage's search reaches has no dynamic library this connection holds (its
 /// LIB_NEW never came, or came after the pipeline's: Metal loads the libraries a stage names when it makes the
@@ -887,9 +897,8 @@ pub struct State {
     skip_draws: Cell<bool>,
     /// The app set a nil pipeline (id 0) on this encoder and none since: its next draw or dispatch fails.
     no_pipeline: Cell<bool>,
-    /// The occlusion queries of the pass being recorded, and the 8 bytes "visible" is copied from (conn/visibility.rs)
+    /// The occlusion queries of the pass being recorded (conn/visibility.rs)
     visibility: RefCell<visibility::Results>,
-    visible: RefCell<Option<Buffer>>,
     /// x86Sim modern-raster: rasterization rate maps by id (`raster.rs`)
     rate_maps: HashMap<u64, std::sync::Arc<raster::RateMap>>,
     /// x86Sim Metal 4 sparse: heaps' pools, sparse textures' and buffers' mappings (conn/sparse.rs)
@@ -965,6 +974,10 @@ pub struct State {
     pub peer: String,
     pub peer_pid: i32,
     commits: u64,
+    /// Where `cb_commit` returns an error: the command that failed, by its number in the command buffer, and Metal's code
+    /// (failed.rs). The command is the one it is at, except where earlier work failed (`icb_flush`).
+    at_command: u32,
+    failed_code: u32,
     pso_names: IdMap<String>,
     /// Each RPS_NEW pipeline's tessellation fields (conn/tess.rs).
     tess: HashMap<u64, tess::Tess>,
@@ -1213,7 +1226,6 @@ impl State {
             skip_draws: Cell::new(false),
             no_pipeline: Cell::new(false),
             visibility: RefCell::default(),
-            visible: RefCell::default(),
             rate_maps: HashMap::new(),
             sparse: sparse::Sparse::default(),
             amp: Default::default(),
@@ -1248,6 +1260,8 @@ impl State {
             peer: String::new(),
             peer_pid: 0,
             commits: 0,
+            at_command: failed::NO_COMMAND,
+            failed_code: failed::INTERNAL,
             pso_names: IdMap::default(),
             tess: HashMap::new(),
             ftab: Default::default(),
@@ -1413,6 +1427,7 @@ impl State {
                         | FEATURE_QUEUE_BARRIER
                         | FEATURE_LINK_REACH
                         | FEATURE_VISIBILITY
+                        | FEATURE_QUEUE_ABANDON
                         | if rt::accel_refusal(&self.device).is_none() { FEATURE_AS } else { 0 }
                         | if cfg!(feature = "native-agx") { FEATURE_NATIVE_AGX } else { 0 }
                         | if sparse::offered(self.device.sparse_support()) { FEATURE_SPARSE } else { 0 },
@@ -1530,7 +1545,10 @@ impl State {
             }
             QUEUE_NEW => {
                 let id = r.u64();
-                match self.device.new_command_queue(64) {
+                // The maximum of command buffers not done is the app's own: Metal has the app's thread wait for a place.
+                // A second one here, where every app of a phone is served in turn, would hold up all of them: a command
+                // buffer more than it, behind one that waits for an event, and the event's signal is never read.
+                match self.device.new_command_queue(u32::MAX) {
                     Ok(q) => {
                         self.objs.insert(id, Obj::Queue(q));
                     }
@@ -1538,9 +1556,18 @@ impl State {
                 }
                 None
             }
+            QUEUE_ABANDON => {
+                // each ends as every command buffer does, with its completed handler and so its EV_CB_DONE
+                if let Some(Obj::Queue(q)) = self.objs.get(&r.u64()) {
+                    q.abandon();
+                }
+                None
+            }
             CB_COMMIT => {
                 self.commits += 1;
                 let (queue, cb) = (r.u64(), r.u64());
+                let received = mono_ns();
+                (self.at_command, self.failed_code) = (failed::NO_COMMAND, failed::INTERNAL);
                 if let Err(e) = self.cb_commit(queue, cb, &mut r) {
                     if cfg!(feature = "native-agx") {
                         // Loud, not fatal: the kit's checks count these lines.
@@ -1549,9 +1576,9 @@ impl State {
                     if !crate::hang::is_lost() && self.device.loss().is_none() {
                         eprintln!("mtlvk: command buffer {cb:#x}: {e}");
                     }
-                    let mut ev = Wr::default();
-                    ev.u64(cb).u32(5).u32(1).f64(0.0).f64(0.0);
-                    (self.out)(EV_CB_DONE, 0, ev.0);
+                    // refused, it has no GPU times; a device's failed one has some, positive and in order, and so has this
+                    let (start, end) = (received as f64 / 1e9, mono_ns() as f64 / 1e9);
+                    (self.out)(EV_CB_DONE, 0, failed::event(cb, start, end, Some((self.failed_code, self.at_command, e.as_str()))));
                     // a lost device ends mtlvk here, with the status sent
                     crate::hang::end_if_lost(Some((self.conn, cb)));
                 }
@@ -2884,10 +2911,14 @@ impl State {
         // (only an encoder of a client that holds one can run one, and none is made during a commit)
         let mut shadow = icb::Shadow::default();
         let shadowed = !self.icbs.is_empty();
+        // a command of the first encoder that used a memoryless texture where Metal allows none: the command buffer runs,
+        // and ends with InvalidResource
+        let mut invalid_at: Option<u32> = None;
         for n in 0..count {
+            self.at_command = n;
             if flush_at.contains(&n) {
                 enc.end()?;
-                self.icb_flush(&q, &mut cb)?;
+                self.icb_flush(&q, &mut cb, invalid_at)?;
             }
             let (kind, size) = (r.u32(), r.u32());
             let body = r.bytes(size as usize);
@@ -2899,9 +2930,6 @@ impl State {
                 p.kind(kind);
             }
             let mut c = Rd::new(body);
-            if matches!(enc, Enc::Accel | Enc::Blit(_) | Enc::Compute(_)) {
-                self.visibility_apart();
-            }
             if self.log {
                 eprintln!("mtlvk: cb {id:#x}: command {kind} ({size} bytes)");
             }
@@ -2913,6 +2941,9 @@ impl State {
                     }
                     let Enc::Blit(enc) = &mut enc else { unreachable!() };
                     self.blit_command(enc, kind, &mut c)?;
+                    if invalid_at.is_none() && enc.uses_invalid_resource() {
+                        invalid_at = Some(n);
+                    }
                 }
                 timestamp::C_TIMESTAMP => {
                     if !matches!(enc, Enc::Blit(_)) {
@@ -2946,7 +2977,7 @@ impl State {
                 // for, the change bound, and the command buffer goes on (conn/sparse.rs)
                 C_SPARSE_TEXTURE | C_SPARSE_BUFFER => {
                     enc.end()?;
-                    self.icb_flush(&q, &mut cb)?;
+                    self.icb_flush(&q, &mut cb, invalid_at)?;
                     self.sparse_command(kind, &mut c).map_err(|e| format!("sparse command {kind}: {e}"))?;
                 }
                 C_CS_AS => {
@@ -2978,6 +3009,9 @@ impl State {
                     enc = Enc::Compute(Box::new(ce));
                 }
                 C_CS_END => {
+                    if invalid_at.is_none() && matches!(&enc, Enc::Compute(ce) if ce.uses_invalid_resource()) {
+                        invalid_at = Some(n);
+                    }
                     enc.end()?;
                     // x86Sim: MTLVK_DUMP_PASSES also dumps the textures a compute encoder bound (every level)
                     if let Some(dir) = dump_dir.filter(|_| KNOBS.dump_compute && !dump_targets.is_empty() && DUMPED.load(std::sync::atomic::Ordering::Relaxed) < 400) {
@@ -3025,22 +3059,22 @@ impl State {
                 }
                 C_RENDER_PASS | C_RENDER_PASS_TILE => {
                     enc.end()?;
-                    self.visibility_end(&cb)?;
                     let mut pass = self.pass(&mut c)?;
                     self.visibility_begin(&mut pass);
                     let native = cfg!(all(unix, feature = "native-agx"));
-                    let small = native && tile::small_tile(&pass, tile::pass_sample_length(body), &r.b[r.at..], count - n - 1);
+                    let open = tile::open_tile(&pass, tile::pass_sample_length(body), &r.b[r.at..], count - n - 1);
                     let tiles = if kind == C_RENDER_PASS_TILE {
                         let block = tile::pass_block(&r.b[r.at..], count - n - 1, |id| match self.objs.get(&id) {
                             Some(Obj::Rps(p)) => p.native_imageblock(),
                             _ => 0,
                         });
                         let colors = tile::color_bytes(&pass);
-                        Some(tile::pass_requirements(body, native, colors, block, small)?)
+                        Some(tile::pass_requirements(body, native, colors, block, &open)?)
                     } else {
-                        small.then_some(tile::TilePass { side: 16, block: 0, threadgroup: 0 })
+                        (native && open.needed).then_some(tile::TilePass { size: open.size, block: 0, threadgroup: 0 })
                     };
                     amp = amplify::Encoder::begin(pass.render_target_array_length);
+                    mesh::begin(amp.layered);
                     let resolves = pass.color_attachments.iter().any(|a| a.resolve_texture.is_some());
                     let wanted =
                         KNOBS.dump_ids.as_ref().is_none_or(|ids| LAST_PASS_IDS.with(|v| v.borrow().iter().any(|t| ids.contains(t)))) && (!KNOBS.dump_resolves || resolves) && KNOBS.dump_started();
@@ -3063,13 +3097,13 @@ impl State {
                     let encoder = match tiles {
                         None => cb.render_command_encoder(&pass),
                         #[cfg(all(unix, feature = "native-agx"))]
-                        Some(tile::TilePass { side, block, threadgroup }) => {
+                        Some(tile::TilePass { size, block, threadgroup }) => {
                             // An index for each 16 bytes of the imageblock (metal2vulkan's pass::block_slots).
                             let indices = (0..block.div_ceil(16)).map(|_| tile::imageblock_index(&cb)).collect::<Res<Vec<_>>>()?;
                             if block != 0 && threadgroup == 0 {
-                                cb.native_imageblock_encoder(&self.device, &pass, side, block, &indices)
+                                cb.native_imageblock_encoder(&self.device, &pass, size[0], block, &indices)
                             } else {
-                                cb.native_tile_pass_encoder(&self.device, &pass, side, (block, &indices), threadgroup)
+                                cb.native_tile_pass_encoder(&self.device, &pass, size, (block, &indices), threadgroup)
                             }
                         }
                         #[cfg(not(all(unix, feature = "native-agx")))]
@@ -3078,8 +3112,10 @@ impl State {
                     enc = Enc::Render(Box::new(encoder.map_err(err("render encoder"))?));
                 }
                 C_RE_END => {
+                    if invalid_at.is_none() && matches!(&enc, Enc::Render(re) if re.uses_invalid_resource()) {
+                        invalid_at = Some(n);
+                    }
                     enc.end()?;
-                    self.visibility_end(&cb)?;
                     SAMPLED_MATCH.with(|c| c.set(false));
                     let sampled: Vec<(Texture, u64)> = SAMPLED.with(|v| v.borrow_mut().drain(..).collect());
                     if !sampled.is_empty() && dump_dir.is_some() && KNOBS.dump_started() {
@@ -3152,7 +3188,10 @@ impl State {
                     } else if rate.active() {
                         rate.draw(re, run)?;
                     } else {
-                        for _ in 0..self.amp_views(&amp)? {
+                        for view in 0..self.amp_views(&amp)? {
+                            if view > 0 {
+                                amplify::once(re)?;
+                            }
                             run(re)?;
                         }
                     }
@@ -3241,8 +3280,8 @@ impl State {
                 k => return Err(format!("unknown command {k}")),
             }
         }
+        self.at_command = failed::NO_COMMAND;
         enc.end()?;
-        self.visibility_end(&cb)?;
         let t_recorded = std::time::Instant::now();
         let written = std::mem::take(&mut *self.written.borrow_mut());
         let mut copied_back: Vec<u64> = Vec::new();
@@ -3446,7 +3485,7 @@ impl State {
         let dispatches = sum.dispatches + sum.indirect_dispatches;
         cb.add_completed_handler(move |cb: &CommandBuffer| {
             if let Some(&t) = token2.get() {
-                crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed));
+                crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed), cb.error());
             }
             if *TIMING {
                 let now = std::time::Instant::now();
@@ -3486,24 +3525,20 @@ impl State {
             }
             let ok = matches!(cb.status(), CommandBufferStatus::Completed);
             if cfg!(feature = "native-agx") {
-                // a wait for an event that gave up is the app's own limit, not a refusal: the harnesses count these lines
-                if !ok && cb.error() != Some(metal2vulkan_runtime::CommandBufferError::WaitTimeout) {
+                // neither a wait for an event that gave up, the app's own limit, nor a command buffer dropped with its app
+                // (QUEUE_ABANDON) is a refusal: the harnesses count these lines
+                use metal2vulkan_runtime::CommandBufferError::{NotRun, WaitTimeout};
+                if !ok && !matches!(cb.error(), Some(WaitTimeout | NotRun)) {
                     eprintln!("mtlvk: NATIVE REFUSAL: native command buffer {id:#x} failed on GPU");
                 }
                 if KNOBS.log_passes {
                     eprintln!("mtlvk: native completed {id:#x} draws {draws} dispatches {dispatches} conn {conn}");
                 }
             }
-            // MTLCommandBufferError: none, timeout (a wait for an event that gave up), or internal
-            let error = match cb.error() {
-                _ if ok => 0,
-                Some(metal2vulkan_runtime::CommandBufferError::WaitTimeout) => 2,
-                _ => 1,
-            };
-            let mut w = Wr::default();
-            w.u64(id).u32(if ok { 4 } else { 5 }).u32(error).f64(cb.gpu_start_time() as f64 / 1e9).f64(cb.gpu_end_time() as f64 / 1e9);
-            let event_len = w.0.len();
-            out(EV_CB_DONE, 0, w.0);
+            let why = (!ok).then(|| failed::on_gpu(cb.error(), invalid_at));
+            let event = failed::event(id, cb.gpu_start_time() as f64 / 1e9, cb.gpu_end_time() as f64 / 1e9, why);
+            let event_len = event.len();
+            out(EV_CB_DONE, 0, event);
             if prof_on {
                 crate::prof::completed(conn, tc_mono2.load(std::sync::atomic::Ordering::Relaxed), cb.gpu_end_time().saturating_sub(cb.gpu_start_time()), screen, event_len);
             }
@@ -3524,7 +3559,7 @@ impl State {
         let _ = token.set(t);
         // a commit that fails runs no handler: its entry goes now
         let t_commit_call = std::time::Instant::now();
-        cb.commit().inspect_err(|_| crate::hang::done(t, false)).map_err(err("commit"))?;
+        cb.commit().inspect_err(|_| crate::hang::done(t, false, None)).map_err(err("commit"))?;
         // only now: one that is never committed would stay pending for good
         self.copied.append(&mut copies);
         if let Some(p) = self.prof.as_mut() {
@@ -4100,7 +4135,7 @@ impl State {
                 }
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
-                    Self::drawn(self.counted(enc, |enc| enc.draw_primitives(p, start, count, inst, base)))?;
+                    Self::drawn(enc.draw_primitives(p, start, count, inst, base))?;
                 }
             }
             C_RE_DRAW_INDEXED => {
@@ -4113,9 +4148,8 @@ impl State {
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
                     let buffer = self.buf(ib)?;
-                    Self::drawn(self.counted(enc, |enc| {
-                        enc.draw_indexed_primitives(p, count, IndexBuffer { buffer, offset: off, index_type: it }, inst, base_vertex, base_inst)
-                    }))?;
+                    let index = IndexBuffer { buffer, offset: off, index_type: it };
+                    Self::drawn(enc.draw_indexed_primitives(p, count, index, inst, base_vertex, base_inst))?;
                 }
             }
             C_RE_DRAW_INDIRECT => {
@@ -4123,7 +4157,7 @@ impl State {
                 let p = PrimitiveType::try_from(p).map_err(err("primitive"))?;
                 if !self.skip_draws.get() {
                     let args = self.buf(ib)?;
-                    Self::drawn(self.counted(enc, |enc| enc.draw_primitives_indirect(p, args, off)))?;
+                    Self::drawn(enc.draw_primitives_indirect(p, args, off))?;
                 }
             }
             C_RE_DRAW_INDEXED_INDIRECT => {
@@ -4132,9 +4166,8 @@ impl State {
                 let it = IndexType::try_from(it).map_err(err("index type"))?;
                 if !self.skip_draws.get() {
                     let (buffer, args) = (self.buf(xb)?, self.buf(ib)?);
-                    Self::drawn(self.counted(enc, |enc| {
-                        enc.draw_indexed_primitives_indirect(p, IndexBuffer { buffer, offset: xoff, index_type: it }, args, off)
-                    }))?;
+                    let index = IndexBuffer { buffer, offset: xoff, index_type: it };
+                    Self::drawn(enc.draw_indexed_primitives_indirect(p, index, args, off))?;
                 }
             }
             C_RE_USE => {
@@ -4151,7 +4184,7 @@ impl State {
                 if KNOBS.log_passes {
                     eprintln!("mtlvk:   render barrier, scope {scope:#x}, stages {after:#x} -> {before:#x}");
                 }
-                self.counted(enc, |enc| enc.memory_barrier()).map_err(e)?;
+                enc.memory_barrier().map_err(e)?;
             }
             _ => return Err(format!("unknown render command {kind}")),
         }
@@ -4168,7 +4201,6 @@ impl State {
             let (rt, rl, rs) = (c.u64(), c.u32(), c.u32());
             if t != 0 {
                 LAST_PASS_IDS.with(|v| v.borrow_mut().push(t));
-                self.visibility_attachment((t, level, slice, plane), matches!(load_action(load), Ok(LoadAction::Clear)));
             }
             if t != 0 && KNOBS.log_passes {
                 eprintln!("mtlvk: pass attachment {t:#x} level {level} slice {slice} load {load} store {store} clear {clear:?} resolve {rt:#x}");
@@ -4503,12 +4535,16 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     crate::bufstate::indices(true);
     let mut reader = &stream;
     eprintln!("{} mtlvk: conn{n}: connected ({peer}); {}", log_time(), index_use());
-    // Render, mesh, tile and compute pipelines whose compile runs on (agx_deferring), each with its message and its request's
-    // digest, while this loop serves the app's other messages; the compiling thread wakes the loop.
+    // Render, mesh, tile and compute pipelines whose compile runs on (agx_deferring), each with its message, its request's
+    // digest and the dynamic libraries there were when it came (State::dylibs), while this loop serves the app's other
+    // messages; the compiling thread wakes the loop.
     #[cfg(feature = "native-agx")]
     let wake = compile_waker();
     #[cfg(feature = "native-agx")]
-    let mut waiting: Vec<(u32, Vec<u8>, u64, [u8; 32])> = Vec::new();
+    let mut waiting: Vec<(u32, Vec<u8>, u64, [u8; 32], BTreeSet<u64>)> = Vec::new();
+    // OBJ_DELs of dynamic libraries that came meanwhile (drops_dynamic_library)
+    #[cfg(feature = "native-agx")]
+    let mut dropped: Vec<Vec<u8>> = Vec::new();
     let closed = |why: String, state: State| {
         let in_flight = crate::hang::in_flight(n);
         drop(state);
@@ -4536,17 +4572,24 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
                 let mut count = 0u64;
                 // SAFETY: an 8-byte read from the nonblocking eventfd.
                 unsafe { libc::read(ready.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
-                for (op, payload, seq, digest) in std::mem::take(&mut waiting) {
+                for (op, payload, seq, digest, mut dylibs) in std::mem::take(&mut waiting) {
                     if !metal2vulkan_runtime::agx_ready(&digest) {
-                        waiting.push((op, payload, seq, digest));
+                        waiting.push((op, payload, seq, digest, dylibs));
                         continue;
                     }
+                    std::mem::swap(&mut state.dylibs, &mut dylibs);
                     let (reply, again) =
                         metal2vulkan_runtime::agx_deferring(waker.clone(), || state.handle(op, &payload, None));
+                    std::mem::swap(&mut state.dylibs, &mut dylibs);
                     match (again, reply) {
-                        (Some(digest), _) => waiting.push((op, payload, seq, digest)),
+                        (Some(digest), _) => waiting.push((op, payload, seq, digest, dylibs)),
                         (None, Some(reply)) => out(op | REPLY, seq, reply),
                         (None, None) => {}
+                    }
+                }
+                if waiting.is_empty() {
+                    for payload in dropped.drain(..) {
+                        state.handle(OBJ_DEL, &payload, None);
                     }
                 }
             }
@@ -4572,6 +4615,11 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
         if state.log {
             eprintln!("mtlvk: conn{n}: op {op} size {size} seq {seq}{}", if passed.is_some() { " +fd" } else { "" });
         }
+        #[cfg(feature = "native-agx")]
+        if !waiting.is_empty() && passed.is_none() && drops_dynamic_library(&mut state.dylibs, op, seq, &payload) {
+            dropped.push(payload);
+            continue;
+        }
         // A render, mesh, tile or compute pipeline that needs the live compiler compiles while this loop serves on, so
         // the app's other threads and their pipelines do not queue behind it (the thread that asked waits for
         // its reply in any case). The reply goes out once the compiler is done, with the bytes a wait would give.
@@ -4580,7 +4628,7 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
             let (reply, deferred) =
                 metal2vulkan_runtime::agx_deferring(waker.clone(), || state.handle(op, &payload, None));
             match (deferred, reply) {
-                (Some(digest), _) => waiting.push((op, payload, seq, digest)),
+                (Some(digest), _) => waiting.push((op, payload, seq, digest, state.dylibs.clone())),
                 (None, Some(reply)) => out(op | REPLY, seq, reply),
                 (None, None) => {}
             }
@@ -4645,6 +4693,7 @@ mod tess;
 mod ftab;
 // x86Sim Metal 4 counter heaps: GPU timestamps (request 73, command 93)
 mod timestamp;
+mod failed;
 /// isim: the client's waits for shared event values
 mod waits;
 
@@ -5521,6 +5570,7 @@ pub fn selftest(device: &Device) -> Res<()> {
     }
     selftest_mirror_merge(device)?;
     waits::selftest(device)?;
+    waits::selftest_abandon(device)?;
     selftest_shared_samplers(device, &mut s)
 }
 
@@ -6218,7 +6268,7 @@ mod tests {
 
     /// The lookup of dynamic libraries by install name, and the refusals of a stage's dynamic libraries.
     mod dynamic_libraries {
-        use super::super::{dynamic_by_install_name, dynamic_refusal, LibraryType};
+        use super::super::{drops_dynamic_library, dynamic_by_install_name, dynamic_refusal, BTreeSet, LibraryType, FUNC_NEW, OBJ_DEL};
 
         /// (id, type, install name) of a library, as `dynamic_by_install_name` takes it.
         fn held(id: u64, ty: LibraryType, name: Option<&str>) -> (u64, LibraryType, Option<&str>, u64) {
@@ -6260,6 +6310,35 @@ mod tests {
                 held(4, LibraryType::Dynamic, Some("libd.metallib")),
             ]);
             assert_eq!(found.get("libd.metallib"), Some(&(4, 4)));
+        }
+
+        #[test]
+        fn only_letting_go_of_a_dynamic_library_waits_for_the_pipelines() {
+            let mut held = BTreeSet::from([5, 1 << 40]);
+            assert!(!drops_dynamic_library(&mut held, OBJ_DEL, 0, &6u64.to_le_bytes()), "another object");
+            assert!(!drops_dynamic_library(&mut held, OBJ_DEL, 1, &5u64.to_le_bytes()), "someone waits for the answer");
+            assert!(!drops_dynamic_library(&mut held, OBJ_DEL, 0, &5u32.to_le_bytes()), "no id");
+            assert!(!drops_dynamic_library(&mut held, FUNC_NEW, 0, &5u64.to_le_bytes()));
+            assert_eq!(held, BTreeSet::from([5, 1 << 40]));
+            assert!(drops_dynamic_library(&mut held, OBJ_DEL, 0, &5u64.to_le_bytes()));
+            assert!(drops_dynamic_library(&mut held, OBJ_DEL, 0, &(1u64 << 40).to_le_bytes()));
+            assert!(held.is_empty());
+        }
+
+        /// A pipeline waits for its compiler, the app drops the library it names, loads another of the same install name
+        /// and asks for a second pipeline.
+        #[test]
+        fn a_waiting_pipeline_keeps_its_library_and_the_next_one_finds_the_new_one() {
+            let finds = |dylibs: &BTreeSet<u64>| {
+                let libs = dylibs.iter().map(|&id| held(id, LibraryType::Dynamic, Some("libd.metallib")));
+                dynamic_by_install_name(libs).get("libd.metallib").map(|found| found.0)
+            };
+            let mut dylibs = BTreeSet::from([1]);
+            let when_it_came = dylibs.clone();
+            assert!(drops_dynamic_library(&mut dylibs, OBJ_DEL, 0, &1u64.to_le_bytes()));
+            assert_eq!(finds(&dylibs), None, "dropped, although the message waits");
+            dylibs.insert(2);
+            assert_eq!((finds(&dylibs), finds(&when_it_came)), (Some(2), Some(1)));
         }
 
         #[test]
@@ -6343,6 +6422,25 @@ mod tests {
         assert_eq!(p("Apple M2 Max (G14C C0)"), 9);
         assert_eq!(p("llvmpipe (LLVM 19.1.7, 256 bits)"), 0);
         assert_eq!(p("Apple M9 (G"), 0);
+    }
+
+    /// What each GPU's samplers read, and when a suite check of a sampler property expects a sampler without it: never on
+    /// an Apple10 GPU, nor in a translating build, whose samplers have both.
+    #[test]
+    fn sampler_properties_by_gpu() {
+        let native = cfg!(feature = "native-agx");
+        for (name, bias, reduction) in [
+            ("Apple M3 Pro (G15S B1)", false, false),
+            ("Apple M4 (G16G B0)", true, false),
+            ("Apple A18 Pro (G17P A0)", true, false),
+            ("Apple M5 Pro (G17S B1)", true, true),
+        ] {
+            let reads = sampler_reads(name);
+            assert_eq!((reads.lod_bias, reads.reduction), (bias || !native, reduction || !native), "{name}");
+            assert_eq!(suite::instead(name, 0), Ok(native && !bias), "{name}");
+            assert_eq!(suite::instead(name, 1), Ok(native && !reduction), "{name}");
+        }
+        assert!(suite::instead("Apple M5 Pro (G17S B1)", 2).is_err());
     }
 
     /// HELLO sends the host profile from a native build and 1 from a translating one, whatever the driver states;

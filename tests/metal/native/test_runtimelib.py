@@ -338,6 +338,7 @@ class BatchTests(unittest.TestCase):
 
     def run_link(self, pipeline, calls, summary=None, failed=None, declared=()):
         info = {"function": "k"}
+        self.row = {"linked": False, "stages": {"compute": info}}
         if not failed:
             (self.out / "pipeline.gpubin").write_bytes(b"first")
         tool = Mock(side_effect=lambda d, *a: (d / "pipeline.gpubin").write_bytes(b"relinked"))
@@ -346,12 +347,13 @@ class BatchTests(unittest.TestCase):
         with patch.object(batch, "runtime_calls", Mock(side_effect=calls)), \
                 patch.object(batch, "runtime_functions", functions), \
                 patch.object(batch, "tool", tool), patch.object(batch.runtimelib, "link", link):
-            data = batch.runtime_link(self.path, pipeline, "g15s", self.out, info, self.native, failed)
+            data = batch.runtime_link(self.path, pipeline, "g15s", self.out, self.row, self.native, failed)
         return data, info, tool, link, functions
 
     def test_plain_kernel_is_unchanged(self):
         data, info, tool, link, functions = self.run_link({}, [[]])
         self.assertEqual((data, info), (b"first", {"function": "k"}))
+        self.assertFalse(self.row["linked"])  # Apple's linker never ran
         tool.assert_not_called()
         link.assert_not_called()
         functions.assert_not_called()
@@ -360,6 +362,7 @@ class BatchTests(unittest.TestCase):
         data, info, tool, link, _ = self.run_link({"constants": []}, [["__ops_a"], []])
         self.assertEqual(data, b"relinked")
         self.assertEqual(info["runtime_link"], dict(functions=["__ops_a"]))
+        self.assertTrue(self.row["linked"])
         self.assertEqual(link.call_args.args[:3], (self.out, self.module, "k"))
         tool.assert_called_once_with(self.out, *self.native)
 
@@ -377,10 +380,10 @@ class BatchTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             self.run_link({"linked_functions": ["f"]}, [], failed=failed)
         self.assertIs(caught.exception, failed)
-        info = {"function": "missing"}
+        row = {"stages": {"compute": {"function": "missing"}}}
         with patch.object(batch, "runtime_functions", Mock(return_value=["__ops_a"])), \
                 self.assertRaises(ValueError) as caught:
-            batch.runtime_link(self.path, {}, "g15s", self.out, info, self.native, failed)
+            batch.runtime_link(self.path, {}, "g15s", self.out, row, self.native, failed)
         self.assertIs(caught.exception, failed)
         with self.assertRaisesRegex(ValueError, "Shader ML runtime calls beside linked functions are not carried"):
             self.run_link({"linked_functions": ["f"]}, [], failed=failed, declared=["__ops_a"])
@@ -395,11 +398,13 @@ class BatchTests(unittest.TestCase):
                 self.run_link(pipeline, [["__ops_a"]])
         with self.assertRaisesRegex(ValueError, "kernel AIR and compiled object name different runtime functions"):
             self.run_link({}, [["__ops_a"]], dict(functions=["__ops_b"]))
+        self.assertTrue(self.row["linked"])  # it ran, whatever came of it
         with self.assertRaisesRegex(ValueError, "runtime-linked kernel still calls undefined functions"):
             self.run_link({}, [["__ops_a"], ["__ops_a"]])
         self.path.with_name("7b-dylib.metallibs").write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "Shader ML runtime calls beside dynamic libraries are not carried"):
             self.run_link({}, [["__ops_a"]])
+        self.assertFalse(self.row["linked"])
 
     def test_compile_one_hands_a_failed_kernel_on(self):
         """compile_one passes a compute kernel's failed first compile to runtime_link, not up."""

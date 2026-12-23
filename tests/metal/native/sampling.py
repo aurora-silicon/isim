@@ -13,6 +13,7 @@ tells the driver which descriptors to set up as Apple's code reads them.
 """
 from struct import pack
 
+from extract import isa_of
 from relocate import instructions, isa
 
 SMP = "smp"
@@ -27,7 +28,7 @@ ONE_D = 0
 def masks(chip, code, textures, samplers, constants, mesa):
     """(compare, one_d, one_d_array): the dense sampler positions a comparison
     reads, and the dense texture positions read as 1D and as 1D arrays."""
-    decoder, walker = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, walker = isa(mesa, isa_of(chip))
     nt, ns = textures.bit_count(), samplers.bit_count() + constants
     compare = one_d = one_d_array = other = 0
     for pc, _, name, _, f in instructions(code, decoder, walker, (SMP,)):

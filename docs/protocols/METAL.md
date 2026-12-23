@@ -109,6 +109,21 @@ Exceptions thrown while handling a message become reply `{ fatalError: string }`
 | 12346 | `wait` | waitTime | reply after sleep (test hook) |
 | other | `abort()` | | |
 
+The first u32 of `command` in messages 12 and 51 is the operation: 11 a compute pipeline, 14 a render pipeline, 45 a
+shared event wait, the only one MTLSimDriver asks for with 51 **[C]**. 12 is answered on the connection's queue, one
+after the other for a whole app; 51 gives the same reply, an exception's `fatalError` included, from a worker queue.
+Each 51 has a serial queue to itself while it runs (from a pool that makes a new one when none is free, with no limit)
+**[C]**, so waits that stay open take no queue from a pipeline. Both find and register objects through tables that have
+one serial queue **[C]**. So metalhostd turns 12 into 51 for operations 11 and 14, and pipelines that several threads of
+an app ask for are made side by side (`pipeline_on_worker`). Those with a completion handler still are not. At most 16
+are on a worker at once (`vkmtl_places.h`), counted by the messages: the server keeps a 51 until its answer is sent
+**[C]**. Each holds a worker thread until its compiler is done, a process has 64 of them on a translated phone, and
+Darling blocks whoever asks for one more, which can be the thread that reads mtlvk's answers. The others keep 12, and
+the log says once that places ran short. Where the runtime's server does not answer 51, all keep 12, as `abort()` would
+follow. metalhostd asks once when it starts, as MTLSimDriver does before it sends one: `-[MTLSerializer
+supportsAsyncWithReply]`, for a serializer made with the runtime's own `MTLDeserializerVersion` (`server_async`; the log
+says which). That is yes from version 10 on, the one 27.3 has **[C]**.
+
 Server → client async messages (on the main connection) **[C]**:
 - `{messageType: 100, ...}` from the submitCommandBuffer path, sent first. It is the "submission completed / scheduled" callback **[I]**.
 - `{messageType: 101, commandBufferRef, startTime: double, endTime: double, status: u64, error: u64}`, the completion

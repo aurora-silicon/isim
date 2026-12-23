@@ -1,5 +1,5 @@
 """Mesh pipelines of the shapes and descriptors real apps use beside the per-primitive colour of modern_geometry: vertices
-of a position alone, one primitive, lines, the largest mesh the driver takes, and every colour format and number of
+of a position alone, one primitive, lines, the largest meshes, and every colour format and number of
 targets a vertex pipeline takes, blended, masked, read back and multisampled.
 
 Apple's linker drops what the fragment function does not read, so a mesh whose fragment function reads none of its outputs
@@ -10,6 +10,7 @@ from cases.colorformats import CLEAR_GROUPS
 import case as C
 import ref
 import wire
+from fractions import Fraction as Fr
 from formats import DEPTH, FORMATS
 
 FMT = "RGBA8Unorm"
@@ -206,7 +207,7 @@ using M = mesh<V, void, 256, 256, topology::triangle>;
 
 
 def largest():
-    c = Case("mesh_largest", "modern", "mesh<V, void, 256, 256, triangle>, the most of both that is imported, by 64 threads: 8 x 8 "
+    c = Case("mesh_largest", "modern", "mesh<V, void, 256, 256, triangle> by 64 threads: 8 x 8 "
              "rectangles, each drawn twice with additive blending")
     t = c.texture(FMT)
     p = mesh_pipe(c, c.function(MS_LARGEST, "mesh"), c.function(C.FS_CONST, "fragment"),
@@ -219,6 +220,116 @@ def largest():
         ref.fill_rect(img, x + 1, y + 2, x + 7, y + 6, (0.4, 0.8, 0.0, 0.4))
     c.check("color", t, FMT, img)
     return c
+
+
+# More than 256 primitives. Primitive k < drawn draws triangle k % 392 of a grid of 14 x 14 cells of 4 pixels, two to a cell; the
+# others, one or two, cover the window's upper left half. Vertices 0 to 224 are the grid's corners, 225 to 227 the half's, whose
+# long edge passes no pixel centre.
+MS_MANY = """
+struct V { float4 pos [[position]]; };
+%(pstruct)s
+using M = mesh<V, %(ptype)s, 256, %(most)d, topology::triangle>;
+[[mesh]] void @FN@(M m, uint t [[thread_index_in_threadgroup]], uint n [[threads_per_threadgroup]],
+                   uint g [[threadgroup_position_in_grid]], constant uint2 *counts [[buffer(0)]], constant float4 *at [[buffer(1)]]) {
+    uint count = counts[g].x, drawn = counts[g].y;
+    for (uint k = t; k < 228; k += n) {
+        float2 p = k < 225 ? float2(k %% 15, k / 15) * 4.0 + 4.0 : float2(k == 226 ? 63.5 : 0.0, k == 227 ? 63.5 : 0.0);
+        V v; v.pos = float4(at[g].xy + p * at[g].zw, 0.0, 1.0); m.set_vertex(k, v);
+    }
+    for (uint k = t; k < count; k += n) {
+        uint j = k %% 392, cell = j / 2, corner = cell / 14 * 15 + cell %% 14, odd = j & 1;
+        m.set_index(3 * k, k < drawn ? corner + odd : 225);
+        m.set_index(3 * k + 1, k < drawn ? (odd ? corner + 15 : corner + 1) : 226);
+        m.set_index(3 * k + 2, k < drawn ? (odd ? corner + 16 : corner + 15) : 227);
+        %(pset)s
+    }
+    if (t == 0) m.set_primitive_count(count);
+}
+"""
+
+
+def many_source(most, **parts):
+    return MS_MANY % {**dict(pstruct="", ptype="void", pset="", most=most), **parts}
+
+
+def many_buffers(c, counts, window=64):
+    """The two buffers of MS_MANY: a count for each threadgroup, whose windows of 64 x 64 pixels lie side by side."""
+    scale = 2.0 / window
+    at = b"".join(f32(g % (window // 64) * 64 * scale - 1.0, 1.0 - g // (window // 64) * 64 * scale, scale, -scale) for g in range(len(counts)))
+    return [wire.mesh_buffer(wire.MESH_STAGE, 0, c.buffer(u32(*(x for n in counts for x in (n, many_drawn(n)))))),
+            wire.mesh_buffer(wire.MESH_STAGE, 1, c.buffer(at))]
+
+
+def many_drawn(count):
+    """How many primitives draw the grid: an even number, so whole cells."""
+    return max(0, count - 2 + count % 2)
+
+
+def many(name, about, most, counts, window=64):
+    """Each primitive adds the same colour, so a pixel says how many covered it."""
+    def make():
+        c = Case(f"mesh_primitives_{name}", "modern", about, window, window)
+        t = c.texture(FMT)
+        p = mesh_pipe(c, c.function(many_source(most), "mesh"), c.function(C.FS_CONST, "fragment"),
+                      [Color(FMT, blend=True, src="One", dst="One")])
+        c.commit(target_pass(t, window, window, clear=(0.0, 0.0, 0.0, 0.0)), wire.pipeline(p), *many_buffers(c, counts, window),
+                 wire.set_bytes(FRAGMENT, 0, f32(0.2, 0.0, 0.2, 0.2)),
+                 wire.draw_mesh_threadgroups((len(counts), 1, 1), (1, 1, 1), (64, 1, 1)), wire.end())
+        times, img = Image(window, window, 0), Image(window, window, CLEAR)
+        for g, count in enumerate(counts):
+            x0, y0, drawn = g % (window // 64) * 64, g // (window // 64) * 64, many_drawn(count)
+            for cell in range(196):
+                x, y = x0 + 4 + cell % 14 * 4, y0 + 4 + cell // 14 * 4
+                ref.fill_rect(times, x, y, x + 4, y + 4, len(range(2 * cell, drawn, 392)))
+            half = [(x0, y0), (x0 + Fr(127, 2), y0), (x0, y0 + Fr(127, 2))]
+            ref.fill_tri(times, half, lambda x, y: times[x, y] + count - drawn)
+        ref.fill_rect(img, 0, 0, window, window, lambda x, y: (times[x, y] / 5, 0.0, times[x, y] / 5, times[x, y] / 5))
+        c.check("color", t, FMT, img)
+        return c
+    make.__name__ = name
+    return make
+
+
+def many_colour(k):
+    return ((k & 15) / 15, (k >> 4 & 15) / 15, (k >> 8) / 1.0, 1.0)
+
+
+def many_shown(name, about, count, shown=lambda k: True, **parts):
+    """Every primitive has a record with its number as a colour, and the last one drawn shows."""
+    def make():
+        c = Case(f"mesh_primitives_{name}", "modern", about)
+        t = c.texture(FMT)
+        source = many_source(count, ptype="P", **parts)
+        p = mesh_pipe(c, c.function(source, "mesh"), c.function(FS_RECORD, "fragment"), [FMT])
+        # Every primitive is one of the grid's.
+        buffers = [wire.mesh_buffer(wire.MESH_STAGE, 0, c.buffer(u32(count, count))),
+                   wire.mesh_buffer(wire.MESH_STAGE, 1, c.buffer(f32(-1.0, 1.0, 2.0 / 64, -2.0 / 64)))]
+        c.commit(target_pass(t, 64, 64), wire.pipeline(p), *buffers,
+                 wire.draw_mesh_threadgroups((1, 1, 1), (1, 1, 1), (32, 1, 1)), wire.end())
+        img = Image(64, 64, CLEAR)
+        for k in filter(shown, range(count)):
+            x, y = 4 + k % 392 // 2 % 14 * 4, 4 + k % 392 // 2 // 14 * 4
+            tri = [(x + 4, y), (x, y + 4), (x + 4, y + 4)] if k & 1 else [(x, y), (x + 4, y), (x, y + 4)]
+            ref.fill_tri(img, tri, many_colour(k))
+        c.check("color", t, FMT, img)
+        return c
+    make.__name__ = name
+    return make
+
+
+NUMBER = "float4(k & 15, k >> 4 & 15, 15 * (k >> 8), 15) / 15.0"
+MANY = [
+    many("257", "257 triangles of one threadgroup, the last over half the target, adding up", 257, [257]),
+    many("320", "320 triangles of one threadgroup, the last two over half the target, adding up", 320, [320]),
+    many("511", "511 triangles of one threadgroup, the last over half the target, adding up", 511, [511]),
+    many("512", "512 triangles of one threadgroup, the last two over half the target, adding up", 512, [512]),
+    many("counts", "threadgroups of 1, 512, 256 and 300 triangles, of 512 there can be", 512, [1, 512, 256, 300], 128),
+    many_shown("record", "512 triangles, each with a record that names it", 512,
+               pstruct="struct P { float4 color [[flat]]; };", pset=f"P p; p.color = {NUMBER}; m.set_primitive(k, p);"),
+    many_shown("cull", "512 triangles, of which every third is culled", 512, lambda k: k % 3 != 1,
+               pstruct="struct P { float4 color [[flat]]; bool culled [[primitive_culled]]; };",
+               pset=f"P p; p.color = {NUMBER}; p.culled = k % 3 == 1; m.set_primitive(k, p);"),
+]
 
 
 # Colour targets -----------------------------------------------------------------------------------------------------
@@ -388,7 +499,7 @@ def two_views():
     return c
 
 
-CASES = [rate_map, two_views, only_triangle, only_rects, only_unread, only_culled, line, one_record, largest, blended, fetch, alpha_to_coverage,
+CASES = [rate_map, two_views, only_triangle, only_rects, only_unread, only_culled, line, one_record, largest, *MANY, blended, fetch, alpha_to_coverage,
          depth,
          *(lambda n=n, a=a: targets(n, "the formats a vertex pipeline draws to", a) for n, a in format_groups()),
          lambda: targets("gaps", "attachments 1, 3 and 6 alone", [None, "RGBA8Unorm", None, "RG16Float", None, None, "R32Uint"])]

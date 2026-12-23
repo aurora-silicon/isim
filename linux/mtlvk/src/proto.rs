@@ -34,6 +34,10 @@ pub const FMT_HOLDS: u32 = 130;
 pub const EVENT_WAIT: u32 = 131;
 /// {u64 wait} (no reply): the wait ends without its EV_EVENT, unless that is already on its way.
 pub const EVENT_WAIT_CANCEL: u32 = 132;
+/// {u64 queue} (no reply): the app the queue is of is gone. Its command buffers that wait for an event or for others
+/// before them end now, with EV_CB_DONE and an error, and nothing in them from the wait on runs; what is at the GPU, a
+/// part before the wait too, runs to its end. Only where HELLO offered FEATURE_QUEUE_ABANDON.
+pub const QUEUE_ABANDON: u32 = 133;
 /// conn/tile.rs `State::tile_rps_new`: its answer carries the size of the function's explicit imageblock struct
 pub const TILE_RPS_NEW: u32 = 45;
 // x86Sim ftab (requests 50-59): a compute state with linked functions, and its visible function tables
@@ -105,6 +109,8 @@ pub const C_SPARSE_TEXTURE: u32 = 95;
 /// u64 count, u64 offset}; op 1 update, 2 copy.
 pub const C_SPARSE_BUFFER: u32 = 96;
 
+/// {u64 cb, u32 status, u32 error, f64 start, f64 end}, for a failed one then {u32 code, u32 command, u32 len, u32 0, text}
+/// (conn/failed.rs).
 pub const EV_CB_DONE: u32 = 100;
 /// {u64 wait, u64 value (the event's), u32 status (EVENT_*), u32 pad}: an EVENT_WAIT's one answer.
 pub const EV_EVENT: u32 = 101;
@@ -154,7 +160,7 @@ pub const C_MIPMAPS: u32 = 6;
 pub const C_RENDER_PASS: u32 = 7;
 pub const C_RENDER_PASS_TILE: u32 = 112;
 // Occlusion queries (conn/visibility.rs). Only sent where HELLO offered FEATURE_VISIBILITY.
-/// {u64 buffer, u32 MTLVisibilityResultType, u32 pad}: the visibilityResultBuffer of the render pass that comes next.
+/// {u64 buffer, u32 MTLVisibilityResultType, u32 goes on}: the visibilityResultBuffer of the render pass that comes next.
 pub const C_VISIBILITY_BUFFER: u32 = 113;
 /// {u64 offset, u32 MTLVisibilityResultMode, u32 pad}: setVisibilityResultMode:offset:, among a pass's commands.
 pub const C_RE_VISIBILITY: u32 = 114;
@@ -293,6 +299,8 @@ pub const FEATURE_FMT_HOLDS: u32 = 0x10;
 pub const FEATURE_EVENT_WAIT: u32 = 0x20;
 /// C_VISIBILITY_BUFFER and C_RE_VISIBILITY.
 pub const FEATURE_VISIBILITY: u32 = 0x40;
+/// QUEUE_ABANDON.
+pub const FEATURE_QUEUE_ABANDON: u32 = 0x80;
 
 /// HELLO's reply then has the feature profile and a u32 of these: what the GPU offers for the client's answers to an
 /// app's device queries (offers.rs).

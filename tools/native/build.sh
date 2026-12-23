@@ -56,7 +56,7 @@
 #   ISIM_GOLDEN_UPTIME_ADD  seconds simshim adds to PosterBoard's uptime in the `golden` boot (default 600; 0: off)
 #   ISIM_STABLE         0: real host paths in the device instead of /opt/isim/{dev,rt} (no goldens then)
 #   ISIM_METAL          at `device`: all (or process names) runs Metal through metalhostd and mtlvk on the host GPU
-#                       (Honeykrisp), which `boot` then starts; unset: software CoreAnimation, as the first m3 boots
+#                       (Honeykrisp), which `boot` then starts; unset: software CoreAnimation
 #   ISIM_BOOT_TIMEOUT   seconds before the booted container is stopped (default 1800)
 #   ISIM_SHOT_WAIT      seconds `screenshot` waits for a frame (default 300)
 #   ISIM_HOME_WAIT      seconds `home` waits for the home screen (default 600)
@@ -257,7 +257,7 @@ do_darling() {
 		# line: Darling's CMakeLists.txt reads it (DARLING_ARCHS=arm64) before project() loads the toolchain file
 		tc=(-DCMAKE_TOOLCHAIN_FILE="$B/xtools/aarch64-linux.cmake" -DCMAKE_SYSTEM_PROCESSOR=aarch64 -DDARLING_CROSS_BUILD=ON
 			-DHOST_CC="$(command -v clang)" -DHOST_CXX="$(command -v clang++)")
-		# darlingserver links libcrypto. Arch has moved to OpenSSL 4 (libcrypto.so.4), which Fedora (Neo) does not
+		# darlingserver links libcrypto. Arch has moved to OpenSSL 4 (libcrypto.so.4), which Fedora does not
 		# ship; link the openssl-3 compat package so the binary needs only libcrypto.so.3, present on both.
 		# ISIM_CROSS_OPENSSL=4 links the sysroot's default OpenSSL instead.
 		local S=${ISIM_SYSROOT:-$W/sysroot-aarch64}
@@ -267,7 +267,7 @@ do_darling() {
 				-DOPENSSL_SSL_LIBRARY="$S/usr/lib/openssl-3/libssl.so")
 		fi
 	fi
-	# The m3 setup's configure: build/darling-options.sh plus the flags below (no TARGET_i386 on aarch64)
+	# Configure: build/darling-options.sh plus the flags below (no TARGET_i386 on aarch64)
 	[ -f "$B/build.ninja" ] || "${NICE[@]}" cmake -S "$DSRC" -B "$B" -G Ninja \
 		-DCMAKE_BUILD_TYPE=RelWithDebInfo "${tc[@]}" \
 		-DCMAKE_INSTALL_PREFIX=$PREFIX -DENABLE_METAL=OFF \
@@ -571,7 +571,7 @@ do_home() {
 	# half a minute on, the start's own work is done. Not when another boot has begun by then: what its phone starts from
 	# would go back to 0, and all of that phone with it; its own `home` does this
 	(sleep 30; [ "$(cat "$(ls -t "$W"/runs/boot-*.t0 | head -1)")" != "$t0" ] ||
-		cores_rest "${ISIM_DARLING_TREE:-$W/dinst/opt}/isim/darling/bin/darlingserver") < /dev/null > /dev/null 2>&1 &
+		cores_rest "${DPREFIX:-$W/dprefix}") < /dev/null > /dev/null 2>&1 &
 }
 do_screenshot() {
 	mkdir -p "$W/shots"
@@ -592,6 +592,20 @@ thaw_prev() {
 	sl=isim-$(systemd-escape "$(basename "$prev")" 2>/dev/null || basename "$prev").slice
 	[ "$(systemctl --user show -p FreezerState --value "$sl" 2>/dev/null)" != frozen ] || systemctl --user thaw "$sl" || true
 }
+# drop_socket_links PREFIX: Darling reaches a socket whose path is too long for Linux through a short link to its directory
+# in /tmp/.x86sim-afu, and removes none (libsystem_kernel's duct.c). So a stop removes those to its own prefix, once that
+# container's darlingserver is gone; the next boot makes what it needs. Other links stay: those phones may run.
+drop_socket_links() {
+	local p=${1%/} real l to s i
+	real=$(realpath -e "$p" 2>/dev/null) || return 0
+	for i in {1..50}; do
+		for s in /proc/[0-9]*; do ! is_server "${s#/proc/}" "$p" || { sleep 0.1; continue 2; }; done
+		while IFS= read -r -d '' l && IFS= read -r -d '' to; do
+			case $to/ in "$p"/* | "$real"/*) rm -f -- "$l" || true ;; esac
+		done < <(find /tmp/.x86sim-afu -maxdepth 1 -type l -printf '%p\0%l\0' 2>/dev/null)
+		return 0
+	done
+}
 do_shutdown() {
 	# a frozen darlingserver can't answer the shutdown: thaw first
 	if [ "$(scope_prop FreezerState)" = frozen ]; then systemctl --user thaw "$SLICE" || true; fi
@@ -604,6 +618,8 @@ do_shutdown() {
 		case "$rt" in /run/user/*|/dev/shm/*) rm -f "${rt}"* ;; esac
 	fi
 	stop_mtlvk
+	# last, as it may wait: a phone that is booted again meanwhile keeps its files and its mtlvk
+	drop_socket_links "${DPREFIX:-$W/dprefix}"
 }
 
 # --- golden ----------------------------------------------------------------------------------------------------

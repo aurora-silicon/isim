@@ -433,6 +433,13 @@ class Case:
         self.records.append((wire.TEX_NEW, u64(tid) + desc))
         return tid
 
+    def texture_over(self, buf, fmt, w, h, row, offset=0, usage=wire.READ):
+        """A 2D texture over a buffer (MTLBuffer.newTextureWithDescriptor), ``row`` bytes from one row to the next."""
+        tid = self.new_id()
+        desc = wire.texdesc(wire.TEX_2D, FORMATS[fmt].raw, w, h, storage=wire.SHARED, usage=usage)
+        self.records.append((wire.TEX_NEW_BUF, u64(tid, buf) + desc + u64(offset, row) + u32(0, 0)))
+        return tid
+
     # x86Sim Metal 4 sparse (requests 76-79; linux/mtlvk/src/conn/sparse.rs)
     def sparse_pool(self, size, page, kind):
         """A sparse heap's pool (kind wire.SPARSE_HEAP: MTLHeapTypeSparse, which hands out its pages) or a
@@ -517,8 +524,9 @@ class Case:
         self.records.append((wire.P_WAIT, u32(len(buffers), 20000) + (b"" if timed is None else text(self._label(timed)))))
 
     # checks
-    def check(self, label, tex, fmt, expected, tol=0.0, level=0, slice=0, w=None, h=None, x=0, y=0, z=0, d=1):
-        """expected: ref.Image (or flat list) of shader values; None pixels are ignored."""
+    def check(self, label, tex, fmt, expected, tol=0.0, level=0, slice=0, w=None, h=None, x=0, y=0, z=0, d=1, without=None):
+        """expected: ref.Image (or flat list) of shader values; None pixels are ignored. `without` (a sampler property of
+        wire.py, an Image): what a GPU whose samplers lack that property gives (mtlvk suite.rs P_INSTEAD)."""
         fmt = FORMATS[fmt] if isinstance(fmt, str) else fmt
         w, h = w or expected.w, h or expected.h
         px = expected.px if hasattr(expected, "px") else expected
@@ -529,6 +537,11 @@ class Case:
             raise ValueError(f"{self.name}/{label}: nothing to check")
         zero = bytes(fmt.pixel)
         data = b"".join(formats.store(fmt, p) if p is not None else zero for p in px)
+        if without:
+            prop, other = without
+            if (other.w, other.h) != (w, h) or d != 1 or not all(care) or None in other.px:
+                raise ValueError(f"{self.name}/{label}: the other picture has another size or pixels nobody checks")
+            self.records.append((wire.P_INSTEAD, u32(prop, 0) + b"".join(formats.store(fmt, p) for p in other.px)))
         self._check_tex(label, tex, fmt.pixel, w, h, d, x, y, z, level, slice, data,
                         formats.compare_spec(fmt, w, tol, not all(care)), care)
 

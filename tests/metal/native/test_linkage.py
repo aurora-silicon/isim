@@ -5,7 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from bindings import Table
-from linkage import POINT_SIZE, launch, linkage_blob, relocate_vertex, stencil_vertex, varyings
+from linkage import (OBJECT_CONSTANT_FRAME, POINT_SIZE, VERTEX_CONSTANT_FRAME, launch, linkage_blob, relocate_vertex,
+                     stencil_vertex, varyings)
 from test_bindings import flatbuffer
 
 
@@ -285,6 +286,34 @@ class LinkageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.blob((vs, fs, cf, arch))
 
+    def two_runs(self, tested):
+        """A fragment made for two runs: 1/W, argument 0 (TESTED: slot, width, mode), Z, and a vec3."""
+        slot, width, mode = tested
+        data = interface([tested, (0 if slot else width, 3, 0)], w=True)
+        data[2][2][1:] = [{0: 1, 1: 0, 2: width, 3: 1}, {0: 6, 2: 1, 3: 1 + width}, {0: 1, 1: 1, 2: 3, 3: 2 + width}]
+        data[2][0] = 5 + width
+        return data
+
+    def test_depth_behind_what_the_coverage_run_reads(self):
+        # Maps' ground: 1/W, the tile coordinate that decides the discard, Z, then the varyings of the shading run.
+        ground = self.two_runs((3, 2, 0))
+        self.assertEqual(self.blob(ground), bytes([2, 0, 9, 7, 2, 0, 4, 0xf0, 0, 1, 1, 0xf1, 0, 0, 2]))
+        _, fs, _ = self.link(ground)
+        self.assertIn(".cf_base = 3, .count = 1, .slot = VARYING_SLOT_POS, .offset = 2", fs)
+        self.assertIn(".cf_base = 4, .count = 3, .slot = VARYING_SLOT_VAR0 + 0", fs)
+        self.assertIn(".reads_z = 1", fs)
+        # A flat and a linear one in its place.
+        self.assertEqual(self.blob(self.two_runs((3, 1, 1)))[7:], bytes([0xf0, 0, 1, 4, 0xf1, 0, 0, 2]))
+        self.assertEqual(self.blob(self.two_runs((3, 2, 2)))[7:], bytes([0xf0, 0, 1, 9, 0xf1, 0, 0, 2]))
+        # Z twice, Z of two words, and 1/W behind a binding stay refused.
+        for change in (lambda cf: cf[2].append({0: 6, 2: 1, 3: 7}), lambda cf: cf[2][2].update({2: 2}),
+                       lambda cf: cf.update({2: [{0: 1, 1: 0, 2: 2}, {2: 1, 3: 2}, *cf[2][2:]]})):
+            bad = self.two_runs((3, 2, 0))
+            change(bad[2])
+            bad[2][0] = sum(c[2] for c in bad[2][2])
+            with self.subTest(coefficients=bad[2]), self.assertRaises(ValueError):
+                self.link(bad)
+
     def stencil(self, vertex, arch):
         shader = {0: 4, 26: [{0: b"agc.main.constant_program", 2: 1, 3: []}]}
         with TemporaryDirectory() as tmp:
@@ -335,6 +364,24 @@ class LinkageTests(unittest.TestCase):
         self.assertEqual(launch(table(cfg)), launch(table(shader)))
         with self.assertRaisesRegex(ValueError, "unexpected constant program"):
             launch(table({**shader, 26: [{**shader[26][0], 0: b"agc.main.thread_invariants"}]}))
+
+    def test_constant_program_spills(self):
+        # Four inputs take 32 bytes, and what the program spills lies behind them.
+        def sizes(frame, limit=None, live=(8, 9, 10, 11)):
+            shader = {0: 96, 31: frame, 26: [{0: b"agc.main.constant_program", 2: 94, 3: list(live)}]}
+            return launch(table(shader), *(() if limit is None else (limit,)))["pre_scratch"]
+        for frame, limit in ((32, None), (48, None), (4096, None), (352, VERTEX_CONSTANT_FRAME), (32, OBJECT_CONSTANT_FRAME)):
+            with self.subTest(frame=frame, limit=limit):
+                self.assertEqual(sizes(frame, limit), frame)
+        self.assertEqual(sizes(0, OBJECT_CONSTANT_FRAME, ()), 0)
+        for frame, limit, live, error in ((4112, None, (8, 9, 10, 11), "spills 4080 bytes behind 32 of inputs.*frame of 4096"),
+                                          (368, VERTEX_CONSTANT_FRAME, (8, 9, 10, 11), "frame of 360"),
+                                          (48, OBJECT_CONSTANT_FRAME, (8, 9, 10, 11), "spills 16 bytes.*frame of 32"),
+                                          (16, None, (), "spills 16 bytes behind 0"),  # no inputs, no frame that the launch knows
+                                          (40, None, (8, 9, 10, 11), "invalid launch sizes"),
+                                          (16, None, (8, 9, 10, 11), "invalid launch sizes")):
+            with self.subTest(frame=frame, limit=limit), self.assertRaisesRegex(ValueError, error):
+                sizes(frame, limit, live)
 
     def test_point_and_reordered_coordinates(self):
         data = interface([(0, 2, 0), (4, 2, 0), (2, 2, 0), (6, 2, 0), (8, 4, 0)],

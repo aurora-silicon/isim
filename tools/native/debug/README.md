@@ -1,6 +1,6 @@
 # Native debugging tools
 
-These came from the m3 bring-up (docs/native/NATIVE-NOTES.md describes how they were used).
+These come from the first bring-up on a Mac (docs/native/NATIVE-NOTES.md describes how they were used).
 
 | Tool | What it does |
 |---|---|

@@ -1,4 +1,5 @@
 """Exercise native-only preflight without a Metal installation."""
+import errno
 import json
 from pathlib import Path
 from struct import pack
@@ -100,6 +101,21 @@ class AirSymbols(unittest.TestCase):
             with self.subTest(bad=bad[-12:]):
                 self.assertIsNone(batch.defined_symbols(bad))
 
+    def test_a_function_alone(self):
+        # What the simulator's modules of one function have beside it: Apple's built-ins, constants and helpers of
+        # their own, LLVM's bookkeeping.
+        beside = {"undefined": ["air.sample_texture_2d.v4f32"], "local": ["table", "__air_sampler_state"],
+                  "special": ["llvm.global_ctors"]}
+        self.assertTrue(batch.alone(air_module(["f"]), "f"))
+        self.assertTrue(batch.alone(air_module(["f"], **beside), "f"))
+        for module in (air_module(["f", "visible"], **beside),  # a function nothing here calls
+                       air_module(["f"], weak=["inline_helper"]), air_module(["f"], undefined=["nowhere"]),
+                       air_module(["f"], undefined=["airy"]), air_module(["g"]), air_module(undefined=["f"]),
+                       air_module(weak=["f"], undefined=["f"]), air_module(local=["f"]), air_module(),
+                       MODULE + b"no symbol table", b""):
+            with self.subTest(module=batch.module_symbols(module)):
+                self.assertFalse(batch.alone(module, "f"))
+
     def test_linked_modules(self):
         kernel = air_module(["k", "v", "w"])
         own, wider, other = air_module(["v"]), air_module(["v", "x"]), air_module(["a", "b"])
@@ -169,6 +185,22 @@ class NativeBatch(unittest.TestCase):
             self.assertEqual(report["compiled"], 2)
             self.assertEqual(report["exported"], 1)
             self.assertEqual(report["unavailable"], ["12"])
+
+    def test_a_full_disk_refuses_no_pipeline(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "1.txt").touch()
+            for i, code in enumerate((errno.ENOSPC, errno.EDQUOT, errno.EMFILE, errno.ENOENT)):
+                out = root / f"compiled{i}"
+                with self.subTest(code=errno.errorcode[code]), \
+                        patch.object(batch, "compile_one", side_effect=OSError(code, "why")):
+                    if code == errno.ENOENT:  # a file the pipeline should have had
+                        self.assertEqual(batch.main(["g15s", str(root), str(out)]), 1)
+                        self.assertIn("why", json.loads((out / "report.json").read_text())["pipelines"][0]["error"])
+                    else:
+                        with self.assertRaises(OSError) as failed:
+                            batch.main(["g15s", str(root), str(out)])
+                        self.assertEqual(failed.exception.errno, code)
 
     def test_helper_kept_between_entries(self):
         image = b"constant" + b"outlined" + b"main"
@@ -302,21 +334,26 @@ class NativeBatch(unittest.TestCase):
     VALUES = ("FunctionConstantValues { by_index: {0: FunctionConstantValue { ty: Float, bytes: [0, 0, 64, 64] }}, "
               "by_name: {} }")
 
-    def named_capture(self, d, fragment="main0", constants=batch.EMPTY_CONSTANTS, linked=""):
-        """A render capture whose vertex function is main0, as SPIRV-Cross names every entry point."""
+    def named_capture(self, d, fragment="main0", constants=batch.EMPTY_CONSTANTS, linked="",
+                      more=(("other", 0, MODULE + b"other"),)):
+        """A render capture whose vertex function is main0, as SPIRV-Cross names every entry point. Each library lists
+        the functions of ``more`` too: Apple's linker has to make one of the stage's function alone. Without any, the
+        libraries are as the simulator sends them."""
         path = Path(d) / "2c.txt"
         path.write_text('colors ["0:BGRA8Unorm"] depth 0 stencil 0 samples 1 topo 3 vd 0 layouts 0 attrs 0\n'
                         f"vert: main0\nfrag: {fragment}\n{linked}")
         colors = self.attachment("BGRA8Unorm") + ", None" * 7
         path.with_suffix(".state").write_text("\n".join([f"[{colors}]", "None", constants, f"Some({constants})"]) + "\n")
-        path.with_name("2c-vert.metallib").write_bytes(mtlb([("main0", 0, MODULE + b"vertex")]))
-        path.with_name("2c-frag.metallib").write_bytes(mtlb([(fragment, 1, MODULE + b"fragment")]))
+        vert, frag = (MODULE + b"vertex", MODULE + b"fragment") if more else (
+            air_module(["main0"], local=["vertex"]), air_module([fragment], local=["fragment"]))
+        path.with_name("2c-vert.metallib").write_bytes(mtlb([("main0", 0, vert), *more]))
+        path.with_name("2c-frag.metallib").write_bytes(mtlb([(fragment, 1, frag), *more]))
         return path
 
     def link(self, path, answers):
         """compile_one up to Apple's compiler, which answers each run with the next of ``answers`` (an error).
         Returns the libraries linked, as (output, {input: bytes}), and the pipeline scripts the compiler got."""
-        links, scripts = [], []
+        links, scripts, self.row = [], [], {}
 
         def tool(directory, name, *args):
             if name == "metallib":
@@ -334,7 +371,7 @@ class NativeBatch(unittest.TestCase):
         out = path.parent / f"out{len(list(path.parent.glob('out*')))}"
         out.mkdir()
         with patch.object(batch, "tool", tool), self.assertRaisesRegex(ValueError, "^stop$"):
-            batch.compile_one(path, "g17p", out, {})
+            batch.compile_one(path, "g17p", out, self.row)
         self.assertEqual(answers, [])
         return links, scripts
 
@@ -380,6 +417,57 @@ class NativeBatch(unittest.TestCase):
             self.assertNotIn("libraries", scripts[0])
         self.assertFalse(batch.shared_name({"vertex_function": "main0"}))
         self.assertFalse(batch.shared_name({"compute_function": "main0"}))
+
+    def test_libraries_of_one_function_need_no_linker(self):
+        # The simulator sends each stage's function as a library of its own: Apple's compiler takes those bytes.
+        with tempfile.TemporaryDirectory() as d:
+            for i, fragment in enumerate(("main0", "frag0")):
+                path = self.named_capture(d, fragment=fragment, more=())
+                _, pipeline = batch.descriptor(path)
+                self.assertTrue(batch.whole_libraries(path, pipeline))
+                links, scripts = self.link(path, ["error: unresolved function constants", "stop"])
+                self.assertEqual((links, self.row.get("linked")), ([], None))
+                self.assertEqual(scripts, [batch.dylib_script(pipeline), batch.render_script(pipeline, True)])
+                self.assertEqual(scripts[1]["libraries"]["paths"], [{"label": "FL", "path": "fragment.metallib"}])
+                for ours, sent in (("pipeline", "vert"), ("fragment", "frag")):
+                    self.assertEqual((Path(d) / f"out{i}/{ours}.metallib").read_bytes(),
+                                     path.with_name(f"2c-{sent}.metallib").read_bytes())
+                # Later steps read the stages' AIR (tiles.imageblock_struct), which is there with the linker too.
+                for stage, sent in (("vertex", "vert"), ("fragment", "frag")):
+                    self.assertEqual((Path(d) / f"out{i}/{stage}.air").read_bytes(), batch.air(
+                        path.with_name(f"2c-{sent}.metallib").read_bytes(), stage, pipeline[f"{stage}_function"]))
+            path = self.named_capture(d, constants=self.VALUES, more=())
+            _, pipeline = batch.descriptor(path)
+            self.assertEqual(self.link(path, ["stop"]), ([], [batch.render_script(pipeline, True)]))
+
+    def test_libraries_apples_linker_must_make(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = self.named_capture(d, more=())
+            _, pipeline = batch.descriptor(path)
+            vertex, fragment = path.with_name("2c-vert.metallib"), path.with_name("2c-frag.metallib")
+            sent = fragment.read_bytes()
+            self.assertTrue(batch.whole_libraries(path, pipeline))
+            only = {k: v for k, v in pipeline.items() if k != "fragment_function"}
+            own = air_module(["main0"])
+            self.assertEqual(batch.function_count(mtlb([("main0", 1, own)])), 1)
+            for wrong in (mtlb([("main0", 1, own), ("more", 1, own)]), mtlb([("else", 1, own)]),
+                          mtlb([("else", 1, air_module(["else"]))]), mtlb([("main0", 0, own)]),
+                          mtlb([("main0", 1, air_module(["main0", "visible"]))]),
+                          mtlb([("main0", 1, air_module(["main0"], undefined=["nowhere"]))]),
+                          mtlb([("main0", 1, MODULE + b"no symbol table")]),
+                          sent + b"names", b"MTLB", b""):
+                fragment.write_bytes(wrong)
+                self.assertFalse(batch.whole_libraries(path, pipeline))
+                self.assertTrue(batch.whole_libraries(path, only))
+            # The linker then runs, for each stage: its library, or its refusal, is the one that counts.
+            fragment.write_bytes(mtlb([("main0", 1, air_module(["main0"], undefined=["nowhere"]))]))
+            links, _ = self.link(path, ["stop"])
+            self.assertEqual([output for output, _ in links], ["pipeline.metallib", "fragment.metallib"])
+            self.assertTrue(self.row["linked"])
+            fragment.write_bytes(sent)
+            self.assertFalse(batch.whole_libraries(path, {**pipeline, "fragment_linked_functions": {}}))
+            path.with_name("2c-dylib.metallibs").write_bytes(b"")
+            self.assertFalse(batch.whole_libraries(path, pipeline))
 
     def test_stages_with_one_name_refuse_fragment_linked_functions(self):
         with tempfile.TemporaryDirectory() as d:

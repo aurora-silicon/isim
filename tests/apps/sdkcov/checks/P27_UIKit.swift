@@ -1,4 +1,4 @@
-// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (~/scratch/r30/apisurf.py),
+// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (apisurf.py),
 // area: UIKit and the foundation-level frameworks under it (Foundation's Swift overlay, Combine, TabularData, Core
 // Video / Core Media Swift types, Core Graphics, Accessibility, Symbols, PencilKit, QuartzCore, Core Image, OSLog,
 // MetricKit, ...). Real work where the type does something (layouts by frames, dynamics by positions, text layout by

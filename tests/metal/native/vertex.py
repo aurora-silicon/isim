@@ -32,7 +32,8 @@ binding ISIM_LOAD_VERTEX_COUNT (248), appended after Apple's uniforms.
 Record VERTEX, little-endian:
     u8  version (1)
     u16 guard   byte offset from the main entry just past the 32-bit vertex
-                ID read, where the driver inserts the bound; 0 = no bound
+                ID read, or past the padding of its wait (arrival), where the
+                driver inserts the bound; 0 = no bound
     u8  reg     destination register half of that read
     u8  slot    its scoreboard slot
     u16 clamp   uniform half of the element count (the load-248 range)
@@ -44,6 +45,7 @@ Record VERTEX, little-endian:
 from struct import pack, unpack_from
 
 from dynamic import LOAD_VERTEX_COUNT
+from extract import isa_of
 from relocate import BRANCHES, INDIRECT, isa, instructions
 
 VERSION = 1
@@ -61,17 +63,58 @@ BIND_STRIDE = 0xFFFFFFFF
 PATCH_BIND_STRIDE = 0xFFFFFF00
 
 
-def guard_site(chip, image, entry, mesa):
-    """(offset past the vertex ID read relative to entry, register half, slot), or None.
+# The NOP fields that wait for scoreboard slots 1 to 8, and the empty NOPs Apple's compiler puts after such a NOP.
+NOP_WAITS, PADDING = slice(2, 10), 3
+# Instructions that read no register.
+READS_NOTHING = frozenset({"nop", "ldimm", "rld", "clr"})
 
-    The bound goes in as one instruction right after the only 32-bit vertex ID
-    read of the body. No PC-relative transfer may cross that point, so every
+
+def spares(name, fields, register):
+    """Whether one of READS_NOTHING surely leaves the 32-bit register alone that starts at half REGISTER.
+
+    Field 9 is the kind of its destination: 2 a register, whose half and width are fields 2 and 10, and 5 an
+    output of the stage, which has a number of its own (field 5).
+    """
+    kind, half, width, count = fields[9], fields[2], fields[10], 0 if name == "rld" else fields[12]
+    return name == "nop" or kind == 5 or (kind == 2 and width in (1, 2) and not count
+                                          and (half + width <= register or register + 2 <= half))
+
+
+def arrival(ops, read):
+    """The offset past the padding that follows the wait for the result of ops[read], or None without one.
+
+    For g15g Apple's compiler puts the wait into a NOP and three empty ones
+    after it, and only then the use. An instruction we add keeps that distance
+    too. The other targets have no such group.
+    None too when an instruction before the padding could read a register or
+    write the one of the result: the bound must come before the first use of
+    the vertex ID, and must find it there.
+    """
+    register, slot = ops[read][4][2], ops[read][4][12]
+    for at in range(read + 1, len(ops) - PADDING):
+        if ops[at][2] not in READS_NOTHING or not spares(ops[at][2], ops[at][4], register):
+            return None
+        if ops[at][2] == "nop" and ops[at][4][NOP_WAITS][slot - 1]:
+            pad = ops[at + 1:at + 1 + PADDING]
+            if any(name != "nop" or any(fields[NOP_WAITS]) for _, _, name, _, fields in pad):
+                return None
+            return pad[-1][0] + pad[-1][3]
+    return None
+
+
+def guard_site(chip, image, entry, mesa):
+    """(offset of the vertex ID bound relative to entry, register half, slot), or None.
+
+    The bound goes in as one instruction after the only 32-bit vertex ID read
+    of the body: right after it, or where the ID has arrived in a body that
+    pads its waits. No PC-relative transfer may cross that point, so every
     branch keeps its offset. A body with no vertex ID read needs no bound.
     """
-    decoder, buckets = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(mesa, isa_of(chip))
     body = image[entry:]
     reads, transfers = [], []
-    for pc, form, name, size, fields in instructions(body, decoder, buckets):
+    ops = list(instructions(body, decoder, buckets))
+    for index, (pc, form, name, size, fields) in enumerate(ops):
         if name in INDIRECT:
             raise ValueError("indirect call in a vertex fetch shader")
         if name in BRANCHES:
@@ -81,15 +124,16 @@ def guard_site(chip, image, entry, mesa):
         elif name == "rld" and fields[21] == VERTEX_ID:
             if fields[10] != 2 or fields[2] & 1 or not 1 <= fields[12] <= 8:
                 raise ValueError("unexpected vertex ID read")
-            reads.append((pc + size, fields[2], fields[12]))
+            reads.append((pc + size, fields[2], fields[12], index))
     if not reads:
         return None
     if len(reads) != 1:
         raise ValueError("vertex ID read more than once")
-    at = reads[0][0]
-    if any((pc < at) != (target < at) for pc, target in transfers):
-        raise ValueError("branch across the vertex ID bound")
-    return reads[0]
+    after, register, slot, index = reads[0]
+    for at in (arrival(ops, index), after):
+        if at is not None and not any((pc < at) != (target < at) for pc, target in transfers):
+            return at, register, slot
+    raise ValueError("branch across the vertex ID bound")
 
 
 def layouts(pipeline, slots, pointers):

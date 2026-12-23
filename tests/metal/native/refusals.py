@@ -298,6 +298,7 @@ class Native:
 
 class Asked:
     """One client's messages to the native mtlvk and what it answers."""
+    patience = 600                                            # seconds for the last answers once the client is gone
 
     def __init__(self, native, out, conn):
         self.sock, self.out, self.conn = native.connect(), out, conn
@@ -305,6 +306,7 @@ class Asked:
         self.idle, self.alive = threading.Condition(), True
         self.replies, self.wanted = {}, set()
         self.functions, self.libraries, self.commits = {}, {}, {}
+        self.running = set()                                  # command buffers sent whose EV_CB_DONE has not come
         self.threads = [threading.Thread(target=f, daemon=True) for f in (self.write, self.read)]
         for t in self.threads:
             t.start()
@@ -336,6 +338,8 @@ class Asked:
                         self.idle.wait()
                     if seq:
                         self.open[seq] = (op, when, payload[:256] if op not in PIPELINES else payload)
+                    if op == CB_COMMIT:                       # it has no reply, only its event
+                        self.running.add(struct.unpack_from("<QQ", payload)[1])
                 if op == CB_COMMIT:
                     self.commits[struct.unpack_from("<QQ", payload)[1]] = when
                     self.out.add("events.jsonl", what="commit", conn=self.conn, cb=struct.unpack_from("<QQ", payload)[1], at=round(when, 3))
@@ -344,7 +348,9 @@ class Asked:
                 for fd in fds:
                     os.close(fd)
             with self.idle:                                   # the client is gone: let what it asked for finish
-                self.idle.wait_for(lambda: not self.alive or not self.open, 600)
+                self.idle.wait_for(lambda: not self.alive or not self.open and not self.running, self.patience)
+                if self.alive and (self.open or self.running):
+                    self.out.add("events.jsonl", what="unfinished", conn=self.conn, requests=len(self.open), cbs=sorted(self.running))
             self.sock.shutdown(socket.SHUT_RDWR)
         except OSError as e:
             self.out.add("events.jsonl", what="lost", conn=self.conn, why=str(e))
@@ -357,6 +363,9 @@ class Asked:
                     self.reply(op & ~REPLY, seq, payload)
                 elif op == EV_CB_DONE:
                     cb, status, error = struct.unpack_from("<QII", payload)
+                    with self.idle:
+                        self.running.discard(cb)
+                        self.idle.notify_all()
                     if status != 4:
                         self.out.add("events.jsonl", what="command buffer", conn=self.conn, cb=cb, at=round(self.commits.get(cb, 0), 3), error=error)
         except (EOFError, OSError):

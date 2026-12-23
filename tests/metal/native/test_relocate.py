@@ -248,5 +248,87 @@ class RetargetTest(unittest.TestCase):
                 relocate.retarget(self.code(), calls, Decoder(), WALKER, start)
 
 
+class DeviceStores(unittest.TestCase):
+    """relocate.device_stores(): what of a function's code stores to device memory. An instruction here is its name and
+    the fields the check reads: 2 the GPR written, 9 and 10 its kind and size, 21 and 23 a special register and its kind,
+    31 the GPR of a store's address, 38 and 39 the address's kind and size. isel has the GPR it writes in 3, 10 and 11."""
+
+    LOW, HIGH = ("rld", {2: 18, 9: 2, 10: 2, 21: 64, 23: 7}), ("rld", {2: 20, 9: 2, 10: 1, 21: 65, 23: 7})
+    RECORD = ("stdev", {2: 10, 9: 2, 10: 2, 31: 18, 38: 2, 39: 3})
+
+    def stores(self, stage, *ops, target=None):
+        def walk(code, decoder, walker, names=None):
+            for pc, (name, fields) in enumerate(ops):
+                if name is None:
+                    raise ValueError("no form")
+                if names is None or name in names:
+                    yield pc, 0, name, 8, [fields.get(i, 0) for i in range(160)]
+        jumps = [] if target is None else [(9, 0, "b", [], target)]
+        with (patch.object(relocate, "isa", lambda mesa, arch: (None, None)), patch.object(relocate, "instructions", walk),
+              patch.object(relocate, "branches", lambda *a: (set(), jumps, []))):
+            return relocate.device_stores("g17s", stage, b"", None)
+
+    def test_any_store(self):
+        load = ("lddev", {2: 4, 9: 2, 10: 2})
+        for stage in ("vertex", "fragment", "mesh"):
+            self.assertFalse(self.stores(stage, load, ("sttg", {}), ("imgld", {})))
+            for op in ("stdev", "atomicdev"):
+                self.assertTrue(self.stores(stage, load, (op, {38: 3, 39: 3})), (stage, op))
+            # Code past an instruction the tables do not name is not known.
+            self.assertTrue(self.stores(stage, load, (None, {})))
+
+    def test_a_mesh_functions_own_records(self):
+        add = lambda at, size=2: ("iadd32", {2: at, 9: 2, 10: size})
+        self.assertFalse(self.stores("mesh", self.LOW, self.HIGH, self.RECORD))
+        # Its neighbours may change between, and a record may be stored twice.
+        self.assertFalse(self.stores("mesh", self.LOW, self.HIGH, add(16), add(21, 1), add(22), self.RECORD, self.RECORD))
+        for op in ("copy", "ldimm", "sll", "bit_or", "iadd", "iself32", "iseli16"):
+            self.assertFalse(self.stores("mesh", self.LOW, self.HIGH, (op, {2: 21, 9: 2, 10: 1}), self.RECORD), op)
+        # A staging register is no GPR, and the select of the older encoding names its GPR in other fields.
+        self.assertFalse(self.stores("mesh", self.LOW, self.HIGH, ("copy", {2: 18, 9: 5, 10: 2}), self.RECORD))
+        self.assertFalse(self.stores("mesh", self.LOW, self.HIGH, ("isel", {2: 1, 3: 21, 10: 2, 11: 1}), self.RECORD))
+        # A branch to the first of the reads or past the store is outside.
+        for target in (0, 3):
+            self.assertFalse(self.stores("mesh", self.LOW, self.HIGH, self.RECORD, ("end", {}), target=target))
+        # Not in another stage: an object function has two registers of its own for its payload, the others none.
+        payload = ("rld", {**self.LOW[1], 21: 62}), ("rld", {**self.HIGH[1], 21: 63})
+        for stage in ("vertex", "fragment", "object"):
+            self.assertTrue(self.stores(stage, self.LOW, self.HIGH, self.RECORD))
+        for stage in ("vertex", "fragment", "mesh"):
+            self.assertTrue(self.stores(stage, *payload, self.RECORD))
+        self.assertFalse(self.stores("object", *payload, self.RECORD))
+        self.assertTrue(self.stores("object", *payload, self.RECORD, ("stdev", {**self.RECORD[1], 31: 30})))
+
+    def test_a_mesh_functions_other_stores(self):
+        write = lambda at, size, name="iadd32": (name, {2: at, 9: 2, 10: size})
+        other = lambda **k: ("stdev", {**self.RECORD[1], **{int(n[1:]): v for n, v in k.items()}})
+        for name, ops in {
+            "no address": (self.RECORD,),
+            "half an address": (self.LOW, self.RECORD),
+            "the high word alone": (self.HIGH, self.RECORD),
+            "words apart": (self.LOW, ("rld", {**self.HIGH[1], 2: 24}), self.RECORD),
+            "words in staging registers": (("rld", {**self.LOW[1], 9: 5}), ("rld", {**self.HIGH[1], 9: 5}), self.RECORD),
+            "another special register": (self.LOW, ("rld", {**self.HIGH[1], 21: 63}), self.RECORD),
+            "another register": (self.LOW, self.HIGH, other(f31=4)),
+            "a uniform": (self.LOW, self.HIGH, other(f38=3)),
+            "32 bits": (self.LOW, self.HIGH, other(f39=2)),
+            "an atomic": (self.LOW, self.HIGH, ("atomicdev", self.RECORD[1])),
+            "the low word written again": (self.LOW, self.HIGH, write(19, 1), self.RECORD),
+            "the high word written again": (self.LOW, self.HIGH, write(20, 1), self.RECORD),
+            "a pair that reaches it": (self.LOW, self.HIGH, write(17, 2), self.RECORD),
+            "an instruction that may write more": (self.LOW, self.HIGH, write(4, 2, "lddev"), self.RECORD),
+            "a select over it": (self.LOW, self.HIGH, ("isel", {2: 1, 3: 19, 10: 2, 11: 1}), self.RECORD),
+            "a select of another form": (self.LOW, self.HIGH, ("isel", {2: 1}), self.RECORD),
+            "another block": (self.LOW, self.HIGH, ("cndst", {}), self.RECORD),
+            "behind a branch": (self.LOW, self.HIGH, ("bn", {}), self.RECORD),
+            "the function's own first": (self.LOW, self.HIGH, other(f31=30), self.RECORD),
+            "the function's own behind it": (self.LOW, self.HIGH, self.RECORD, other(f31=30)),
+        }.items():
+            with self.subTest(name):
+                self.assertTrue(self.stores("mesh", *ops))
+        for target in (1, 2):
+            self.assertTrue(self.stores("mesh", self.LOW, self.HIGH, self.RECORD, target=target))
+
+
 if __name__ == "__main__":
     unittest.main()

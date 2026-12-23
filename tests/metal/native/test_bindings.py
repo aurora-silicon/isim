@@ -14,7 +14,7 @@ def flatbuffer(fields):
             struct.pack_into("<Q" if value > 0xffffffff else "<I", data, pos, value)
             return
         if isinstance(value, dict):
-            offsets = [0] * (max(value) + 1)
+            offsets = [0] * (max(value, default=-1) + 1)
             for i, key in enumerate(value):
                 offsets[key] = 8 * (i + 1)
             start = len(data)
@@ -429,6 +429,16 @@ class BindingTests(unittest.TestCase):
         # A read-only [[color(1)]] keeps class 0x10 only: Borealis keeps the partition.
         self.assertEqual(loader_mask(0x2e3), 0x2c3)
         self.assertEqual(loader_partitions(0x2e3), 3)
+        # A fragment with calls keeps classes 0 and 1 beside any colour partitions.
+        for release, parts in ((0x2cc, 2), (0x23c, 4), (0x20c, 6), (0x2c0, 3), (0x230, 5), (0x200, 7)):
+            with self.subTest(release=hex(release)):
+                self.assertEqual(loader_mask(release), release)
+                self.assertEqual(loader_partitions(release), parts)
+        self.assertEqual(loader_mask(0x2e0), 0x2c0)
+        # Class 1 never goes alone, and nothing that keeps the two leaves every colour to the loader.
+        for bad in (0x2f1, 0x2c1, 0x201, 0x2fd, 0x2fc, 0x0f0, 0x3f0):
+            with self.subTest(bad=hex(bad)), self.assertRaises(ValueError):
+                loader_mask(bad)
 
     def test_bad_promotion(self):
         for field, value in [(0, 7), (2, 0), (3, 2), (3, 12)]:

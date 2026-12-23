@@ -1,4 +1,5 @@
-"""isim doctor's lines on the GPU: the real isim against a stand-in vulkaninfo and gpuchip.py, with no GPU.
+"""isim doctor's lines on the GPU and what --lab adds on the sound: the real isim against a stand-in vulkaninfo, gpuchip.py
+and sound server, with no GPU and never the host's own sound.
 python3 -B -m unittest test_doctor"""
 import os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
@@ -38,6 +39,24 @@ Devices:
 """
 M3_PRO = ("INTEGRATED_GPU", "Apple M3 Pro (G15S B1)", "UNKNOWN_VkDriverId_value35", "Borealis")
 OLD_DRIVER = ("INTEGRATED_GPU", "Apple M1 (G13G B1)", "DRIVER_ID_MESA_HONEYKRISP", "Honeykrisp")
+# The sound server: a file for each output, "volume mute". Every call is noted
+PACTL = """echo "$@" >> '{root}/calls'
+cd '{root}/sinks'
+case $1 in
+info) ;;
+list) for s in *; do printf '1\\t%s\\tPipeWire\\n' "$s"; done ;;
+get-sink-volume) read -r v m < "$2"; echo "Volume: front-left: 1 / $v% / 0 dB,   front-right: 1 / $v% / 0 dB" ;;
+get-sink-mute) read -r v m < "$2"; echo "Mute: $m" ;;
+set-sink-volume) read -r v m < "$2"; echo "${{3%\\%}} $m" > "$2" ;;
+set-sink-mute) read -r v m < "$2"; echo "$v yes" > "$2" ;;
+esac"""
+WPCTL = """echo "$@" >> '{root}/calls'
+read -r v m < '{root}/default'
+case $1 in
+get-volume) if [ "$m" = yes ]; then echo "Volume: $v [MUTED]"; else echo "Volume: $v"; fi ;;
+set-volume) echo "0.00 $m" > '{root}/default' ;;
+set-mute) echo "$v yes" > '{root}/default' ;;
+esac"""
 LAVAPIPE = ("CPU", "llvmpipe (LLVM 23.1.7, 128 bits)", "DRIVER_ID_MESA_LLVMPIPE", "llvmpipe")
 NVIDIA = ("DISCRETE_GPU", "NVIDIA GeForce RTX 5070", "DRIVER_ID_NVIDIA_PROPRIETARY", "NVIDIA")
 
@@ -67,18 +86,40 @@ class Doctor(unittest.TestCase):
         self.chip.write_text(f"import sys\nif sys.argv[1:] == ['--compute']:\n    sys.exit({compute})\n"
                              f"if {text!r}:\n    print({text!r}, file=sys.{stream})\nsys.exit({status})\n")
 
-    def doctor(self, *devices, arch="aarch64", **env):
+    def sound(self, sinks):
+        """A sound server with these outputs, each (volume, muted)."""
+        shutil.rmtree(self.root / "sinks", ignore_errors=True)
+        (self.root / "sinks").mkdir()
+        for name, (volume, mute) in sinks.items():
+            (self.root / "sinks" / name).write_text(f"{volume} {mute}\n")
+        self.program("pactl", PACTL.format(root=self.root))
+
+    def sinks(self):
+        return {f.name: tuple(f.read_text().split()) for f in (self.root / "sinks").iterdir()}
+
+    def calls(self):
+        """What the sound server was asked since the last time."""
+        calls = self.root / "calls"
+        said = calls.read_text().splitlines() if calls.exists() else []
+        calls.unlink(missing_ok=True)
+        return said
+
+    def doctor(self, *devices, arch="aarch64", args=(), **env):
         """The doctor's lines by their subject, each (word, text)."""
         self.program("uname", f"echo {arch}")
         text = SUMMARY + "".join(DEVICE.format(index=i, type=t, name=n, id=d, driver=v)
                                  for i, (t, n, d, v) in enumerate(devices))
         (self.root / "summary").write_text(text)
         self.program("vulkaninfo", f"cat '{self.root}/summary'")
-        out = subprocess.run([str(self.tools / "isim"), "doctor"], text=True, capture_output=True, timeout=60, env={
+        out = subprocess.run([str(self.tools / "isim"), "doctor", *args], text=True, capture_output=True, timeout=60, env={
             "HOME": str(self.root / "home"), "PATH": f"{self.bin}:{os.environ['PATH']}",
             "XDG_RUNTIME_DIR": str(self.root), "ISIM_WORK": str(self.root / "work"), "ISIM_ANY_ARCH": "1", **env})
         noise = [line for line in out.stderr.splitlines() if not line.startswith("isim: no compiler server on ")]
-        self.assertEqual(noise, [])
+        useless = "--fix" in args and "--lab" not in args
+        self.assertEqual(noise, ["isim: doctor --fix changes nothing without --lab"] if useless else [])
+        self.said = out.stdout
+        self.problems = sum(line.startswith("FAIL ") for line in out.stdout.splitlines())
+        self.assertEqual(out.returncode, 1 if self.problems else 0)
         found = {}
         for line in out.stdout.splitlines():
             word, _, rest = line.partition(" ")
@@ -157,6 +198,50 @@ class Doctor(unittest.TestCase):
         self.chip.write_text("import no_such_module\n")  # a broken install is not an unsupported chip
         word, said = self.doctor(M3_PRO)["native build"]
         self.assertEqual((word, "support" in said), ("warn", False))
+
+    def test_the_sound_is_the_users_own_business(self):
+        sinks = {"alsa_output.speakers": ("70", "no"), "raop_sink.kitchen": ("50", "no")}
+        self.sound(sinks)
+        for args in (), ("--fix",), ("--du", "--fix"):
+            self.assertNotIn("audio", self.doctor(M3_PRO, args=args))
+            self.assertNotIn("sink", self.said)
+            self.assertEqual(self.calls(), [])  # not even asked
+            self.assertEqual(self.sinks(), sinks)
+
+    def test_the_lab_wants_every_output_at_0_and_muted(self):
+        quiet = {"alsa_output.speakers": ("0", "yes"), "hdmi": ("0", "yes")}
+        self.sound(quiet)
+        self.assertEqual(self.doctor(M3_PRO, args=("--lab",))["audio"], ("ok", "2 sink(s), all 0 % and muted"))
+        others = self.problems
+        for loud in ("70", "no"), ("0", "no"), ("70", "yes"):
+            self.sound(quiet | {"hdmi": loud})
+            word, said = self.doctor(M3_PRO, args=("--lab",))["audio"]
+            self.assertEqual((word, self.problems), ("FAIL", others + 1))
+            self.assertIn(f"hdmi is at {loud[0]}% (mute {loud[1]})", said)
+            self.assertIn("isim doctor --lab --fix", said)
+            self.assertEqual(self.sinks(), quiet | {"hdmi": loud})  # looked at, not changed
+            self.doctor(M3_PRO, args=("--lab", "--fix"))
+            self.assertEqual((self.problems, self.sinks()), (others, quiet))
+            self.assertIn(f"warn  audio: muted hdmi (was {loud[0]}%, mute {loud[1]})", self.said)
+
+    def test_the_lab_never_sets_another_machines_output(self):
+        for name in "raop_sink.kitchen", "tunnel.other":
+            self.sound({name: ("50", "no")})
+            word, said = self.doctor(M3_PRO, args=("--lab", "--fix"))["audio"]
+            self.assertEqual((word, self.sinks()), ("FAIL", {name: ("50", "no")}))
+            self.assertIn("belongs to another machine", said)
+
+    def test_the_lab_without_pactl(self):
+        default = self.root / "default"
+        self.program("wpctl", WPCTL.format(root=self.root))
+        default.write_text("0.40 no\n")
+        self.assertNotIn("audio", self.doctor(M3_PRO, args=("--fix",)))
+        self.assertEqual((self.calls(), default.read_text()), ([], "0.40 no\n"))
+        self.assertEqual(self.doctor(M3_PRO, args=("--lab",))["audio"][0], "FAIL")
+        self.assertEqual(default.read_text(), "0.40 no\n")
+        self.assertEqual(self.doctor(M3_PRO, args=("--lab", "--fix"))["audio"][0], "warn")
+        self.assertEqual(default.read_text(), "0.00 yes\n")
+        self.assertEqual(self.doctor(M3_PRO, args=("--lab",))["audio"][0], "ok")
 
 
 if __name__ == "__main__":

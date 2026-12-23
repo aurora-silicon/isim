@@ -1,6 +1,6 @@
 # The tile size of a render pass that a render encoder's tileWidth and tileHeight answer (host/simshim/compat/
 # simshim_tilestream.h xt_tile_size), and the side mtlvk begins a pass with tile dispatches at (linux/mtlvk/src/conn/
-# tile.rs tile_side). Both are tested with this list: test_tile_client.py, and cargo test conn::tile.
+# tile.rs tile_size). Both are tested with this list: test_tile_client.py, and cargo test conn::tile.
 #
 # format <MTLPixelFormat> <bytes a pixel in tile memory>: Borealis's agx_tilebuffer_format_size_B() for the Vulkan
 # format of each colour format that can be rendered to.

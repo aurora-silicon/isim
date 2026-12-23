@@ -232,3 +232,95 @@ pub fn selftest(device: &metal2vulkan_runtime::Device) -> super::Res<()> {
     println!("event waits: ok ({answered} of {rounds} answers crossed their cancel)");
     Ok(())
 }
+
+/// QUEUE_ABANDON through the requests, as metalhostd sends it for an app that is gone: a queue's command buffers behind
+/// an event nobody signals all end with an error, in order, and their signals do not land; another queue's stay and are
+/// done. And a queue takes more command buffers than Metal's default maximum, 64, while the first still waits: the event
+/// is signalled through the same requests.
+pub fn selftest_abandon(device: &metal2vulkan_runtime::Device) -> super::Res<()> {
+    use std::time::Duration;
+    const LONG: Duration = Duration::from_secs(20);
+    const SHORT: Duration = Duration::from_millis(100);
+    const HELD: u64 = 200;
+    let (tx, rx) = std::sync::mpsc::channel::<(u32, Vec<u8>)>();
+    let tx = Mutex::new(tx);
+    let mut s = super::State::new(device.clone(), Arc::new(move |op, _, p| {
+        let _ = tx.lock().unwrap_or_else(PoisonError::into_inner).send((op, p));
+    }))?;
+    let send = |s: &mut super::State, op: u32, words: &[u64]| {
+        let w = words.iter().fold(Wr::default(), |mut w, v| {
+            w.u64(*v);
+            w
+        });
+        s.handle(op, &w.0, None);
+    };
+    /// (command buffer, status, error) of the next one that ends
+    fn next(rx: &std::sync::mpsc::Receiver<(u32, Vec<u8>)>, patience: Duration) -> Option<(u64, u32, u32)> {
+        let (_, p) = rx.recv_timeout(patience).ok()?;
+        let mut r = Rd::new(&p);
+        Some((r.u64(), r.u32(), r.u32()))
+    }
+    let commit = |s: &mut super::State, queue: u64, cb: u64, cmds: &[(u32, u64, u64)]| {
+        let mut w = Wr::default();
+        w.u64(queue).u64(cb).u32(cmds.len() as u32).u32(0);
+        for &(op, event, value) in cmds {
+            w.u32(op).u32(16).u64(event).u64(value);
+        }
+        s.handle(CB_COMMIT, &w.0, None);
+    };
+    let check = |ok: bool, what: String| if ok { Ok(()) } else { Err(format!("abandoned queue: {what}")) };
+    let (never, theirs, after) = (0x501u64, 0x502u64, 0x503u64);
+    for id in [never, theirs, after] {
+        let mut w = Wr::default();
+        w.u64(id).u32(1).u32(0);
+        s.handle(EVENT_NEW, &w.0, None);
+    }
+    let (gone, lives, helped) = (0x511u64, 0x512u64, 0x513u64);
+    for queue in [gone, lives, helped] {
+        send(&mut s, QUEUE_NEW, &[queue]);
+    }
+
+    commit(&mut s, lives, 1, &[(C_WAIT, theirs, 1)]);
+    commit(&mut s, gone, 999, &[]);
+    let got = next(&rx, LONG);
+    check(got == Some((999, 4, 0)), format!("a command buffer with nothing before it: {got:?}"))?;
+    commit(&mut s, gone, 1000, &[(C_WAIT, never, 1), (C_SIGNAL, after, 1)]);
+    for cb in 1..HELD {
+        commit(&mut s, gone, 1000 + cb, &[(C_SIGNAL, after, 1 + cb)]);
+    }
+    let got = next(&rx, SHORT);
+    check(got.is_none(), format!("ended before its queue was abandoned: {got:?}"))?;
+    send(&mut s, QUEUE_ABANDON, &[gone]);
+    let ended: Vec<_> = (0..HELD).map_while(|_| next(&rx, LONG)).collect();
+    check(ended == (0..HELD).map(|cb| (1000 + cb, 5, 1)).collect::<Vec<_>>(), format!("{} of {HELD} ended, the last {:?}", ended.len(), ended.last()))?;
+    let value = s.event(after)?.signaled_value();
+    check(value == 0, format!("a dropped command buffer's signal landed: {value}"))?;
+    let got = next(&rx, SHORT);
+    check(got.is_none(), format!("the other queue's command buffer ended too: {got:?}"))?;
+    send(&mut s, EVENT_SET, &[theirs, 1]);
+    let got = next(&rx, LONG);
+    check(got == Some((1, 4, 0)), format!("the other queue's command buffer: {got:?}"))?;
+    // twice, a queue with nothing on it, one that is not there; and the queue still works
+    for queue in [gone, helped, 0x5ff] {
+        send(&mut s, QUEUE_ABANDON, &[queue]);
+    }
+    commit(&mut s, gone, 2000, &[(C_SIGNAL, after, 5000)]);
+    let got = next(&rx, LONG);
+    check(got == Some((2000, 4, 0)) && s.event(after)?.signaled_value() == 5000, format!("the queue afterwards: {got:?}"))?;
+
+    // with a maximum below HELD the commits stop at it, until the helper signals the event on its own
+    let event = s.event(theirs)?.clone();
+    let (go, done) = std::sync::mpsc::channel::<()>();
+    let helper = std::thread::spawn(move || done.recv_timeout(Duration::from_secs(5)).is_err().then(|| event.set_signaled_value(2)).is_some());
+    commit(&mut s, helped, 3000, &[(C_WAIT, theirs, 2)]);
+    for cb in 1..HELD {
+        commit(&mut s, helped, 3000 + cb, &[]);
+    }
+    let _ = go.send(());
+    check(!helper.join().unwrap_or(true), format!("{HELD} command buffers behind an event stop every other request"))?;
+    send(&mut s, EVENT_SET, &[theirs, 2]);
+    let ended: Vec<_> = (0..HELD).map_while(|_| next(&rx, LONG)).collect();
+    check(ended == (0..HELD).map(|cb| (3000 + cb, 4, 0)).collect::<Vec<_>>(), format!("{} of {HELD} done after the signal", ended.len()))?;
+    println!("abandoned queue: ok ({HELD} command buffers dropped, {HELD} held and done)");
+    Ok(())
+}

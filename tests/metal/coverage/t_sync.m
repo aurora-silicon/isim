@@ -396,6 +396,120 @@ MC_TEST(sync, event_unknown, "MTLCommandBuffer encodeSignalEvent:value:;MTLComma
 	return MC_PASS;
 }
 
+// ---- What a failed command buffer says: Metal's code, times, and with errorOptions which encoder it was ----
+
+static void fill_as(id<MTLCommandBuffer> cb, id<MTLBuffer> b, uint8_t v, NSString* label, NSString* post) {
+	id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+	be.label = label;
+	if (post) [be insertDebugSignpost:post];
+	[be fillBuffer:b range:NSMakeRange(0, b.length) value:v];
+	[be endEncoding];
+}
+static const char* state_name(MTLCommandEncoderErrorState s) {
+	static const char* const n[] = { "unknown", "completed", "affected", "pending", "faulted" };
+	return s >= 0 && s <= 4 ? n[s] : "?";
+}
+// `cb` ended with `code`, has positive times in order, and names its three encoders "first", "second" and "third", of which
+// the second is at fault. The first and the third filled `a` and `c` with 1: one said to have completed did it, and one said
+// to be pending (not begun) did not.
+static NSString* second_failed(id<MTLCommandBuffer> cb, MTLCommandBufferError code, id<MTLBuffer> a, id<MTLBuffer> c, NSMutableString* detail) {
+	NSError* e = cb.error;
+	[detail appendFormat:@"%@", e.localizedDescription];
+	if (cb.status != MTLCommandBufferStatusError || ![e.domain isEqual:MTLCommandBufferErrorDomain] || e.code != (NSInteger)code)
+		return [NSString stringWithFormat:@"status %ld, %@ %ld, not %lu", (long)cb.status, e.domain, (long)e.code, (unsigned long)code];
+	if (!(cb.GPUStartTime > 0 && cb.GPUEndTime >= cb.GPUStartTime)) return [NSString stringWithFormat:@"times %f %f", cb.GPUStartTime, cb.GPUEndTime];
+	NSArray<id<MTLCommandBufferEncoderInfo>>* infos = e.userInfo[MTLCommandBufferEncoderInfoErrorKey];
+	NSArray* names = @[ @"first", @"second", @"third" ];
+	if (infos.count != 3) return [NSString stringWithFormat:@"%lu encoder infos, not 3: %@", (unsigned long)infos.count, infos];
+	for (NSUInteger i = 0; i < 3; i++) {
+		[detail appendFormat:@"; %@ %s", infos[i].label, state_name(infos[i].errorState)];
+		if (![infos[i].label isEqual:names[i]]) return [NSString stringWithFormat:@"encoder %lu is \"%@\"", (unsigned long)i, infos[i].label];
+	}
+	if (infos[1].errorState != MTLCommandEncoderErrorStateFaulted) return @"the second encoder is not the one at fault";
+	if (![infos[0].debugSignposts isEqual:@[ @"mark" ]]) return [NSString stringWithFormat:@"the first encoder's signposts are %@", infos[0].debugSignposts];
+	for (int i = 0; i < 2; i++) {
+		MTLCommandEncoderErrorState s = infos[i * 2].errorState;
+		uint8_t v = *(uint8_t*)(i ? c : a).contents;
+		if (s == MTLCommandEncoderErrorStateFaulted || s == MTLCommandEncoderErrorStateUnknown || (s == MTLCommandEncoderErrorStateCompleted && v != 1) ||
+		    (s == MTLCommandEncoderErrorStatePending && v != 0))
+			return [NSString stringWithFormat:@"%@ is %s, and its buffer holds %d", names[i * 2], state_name(s), v];
+	}
+	return nil;
+}
+static id<MTLCommandBuffer> followed(id<MTLCommandQueue> q) {
+	MTLCommandBufferDescriptor* cd = [MTLCommandBufferDescriptor new];
+	cd.errorOptions = MTLCommandBufferErrorOptionEncoderExecutionStatus;
+	return [q commandBufferWithDescriptor:cd];
+}
+
+// A blit of a memoryless texture ends the command buffer with InvalidResource (an Apple M3 Max: metal2vulkan's recordings
+// command-buffer-error-work and command-buffer-error-times), and the queue goes on.
+MC_TEST(sync, error_invalid_resource, "MTLCommandBufferDescriptor errorOptions;MTLCommandBuffer errorOptions;MTLCommandBuffer error;"
+        "MTLCommandBufferEncoderInfo label;MTLCommandBufferEncoderInfo debugSignposts;MTLCommandBufferEncoderInfo errorState") {
+	id<MTLCommandQueue> q = [dev newCommandQueue];
+	id<MTLBuffer> a = mc_buf(dev, 64), b = mc_buf(dev, 16 * 16 * 4), c = mc_buf(dev, 64);
+	MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+	d.storageMode = MTLStorageModeMemoryless;
+	d.usage = MTLTextureUsageRenderTarget;
+	id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+	MC_NOTNIL(t, nil);
+	id<MTLCommandBuffer> cb = followed(q), plain = [q commandBuffer];
+	MC_CHECK(cb.errorOptions == MTLCommandBufferErrorOptionEncoderExecutionStatus && plain.errorOptions == MTLCommandBufferErrorOptionNone,
+		@"%lu %lu", (unsigned long)cb.errorOptions, (unsigned long)plain.errorOptions);
+	for (int i = 0; i < 2; i++) {
+		id<MTLCommandBuffer> x = i ? plain : cb;
+		fill_as(x, a, 1, @"first", @"mark");
+		id<MTLBlitCommandEncoder> be = [x blitCommandEncoder];
+		be.label = @"second";
+		[be copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(16, 16, 1)
+		           toBuffer:b destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:1024];
+		[be endEncoding];
+		fill_as(x, c, 1, @"third", nil);
+		[x commit];
+		[x waitUntilCompleted];
+	}
+	NSString* e = second_failed(cb, MTLCommandBufferErrorInvalidResource, a, c, detail);
+	MC_CHECK(!e, @": %@", e);
+	MC_CHECK(plain.error.code == MTLCommandBufferErrorInvalidResource && !plain.error.userInfo[MTLCommandBufferEncoderInfoErrorKey],
+		@": with no errorOptions: %@", plain.error);
+	id<MTLCommandBuffer> next = [q commandBuffer];
+	fill_as(next, a, 7, nil, nil);
+	e = mc_run(next);
+	MC_CHECK(!e && *(uint8_t*)a.contents == 7, @": the next command buffer: %@", e);
+	return MC_PASS;
+}
+
+// A draw with no pipeline, in a render encoder and in the second one of a parallel render encoder, which is one encoder. What
+// a device does with such a draw is not known here: the test is that the right encoder is named.
+MC_TEST(sync, error_names_encoder, "MTLCommandBufferEncoderInfo errorState;MTLCommandBuffer error") {
+	MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = mc_tex(dev, MTLPixelFormatRGBA8Unorm, 16, 16, MTLTextureUsageRenderTarget);
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLRenderPipelineState> none = nil;
+	for (int parallel = 0; parallel < 2; parallel++) {
+		id<MTLBuffer> a = mc_buf(dev, 64), c = mc_buf(dev, 64);
+		id<MTLCommandBuffer> cb = followed(mc_queue(dev));
+		fill_as(cb, a, 1, @"first", @"mark");
+		id<MTLParallelRenderCommandEncoder> pe = parallel ? [cb parallelRenderCommandEncoderWithDescriptor:rp] : nil;
+		pe.label = @"second";
+		if (pe) [[pe renderCommandEncoder] endEncoding];
+		id<MTLRenderCommandEncoder> re = pe ? [pe renderCommandEncoder] : [cb renderCommandEncoderWithDescriptor:rp];
+		re.label = pe ? @"part" : @"second";
+		[re setRenderPipelineState:none];
+		[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[re endEncoding];
+		[pe endEncoding];
+		fill_as(cb, c, 1, @"third", nil);
+		[cb commit];
+		[cb waitUntilCompleted];
+		[detail appendString:parallel ? @"; parallel: " : @""];
+		NSString* e = second_failed(cb, MTLCommandBufferErrorInternal, a, c, detail);
+		MC_CHECK(!e, @": %@", e);
+	}
+	return MC_PASS;
+}
+
 // how long after a GPU signal the waiting thread goes on (reported, not judged)
 MC_TEST(sync, event_wait_latency, "MTLSharedEvent waitUntilSignaledValue:timeoutMS:") {
 	id<MTLSharedEvent> e = [dev newSharedEvent];
@@ -666,4 +780,53 @@ MC_TEST(sync, render_memory_barriers, "MTLRenderCommandEncoder memoryBarrierWith
 	MC_CHECK(mc_count_wrong_rgba8(t, QRGBA(120, 0, 0, 255), 1) == 0, @"texel %08x, want %08x", mc_texel_rgba8(t, 3, 3),
 	         QRGBA(120, 0, 0, 255));
 	return MC_PASS;
+}
+
+// A shader's own messages (metal_logging): one, from the thread that writes it, with the level, subsystem and category of
+// its logger. Where the shader compiler takes no such function, the pipeline is refused with a reason: no message is lost.
+MC_TEST(sync, shader_log, "MTLDevice newLogStateWithDescriptor:error:;MTLLogState addLogHandler:;MTLCommandBufferDescriptor logState;"
+        "MTLCompileOptions enableLogging;MTLLogStateDescriptor level;MTLLogStateDescriptor bufferSize") {
+	if (@available(iOS 18.0, *)) {
+		NSError* err = nil;
+		MTLCompileOptions* o = [MTLCompileOptions new];
+		o.enableLogging = YES;
+		id<MTLLibrary> lib = [dev newLibraryWithSource:@"#include <metal_stdlib>\n#include <metal_logging>\nusing namespace metal;\n"
+			"constant os_log mine(\"com.x86sim.test\", \"shader\");\n"
+			"kernel void logs(device uint* out [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+			"  if (i == 3) mine.log_info(\"thread %u of %d\", i, -64);\n"
+			"  if (i == 5) mine.log_debug(\"below the level\");\n"
+			"  out[i] = i + 1; }\n" options:o error:&err];
+		MC_NOTNIL(lib, err);
+		id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"logs"] error:&err];
+		if (!p) {
+			MC_CHECK(err.localizedDescription.length, @"no pipeline and no reason");
+			MC_SKIPF(@"no pipeline for a function that logs: %@", err.localizedDescription);
+		}
+		MTLLogStateDescriptor* d = [MTLLogStateDescriptor new];
+		d.level = MTLLogLevelInfo; d.bufferSize = 4096;
+		id<MTLLogState> log = [dev newLogStateWithDescriptor:d error:&err];
+		MC_NOTNIL(log, err);
+		NSMutableArray<NSString*>* got = [NSMutableArray new];
+		[log addLogHandler:^(NSString* subsystem, NSString* category, MTLLogLevel level, NSString* message) {
+			@synchronized (got) { [got addObject:[NSString stringWithFormat:@"%@ %@ %ld %@", subsystem, category, (long)level, message]]; }
+		}];
+		MTLCommandBufferDescriptor* c = [MTLCommandBufferDescriptor new];
+		c.logState = log;
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBufferWithDescriptor:c];
+		id<MTLBuffer> b = mc_buf(dev, 256);
+		inc_dispatch(cb, p, b);
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"%@", e);
+		for (uint32_t i = 0; i < 64; i++) MC_CHECK(((uint32_t*)b.contents)[i] == i + 1, @"out[%u] = %u", i, ((uint32_t*)b.contents)[i]);
+		for (int i = 0; i < 100; i++) {	// when the handler runs isn't promised
+			@synchronized (got) { if (got.count) break; }
+			usleep(20000);
+		}
+		@synchronized (got) {
+			MC_CHECK(got.count == 1 && [got[0] isEqualToString:@"com.x86sim.test shader 2 thread 3 of -64"], @"%lu messages: %@",
+			         (unsigned long)got.count, [got componentsJoinedByString:@" | "]);
+		}
+		return MC_PASS;
+	}
+	MC_SKIPF(@"before iOS 18");
 }

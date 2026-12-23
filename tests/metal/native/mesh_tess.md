@@ -17,14 +17,21 @@ an object function, `__object`. Each section holds an inner Mach-O. Mesh and obj
 - `_agc.main.constant_program` at 0. For most mesh functions it is the same trivial scoreboard-wait
   prefix as a vertex program's (`check_preamble`), so the recipe drops it and the stage has no
   preamble. A mesh function that samples a texture (`modern_mesh_texture*`) has a constant program
-  of another form (14 bytes on G16G) on G15S, G16G and G17P, which the recipe keeps
-  as the stage's preamble, as for a vertex or fragment stage. A driver that takes `MCP`
-  (`isim_recipe_accept`) imports it (`isim_mesh_stage`) and its gen1 mesh loader runs it ahead of the
-  main program (`hk_g17p_publish_mesh_loader`). The worker sends such a mesh on G15S, G16G and G17P
-  (`mesh.CPROG_CHIPS`) to a driver with `MCP`, and refuses it by name otherwise
-  (`check_constant_program`): on G17S, whose M5 mesh program runs no constant program, and for a
-  driver without `MCP`, which refuses the stage at import. An object stage with a kept constant
-  program is refused on every chip (`isim_object_stage` imports none).
+  of another form (14 bytes on G16G) on G15S, G16G and G17P, and one that computes with its constants
+  alone, a product of two matrices for example, has a real one on every chip. The recipe keeps it
+  as the stage's preamble, as for a vertex or fragment stage, and the stage's loader runs it ahead of
+  the main program: on G15S, G16G and G17P (`mesh.CPROG_CHIPS`) of a driver that takes `MCP`
+  (`hk_g17p_publish_mesh_loader`), and on G17S, for mesh and object functions, of one that takes `MC5`
+  (`hk_upload_native_mesh_program`). The worker refuses it by name otherwise (`check_constant_program`),
+  and in an object function on G15S, G16G and G17P.
+- What a constant program reads it finds in memory of its own (`pre_scratch`): 32 bytes for up to 16 of
+  inputs, a buffer's address being 8, and 16 more than the inputs, rounded up to 16, from there on. A vertex
+  stage's draw state names that size, and the mesh state has two words in front of its two program addresses
+  that Mesa's encoder computes in the same way (`agx_vdm_mesh_ti_template()`, `hk_g17p_mesh_cprog_template()`).
+  Drivers up to v14 wrote what captured packets hold, 32 bytes for the mesh stage and nothing for the object
+  stage. With such a driver mesh functions of 48 and 112 bytes drew right on an A18 Pro, an M4 and an M3 Pro, and
+  one of 272 on the A18 Pro and the M3 Pro, three runs each, without a GPU fault, so a word that is too small does
+  not show there. G17S has no hardware result yet. The cases are `mesh_constants_*` and `mesh_object_constants_*`.
 - An outlined `_agc.mesh.write_uvb` at 0x40. It uses `allocate_uvb` and `uvst`. `uvst` with field
   25:1 is a primitive store; the others are vertex stores. These are the encodings of Borealis'
   `agx3_mesh_core.c`.
@@ -39,6 +46,8 @@ The body is relocated like a vertex body with helpers (`relocate.move`).
 | 13 | thread_index_in_threadgroup |
 | 6 / 7 | SIMD group and lane |
 | 26 | threadgroup_position_in_grid.x (y and z were not sampled) |
+| 60 | object program: 1 in a run that only asks for the mesh grid again (by reading; below) |
+| 61 | object program: 1 in a threadgroup's first run (by reading; below) |
 | 62 / 63 | object payload address. A mesh-only program reads `threadgroups_per_grid` here, which Apple's passthrough object writes |
 | 64 / 65 | per-primitive storage address |
 
@@ -88,14 +97,17 @@ name, 31 the maximum threads. Table 9 is the mesh table:
 | 13 | output list | | |
 | 22 | the mesh threadgroup size (`maxTotalThreadsPerMeshThreadgroup`) | | |
 | 23 | 1 when the program reads `threadgroups_per_grid` from the payload | | |
-| 14, 15, 16, 17 | `[[point_size]]`, `[[clip_distance]]`, `[[viewport_array_index]]`, `[[render_target_array_index]]` (24 with the last two) | | |
+| 14 | 1 with `[[point_size]]`: one more output word, behind the user words | | |
+| 15 | the number of `[[clip_distance]]` values: as many output words, the last ones | | |
+| 16, 17 | `[[viewport_array_index]]`, `[[render_target_array_index]]` (24 with the last two): no imported program has them, see below | | |
 | 18, 24 | 1, 1 with `[[primitive_culled]]` | | |
 | 25, 28 | 1, 16 | | |
 
 Apple's linker leaves out every output the fragment function does not read. A mesh whose fragment function reads none
-of them, whatever its source declares, ends at the four words of the position: field 4 is 4 and field 8 is absent
-unless records stay. The importer takes 4 to 128 words, up to 256 vertices and 256 primitives, which are the M5 mesh
-state's own limits (`agx_vdm_m5_mesh_set_output_limits()`); Metal allows 512 primitives.
+of them, whatever its source declares, ends at the four words of the position, and the point size, layer/viewport word and clip distances if it writes any:
+field 8 is absent unless records stay. The importer takes 4 to 128 words, up to 256 vertices and 512 primitives, which are Metal's
+limits. The mesh state holds the last primitive's number in nine bits (`agx_vdm_m5_mesh_set_output_limits()`). A driver that does not
+take `MP512` stops at 256 primitives.
 
 Output list entries have a name (4), an offset in halfs (2) and a mode (3): 0 smooth, 1 flat, 2 linear,
 3 per-primitive record field. A record field is read from memory by the fragment program; it takes no
@@ -123,6 +135,22 @@ after Apple's (`agx3_patch.grid_patch`), and the barrier into NOPs. Every rewrit
 branch moves. The driver fills the halves with the address of the draw's grid (load binding 239,
 `ISIM_LOAD_MESH_GRID`): the uploaded counts, or an indirect draw's arguments. The grid is the API grid,
 since only grids the driver publishes as one launch are imported.
+
+**Layers and viewports.** Metal gives them to a primitive, and Apple's program hands them to the hardware in the same word per
+primitive as the cull mask (field 24), whose state no driver here knows. The rasterizer also takes them from a word of each vertex,
+behind the point size and before the clip distances: the layer in the low half, the viewport in the high half. Vertex functions and
+Aurora's own mesh shaders use that one. The worker therefore rewrites the function's AIR before Apple compiles it (`meshlayer.py`):
+the word becomes one more `[[clip_distance]]` ahead of the function's own, which Apple stores unchanged as the first of the last
+words, and flag 4 of the link blob says what it is. Where every primitive of a threadgroup provably has the same layer and viewport
+(one expression of constants, the threadgroup's position, the payload and memory that the function does not write), all its vertices get that word. Else
+each primitive gets vertices of its own, copies with its word, since a vertex shared by primitives of two layers can carry only one:
+corners × max primitives vertices, of the 256 a threadgroup can have. A fragment function that reads the index finds it in the
+primitive's record as before.
+
+In a pass of one layer a layer past it would reach the hardware, and what that does then is not measured, nor what Metal draws. Apple's
+vertex programs drop their layer there by driver constant 108; its mesh programs read no such constant on any of the four chips. So such a pass draws
+through a second program, made at its first draw, whose word has the viewport alone (`layered 0` in the request, `conn/mesh.rs`):
+nothing leaves the pass's one layer. That is this implementation's choice, not a measured rule of Metal's.
 
 **`[[primitive_culled]]`.** Fields 18 and 24 are 1. The mesh object (field 6) holds a cull mask, one
 word per primitive in 16-byte rows (+48 in `modern_mesh_primitive_cull`), so it is 16 bytes larger than
@@ -155,11 +183,10 @@ with the reason the rewrite does not apply).
 
 On the earlier three targets, against the gen9-2 kit drivers' accept records, the
 three mesh-only suite3d cull cases import with `VK_SUCCESS` on all three chips through importcheck, and every
-other `modern_mesh_` and `modern_object_` reply is unchanged byte for byte (`modern_object_cull` stays
-refused as an object function); no hardware row has run them yet.
+other `modern_mesh_` and `modern_object_` reply is unchanged byte for byte; no hardware row has run them yet.
 
 **Object functions.** The object program's `_agc.object.write_childcount` uses the `uvsw` encoding of
-Borealis' `agx3_gen1_mesh_object_childcount`. Object LD table 8 is {0: 8, 1: 8, 2: payload bytes,
+Borealis' `agx3_gen1_mesh_object_childcount`. Object LD table 8 is {0 and 1: tables, 2: payload bytes,
 3: the payload's alignment, 4: object threads}. Field 2 is absent without a payload, and is
 `payloadMemoryLength` where the pipeline sets one. Field 3 is 16 for a payload with a `float4`, 4 for one of
 `uint`s, 1 for `uchar`s or none. Field 4 is `maxTotalThreadsPerObjectThreadgroup`, absent where the pipeline
@@ -172,39 +199,71 @@ payload-exit barrier, and `write_childcount` publishes the grid from lanes 0, 1 
 not depend on `maxTotalThreadsPerObjectThreadgroup`, and Apple's driver launches a threadgroup of one or two threads
 at that size, so its y or z count comes from no lane. We launch it the same way, for a driver that takes `OT1`; what
 the hardware takes for such a count is for the cases `mesh_object_*_1` and `_2` to show, which write y and z into the
-pixels. Fields 0 and 1 are 8 in every capture; the importer requires that. The object's metadata is compute-class,
+pixels. The tables at 0 and 1 are empty in every capture, and the importer requires that. Read as numbers they
+are 8 in most, but those are offsets, which move with the file: 12 for a function that reads a texel. The object's metadata is compute-class,
 its constant program is the vertex scoreboard-wait form, and it uses 16 bytes of scratch for the `bl` to
 `write_childcount`.
 
 On M5 (G17S) the object program runs as the driver's native task stage, the same launch Borealis' own
 task shaders use (`agx_nir_lower_m5_task()`): payload slot of 16 + payload bytes
 (`agx_vdm_m5_mesh_set_task_payload()`), the kernel's task mesh storage (`hk_m5_task_record()`), object
-threads = the draw's `threadsPerObjectThreadgroup`. Gen1 chips run Borealis' own task stages in software
-(a compute kernel and a NIR rewrite of the mesh), which an Apple binary cannot join. The object and mesh
-programs are the same on G15S, G16G and G17P as on G17S (the G16G and G17P object programs are identical;
-LD table 8 is the same on all four): what gen1 lacked is the memory behind the payload address and the
-mesh state of an object draw. A trace on an M3 Pro (macOS 27.2, `object_payload_amplify` and the
-mesh-only `mesh_triangle`, both pixel-exact) shows both. The object kick's tiling stage adds one
-register, the TA mesh rendering buffer M5 binds for a task stage, which the kernel provides
-(`DRM_AURORA_FEAT_TASK_MESH_STORAGE` on gen1); its thread-context cap word also differs, which the
-kernel's render plan sets. The VDM mesh state differs only in the word that holds M5's task payload slot:
-1 for the object draw, whose slot (16 + 80 bytes) fits 1 KiB, and 0 for the mesh-only one. Every other
-difference follows from the mesh programs.
+threads = the draw's `threadsPerObjectThreadgroup`. The object and mesh programs Apple makes for G15S, G16G and G17P
+are the same as for G17S (the G16G and G17P object programs are identical; LD table 8 is the same on all four), but
+the memory behind the payload address is not there: the kernel has to bind it for the render, and few do.
 
-Gen1 uses the render's hardware object stage, as M5 does: Borealis (`hk_draw_mesh_gen1_object()`) sets that
-payload slot (`agx_vdm_gen1_mesh_set_object_payload()`), names the stage
-`DRM_ASAHI_RENDER_PROGRAM_OBJECT | TASK` in the render's version-2 program list, and launches the API grid in
-object threadgroups. The driver takes `OBJ1` (`isim_recipe_accept`) and imports an object function on a kernel
-that reports task mesh storage with version-2 program lists (`hk_gen1_object_stage()`); on any other kernel it
-refuses the import by name. The kernel reports it only on chips and firmware where it can bind the storage: today
-that is G17P on the macOS 27.2 firmware. The worker sends gen1 objects only to a
-driver with `OBJ1` (`mesh.check_object()`) and with a slot of at most 1 KiB (`mesh.object_slot()`), the one slot
-size measured. The published driver leaves this stage out, and does not say `OBJ1` on gen1, until object
-draws have been measured on G16G and G17P too: there an object function is refused by name when its pipeline is made.
-The gen1 draw refuses a grid, draw count or predicate in GPU memory, since the hardware would launch Apple's object
-for a draw that does not execute. The object's threadgroup memory is GPU_METADATA field 28: 16 bytes in the
-suite's objects, whose functions declare none, holding the grid `write_childcount` publishes, with no
-table field past it.
+On an M5 that stage can run an object threadgroup more than once. Borealis' own task shaders ran twice each on an M5 Max and an M5 Pro
+(aurora-silicon/mesa #3742, #1391) until #3775. Apple's object programs do better: on an M5 Pro (23 December 2026, the family `invocations`,
+three rounds) every object threadgroup of an ordinary draw ran once, also one that stores. In a draw of 1024 object threadgroups and 4.2 million
+vertices 6 of the 6144 threads stored twice, in each round: as many as one threadgroup has. What made it run again is not known; the GPU may
+have ended the geometry early for want of memory. A payload and a grid that are written twice are the same, but a counter or a list is not.
+So the worker refuses an object function of this stage that stores to memory (`mesh.check_runs_once()`), through a bound buffer or a pointer
+in an argument buffer. The family `invocations` counts the runs of object, mesh and vertex functions; it is in no set, and its object cases need a worker
+without the refusal on an M5. Running Apple's object function as a kernel, as below, would lift the refusal.
+
+The likely reason, from those counts and from the object programs Apple's compiler makes: the stage starts a threadgroup that launches
+something once more, only to ask for its grid, and says so in special register 60. Apple's programs publish the grid then and do
+nothing else. Borealis' shaders don't look, so they did everything twice, but for one that launched nothing, which ran once. Register 61
+tells a threadgroup's first run from a full repeat. A program that tests it leaves its stores out of the repeat, and an equally large
+draw with such a function counted right (`invocations_zz_object_large`). The one that stored twice (`invocations_zz_store_large`) has no
+such test. Of eight variants of its function, only the one whose payload and grid came from no buffer got the test, as did the
+other functions of the family that read none and launch something. We expect most functions that store to read one, so refusing only
+the programs without the test would spare few.
+
+**Object functions on G15S, G16G and G17P** run as compute kernels ahead of the render instead, the way Borealis runs its
+own task shaders there (`hk_draw_mesh_sw_task()`), on any kernel. Its task kernel writes each object threadgroup's mesh grid
+and payload to an entry of a task record (`struct libagx_task_record`), and an object program of the driver's own launches the
+mesh threadgroups of all entries. Apple's object program cannot be that kernel, since it hands its grid to the hardware, so
+the worker changes both functions before Apple compiles them (`meshobject.py`, whose docstring shows the result in Metal terms):
+
+- The object function becomes a kernel. Its payload is the entry, in device memory; `set_threadgroups_per_grid()` stores into
+  threadgroup memory; at its end thread 0 writes the grid into the entry and raises the record's largest child count. A barrier
+  on object data becomes one on device memory. The record's address takes the highest buffer index the function leaves free.
+  Everything else is what it would be for a kernel: any size of threadgroup, threadgroup memory, a constant program.
+- The mesh function reads the record's address and the number of the launch where it would read `threadgroups_per_grid` (the grid
+  patch). It finds its object threadgroup and its place in that one's grid from `threadgroup_position_in_grid` and the shape of the
+  launches: all in one grid of (most children, object threadgroups, 1), or rows of at most 32,768 children, up to ten launches of
+  524,287 threadgroups. Places past a grid set no primitives. Its payload is the entry, in constant memory.
+
+A driver that runs such a pair says `OBS` in its accept record, which stands for that shape and the record's layout as well;
+`hk_shader.c` asserts both next to where they are defined. The worker refuses an object function on these chips for any other driver
+(`mesh.check_object()`). What is different from Metal, or refused:
+
+| Object functions on G15S, G16G and G17P | |
+|---|---|
+| Direct object grids | up to 65,535 threadgroups along an axis and 4,194,304 in all; a larger one is refused at the draw (`NativeMeshGrid`). So is one whose entries (16 bytes and the payload for each threadgroup) take more than 1 GiB: 65,472 threadgroups with a payload of 16 KiB fit |
+| Indirect object grids | the same limits along an axis and in all; a larger one draws nothing. The entries come from the geometry heap, of which they take up to three quarters, all indirect object draws of a pass together. The heap has 128 MiB at first. A draw that finds no room draws nothing, and command buffers recorded after the driver recycles that one get a heap large enough for it, up to 1/32 of the memory (a power of two, 128 MiB to 2 GiB). The driver logs both, a draw past the largest heap once. The app gets no error, and no other draw is lost |
+| Mesh grids an object asks for | as Metal: none past 65,535 along an axis or 1,048,575 in all |
+| Mesh threadgroups of one draw | what counts is the number of object threadgroups times the largest count any one of them asks for: up to about 5.2 million. A draw is ten launches of up to 524,287 mesh threadgroups, and each object threadgroup takes as many places as the largest one needs. Past that the last object threadgroups draw nothing, and the driver logs it once. So 5,300 object threadgroups of which one asks for 1,000 are too many, however few the others ask for: a launch holds 524 of them, and the last 60 draw nothing |
+| Bound textures and samplers | refused by name when the pipeline is compiled, as on G17S. Those of argument buffers work: the kernel reads the Metal heaps of the draw's descriptor set |
+| Texture writes, also through an argument buffer | refused by name when the pipeline is compiled |
+| Arguments no kernel has, such as `amplification_id`; all 31 buffers taken | refused by name when the pipeline is compiled |
+| `drawMeshThreads` with a grid that is not whole object threadgroups | refused at the draw (`NativeMeshGrid`), as on G17S |
+
+The way was tried on an M4 and an A18 Pro first with the two functions written out in Metal (family `mesh_by_hand`): both drew all
+12 cases right, among them 500 object threadgroups with 512,000 places and 60,000 with 480,000. The rewritten functions have run
+on an M3 Pro and an A18 Pro, not yet on an M4; their cases are `mesh_object_*` and `modern_*object*`. The software renderer draws 25 of them right with those
+functions, a task record and launches of the driver's shape (`suite/soft_objects.py`); `mesh_object_no_room` is not among them, as it
+fills the driver's geometry heap.
 
 **Object request and reply.** The request's descriptor adds `obj: <name>` and
 `object threads <T> payload <P> grid <G>` (0: unset) after `frag:`, the state an object-constants line,
@@ -218,7 +277,9 @@ Only a draw's encoder knows the lengths of an object function's `[[threadgroup(n
 (driver constant 43). The recipe loads zeros there, and behind the section stand each argument's `n`, the distance
 from the section's end back to those bytes, their count, and `OBJM` (`mesh.object_memory()`). The runtime cuts that
 off and makes the stage for the draw's lengths: the arguments follow the function's own memory, and their sum
-goes into the section's threadgroup bytes (`render/agx/mesh.rs` `object_memory()`). It rounds the lengths up in
+goes into the section's threadgroup bytes (`render/agx/mesh.rs` `object_memory()`). On gen1 the section
+holds the kernel's `ISC1` recipe behind `OBS1` and its u32 bytes in the place of the ISR1 one, then a byte for each of its buffers (its
+vertex binding, or 255 for the task record) and the offsets of those arguments, and the first of the five words is the entry's size. It rounds the lengths up in
 steps of a quarter at most, and mtlvk draws again with a state that holds enough, so a length that changes
 from draw to draw does not make a stage each time.
 `isim_import_object_mesh()` returns the task, mesh and fragment stages, and
@@ -240,7 +301,9 @@ CORE. Mesa's `hk_isim_mesh.h`
   `mesh_primitive_page` when the program has records. The draw-time `threadsPerMeshThreadgroup` is baked
   into the driver's mesh state, so mtlvk keeps one imported state per size.
 - **The fragment stage** comes from the dynamic fragment import, with the version-2 coefficient bindings
-  (`hk_isim_mesh_link.h`).
+  (`hk_isim_mesh_link.h`). It may write no colour (form `MZ`), and a pipeline without a fragment function has
+  none: Apple compiles its mesh function alone, to the position's four words and any point size, layer/viewport word and clip distances, the request has no `frag:` line and
+  an empty fourth record, and the draws use the driver's empty fragment, as those of a vertex function alone.
 
 Mesh-only pipelines launch through the driver's own predicated (gen1) or passthrough (M5) object. That
 object publishes the API grid unchanged when it fits one launch, so `threadgroup_position_in_grid` is
@@ -261,39 +324,63 @@ dense tables: pointer slots 49 (textures) and 53 (samplers), with the read and s
 fields 9, 10 and 13. The sampler table holds the constexpr samplers (LD vector 4) after the bound ones,
 so a function with only constexpr samplers reads slot 53 with an empty sampler mask. Borealis builds the tables for the pipeline's first stage from the resource IDs the
 draw publishes (`isim_stage_tables()`), and the runtime publishes the mesh table's IDs in the vertex
-stage's place. Texture writes, image-heap constants (`is_null_texture`) and heap mode stay refused.
+stage's place. Texture writes stay refused.
+
+A mesh function that takes a texture or a sampler from an argument buffer is in heap mode, as a vertex function is
+(`bindings.py`): it reads the texture heap (slot 47) and the sampler heap (52) with the handles in the buffer. Its bound
+textures and samplers are then heap indices in the driver block behind the mesh object's address, and so is what
+`is_null_texture` compares; the recipe loads them with sources 240 and 254, and record ARGUMENTS names the heaps. An
+object function reads the same heaps for an argument buffer's textures and samplers (`object_section()`, and as a kernel on G15S,
+G16G and G17P `check_kernel()`); its bound ones stay refused. The loads of handles that do not depend on the thread are in the constant program, so on G17S most of these functions
+need a driver that takes `MC5`. The cases are `mesh_arguments_*` and `mesh_object_arguments` (right on an M5 Pro).
+
+On G17S an object function that reads the size of its grid takes two addresses from the driver, in the first two pointers of its
+table (slots 35 and 36): of the grid in object threadgroups and of the threads of one. Its constant program multiplies them, and the
+main program divides by the size of its threadgroup for `threadgroups_per_grid`. The recipe loads both with source 239, the
+second at offset 8 (`mesh.object_grid()`), so such a function needs a driver that takes `OGS`, and `MC5` for the constant program. The
+kernels of the other chips have both from their dispatch. The case is `mesh_object_places`.
 
 | Imported exactly | Refused, with the reason named |
 |---|---|
-| `drawMeshThreadgroups` | object functions on G15S, G16G and G17P where the kernel reports no task mesh storage |
+| `drawMeshThreadgroups` | object functions on G15S, G16G and G17P for a driver that does not take `OBS`; on G17S where the kernel binds no task mesh storage |
 | `drawMeshThreadgroupsWithIndirectBuffer`; any grid on G17S, one launch on G15S, G16G and G17P | direct grids past one launch on G15S, G16G and G17P (`NativeMeshGrid`) |
-| | `drawMeshThreadgroupsWithIndirectBuffer` with an object function (`IndirectObjectGrid`): the driver predicates the task launch with a flag Apple's object never reads |
-| object functions on G17S, with a payload of any alignment up to 16 bytes and any size, or none, as the native task stage; threadgroups of 1 or 2 threads for a driver that takes `OT1` (hardware rows pending) | a ragged `drawMeshThreads` grid with an object |
+| `drawMeshThreadgroupsWithIndirectBuffer` with an object function on G15S, G16G and G17P (right on an M3 Pro and an A18 Pro, not yet run on an M4) | the same on G17S (`IndirectObjectGrid`): the driver predicates the task launch with a flag Apple's object never reads |
+| object functions on G15S, G16G and G17P, as kernels (above; right on an M3 Pro and an A18 Pro, not yet run on an M4) | what the table above refuses |
+| object functions on G17S, with a payload of any alignment up to 16 bytes and any size, or none, as the native task stage; threadgroups of 1 or 2 threads for a driver that takes `OT1` (right on an M5 Pro) | a ragged `drawMeshThreads` grid with an object |
 | `threadgroups_per_grid` in the mesh function of an object pipeline | |
-| vertices of a position alone; every colour attachment a render pipeline takes | more than 256 primitives; an explicit imageblock in the fragment function; a pipeline without a fragment function, or without rasterization |
-| triangle and line meshes | point meshes. The driver draws no point without a `[[point_size]]` output, and Metal leaves a point's size undefined without one |
-| | `[[point_size]]`, `[[clip_distance]]`, `[[viewport_array_index]]`, `[[render_target_array_index]]` |
-| `[[primitive_culled]]` triangle meshes on G15S, G16G, G17P and G17S, as degenerate triangles through the AIR rewrite (`meshcull.py`; hardware rows pending) | hardware cull masks, point and line meshes and functions the rewrite does not cover |
+| `threadgroups_per_grid` and `threads_per_grid` in the object function; on G17S for a driver that takes `OGS` (right on an M3 Pro, an M5 Pro and an A18 Pro) | |
+| vertices of a position alone; every colour attachment a render pipeline takes; more than 256 primitives, up to 512, for a driver that takes `MP512` (right on an M3 Pro, an M5 Pro and an A18 Pro) | an explicit imageblock in the fragment function; a pipeline without rasterization, whose one result would be the mesh function's own stores to memory |
+| a pipeline that writes no colour, as a shadow map's, for a driver that takes `MZ`: without a fragment function, or with one that writes a depth, discards, stores to memory or does nothing (right on an M3 Pro, an M5 Pro and an A18 Pro) | |
+| triangle and line meshes; point meshes with `[[point_size]]`, and `[[point_coord]]` behind them, for a driver that takes `MPS` (right on an M3 Pro, an M5 Pro and an A18 Pro) | point meshes without `[[point_size]]`. The driver draws no point without it, and Metal leaves such a point's size undefined |
+| one to eight `[[clip_distance]]` values, for a driver that takes `MCD` (right on an M3 Pro, an M5 Pro and an A18 Pro) | |
+| `[[render_target_array_index]]` and `[[viewport_array_index]]` for a driver that takes `MLV`, through the AIR rewrite (`meshlayer.py`; right on an M3 Pro, an M5 Pro and an A18 Pro) | either one beside eight clip distances; either one where the primitives of a threadgroup may differ in it and corners × max primitives is more than 256, or an output's number is not constant |
+| `[[primitive_culled]]` triangle meshes on G15S, G16G, G17P and G17S, as degenerate triangles through the AIR rewrite (`meshcull.py`; right on an M3 Pro, an M5 Pro and an A18 Pro) | hardware cull masks, point and line meshes and functions the rewrite does not cover |
 | `drawMeshThreads` (whole threadgroups, Metal's measured rule) | |
 | `threadgroups_per_grid` (field 23) without an object function, through the grid patch | |
 | per-vertex smooth, flat and linear outputs | |
-| per-primitive outputs | texture writes, `is_null_texture` and heap mode in the mesh function |
-| `threadgroup` arrays | textures and samplers in the object function |
-| sampled and read textures, bound and constexpr samplers in the mesh function | a mesh function with a kept constant program on G17S |
-| buffers through `setMeshBuffer` | a `device` buffer that the mesh function writes, and one it only reads if the fragment function reads per-primitive data: the compiler marks it as writable then |
-| | outputs not partitioned smooth/flat/linear |
+| per-primitive outputs | texture writes in the mesh function |
+| `threadgroup` arrays | textures and samplers bound to the object function |
+| textures and samplers of argument buffers in the mesh and the object function | |
+| sampled and read textures, `is_null_texture`, bound and constexpr samplers in the mesh function | |
+| mesh and object functions that compute with their constants (`MCP`, `MC5`) | such an object function on G15S, G16G and G17P |
+| mesh functions that store to device buffers (`VW`); object functions that do, on G15S, G16G and G17P, as kernels | object functions that do, on G17S: its object stage can run a threadgroup twice (above) |
+| buffers through `setMeshBuffer` | outputs not partitioned smooth/flat/linear |
 
-**G17S mesh textures.** For all three mesh texture variants the constant program
+**G17S mesh textures.** For the three `modern_mesh_texture*` variants the constant program
 is `430007024220a002 0e000000` followed by 26 two-byte NOPs. The AGX3C decoder
 gives a 16-bit register copy from half 0 to half 0 and END. Its operand fields
-match the vertex and fragment identity copies. Only fields 41 and 42 differ,
-both set in this form. There is no uniform write or live input. The worker
+match the vertex and fragment identity copies. Only fields 41 and 42 differ: the waits
+on slot 1 and slot 2, both set in this form. Apple's compiler sets the first for a stage whose
+first access to a texture comes from its main program, the second for a buffer's; where a mesh function
+reads its payload first, that takes the buffer's place and the second stays clear. Nothing before
+the copy signals either slot, so it waits for the loader alone. There is no uniform write or live input. The worker
 recognizes the entire padded prefix for mesh stages only. It preserves the
 relocated body, the texture and sampler tables and the main program's uniforms.
 A live constant input with no preamble is still rejected in `recipes.stage`.
-Any remaining constant program still requires a loader that can run it, so
-`check_constant_program` and the driver refuse it on G17S. Hardware validation
-of these three sampling cases is pending.
+Any remaining constant program needs a driver that takes `MC5`, and runs as Apple wrote it. That
+includes the copy which waits on slot 1 alone: a mesh function that reads a payload and a texture, or a texture
+and no buffer before it (`mesh_payload_*`, `mesh_texture_*`), as in vertex functions, whose copies with
+that wait have always run. Hardware rows of these are pending.
 
 ## Tessellation
 

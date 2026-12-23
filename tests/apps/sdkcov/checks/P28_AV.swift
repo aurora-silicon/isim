@@ -1,5 +1,5 @@
 // SDK coverage, round 30 wave 2 (P28): public API of the SDK still not referenced by any check after P27
-// (~/scratch/r30/apisurf.py), area: AV. Each check asserts what Apple's simulator answers (ref-mac.sh --only); ids
+// (apisurf.py), area: AV. Each check asserts what Apple's simulator answers (ref-mac.sh --only); ids
 // start with "p28av-".
 // AVFoundation: HLS from a loopback server (two variants, WebVTT subtitles, a date range): variants and qualifiers,
 // media selections, metric events, access / error logs, the integrated timeline, video output; asset download

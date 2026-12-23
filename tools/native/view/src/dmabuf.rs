@@ -26,6 +26,8 @@ pub const OP_HELLO: u32 = 3;
 /// Viewer to simfb: surface `sid` is free as of FRAME seq `f0`. The compositor released its wl_buffer, the viewer
 /// skipped that FRAME without attaching it, or the viewer destroyed the buffer.
 pub const OP_RELEASE: u32 = 4;
+/// Viewer to simfb: a FRAME was shown, see [`shown`].
+pub const OP_SHOWN: u32 = 5;
 pub const HELLO_RELEASES: u64 = 1;
 /// Bytes simfb has not read yet past which the viewer gives up on the connection.
 const MAX_UNSENT: usize = 256 * MSG_LEN;
@@ -36,6 +38,16 @@ pub fn encode(op: u32, sid: u32, f0: u64) -> [u8; MSG_LEN] {
     b[0..4].copy_from_slice(&op.to_le_bytes());
     b[4..8].copy_from_slice(&sid.to_le_bytes());
     b[8..16].copy_from_slice(&f0.to_le_bytes());
+    b
+}
+
+/// The display showed FRAME `seq` of surface `sid`: the time from the FRAME to that refresh and to the viewer's commit,
+/// and the display's refresh period, all in ns. simfb keeps the frames after it clear of the compositor's deadline.
+pub fn shown(sid: u32, seq: u64, shown: u64, commit: u32, refresh: u32) -> [u8; MSG_LEN] {
+    let mut b = encode(OP_SHOWN, sid, seq);
+    b[16..24].copy_from_slice(&shown.to_le_bytes());
+    b[24..28].copy_from_slice(&commit.to_le_bytes());
+    b[28..32].copy_from_slice(&refresh.to_le_bytes());
     b
 }
 
@@ -219,12 +231,16 @@ impl Client {
         Ok(Client { fd, buf: [0u8; MSG_LEN], have: 0, pending_fd: None, unsent: Vec::new() })
     }
 
-    /// Sends a message to simfb, after any the socket did not take yet.
     pub fn send(&mut self, op: u32, sid: u32, f0: u64) -> io::Result<()> {
+        self.send_msg(&encode(op, sid, f0))
+    }
+
+    /// Sends a message to simfb, after any the socket did not take yet.
+    pub fn send_msg(&mut self, msg: &[u8; MSG_LEN]) -> io::Result<()> {
         if self.unsent.len() >= MAX_UNSENT {
             return Err(io::Error::other("simfb stopped reading the dma-buf socket"));
         }
-        self.unsent.extend_from_slice(&encode(op, sid, f0));
+        self.unsent.extend_from_slice(msg);
         self.flush()
     }
 
@@ -370,6 +386,12 @@ mod tests {
         assert_eq!(b[8..16], 0x0102_0304_0506_0708u64.to_le_bytes());
         assert!(b[16..].iter().all(|&x| x == 0));
         assert_eq!(encode(OP_HELLO, 0, HELLO_RELEASES)[0..16], [3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        let b = shown(0x1234, 7, 0x0102_0304_0506_0708, 0x1112_1314, 8_333_333);
+        assert_eq!(b[..16], encode(OP_SHOWN, 0x1234, 7)[..16]);
+        assert_eq!(b[16..24], 0x0102_0304_0506_0708u64.to_le_bytes());
+        assert_eq!(b[24..28], 0x1112_1314u32.to_le_bytes());
+        assert_eq!(b[28..32], 8_333_333u32.to_le_bytes());
+        assert!(b[32..].iter().all(|&x| x == 0));
     }
 
     #[test]

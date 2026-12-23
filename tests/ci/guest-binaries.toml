@@ -63,7 +63,7 @@ sources = ["host/simaudio/*.[chm]"]
 name = "simfb"
 build = "build/mac-build-arm64-shims.sh simfb (each X86SIM_PLATFORM)"
 binaries = ["host/simfb/arm64*/SimFramebuffer.framework/SimFramebuffer"]
-sources = ["host/simfb/*.[chm]"]
+sources = ["host/simfb/*.[chm]", "host/iosurfaced/surf_work.h"]
 
 [[group]]
 name = "simhid"
@@ -89,7 +89,8 @@ build = "build/mac-build-arm64-shims.sh metalhostd (each X86SIM_PLATFORM)"
 binaries = ["host/metalhostd/arm64*/metalhostd"]
 sources = ["host/metalhostd/metalhostd.m", "host/metalhostd/vkmtl.m", "host/metalhostd/vkmtl_*.h",
   "host/simshim/compat/simshim_meshstream.h", "host/simshim/compat/simshim_tilestream.h",
-  "host/simshim/compat/simshim_features.h", "host/simshim/compat/simshim_icbwire.h"]
+  "host/simshim/compat/simshim_features.h", "host/simshim/compat/simshim_icbwire.h",
+  "host/iosurfaced/surf_work.h"]
 
 [[group]]
 name = "{n}"

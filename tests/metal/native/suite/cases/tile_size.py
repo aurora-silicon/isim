@@ -1,6 +1,6 @@
 """The tile size of a pass that names none, with a tile dispatch in it: libsimshim's encoder answers it as tileWidth and
 tileHeight (simshim_tilestream.h `xt_tile_size`), the app hands it to dispatchThreadsPerTile:, and mtlvk begins the pass
-so (conn/tile.rs `tile_side`). Up to 32 bytes a pixel the tile is 32 x 32, above that 16 x 16, where the driver's own
+so (conn/tile.rs `tile_size`). Up to 32 bytes a pixel the tile is 32 x 32, above that 16 x 16, where the driver's own
 choice for a pass without a tile dispatch is larger.
 
 Each case draws a rectangle into every colour, runs a tile function that rewrites every pixel from the drawn value, its
@@ -77,5 +77,8 @@ CASES = [
                  imageblock_sample_length=40),
     lambda: case("sample_length_below", "three RGBA32Float colours and an imageblockSampleLength of 4, less than they "
                  "hold: 16 x 16", ["RGBA32Float"] * 3, 16, imageblock_sample_length=4),
+    lambda: case("sample_length_wide", "one RGBA32Float colour and an imageblockSampleLength of 40: 16 x 16", ["RGBA32Float"], 16,
+                 imageblock_sample_length=40),
+    lambda: case("named_wide", "one RGBA32Float colour in a pass that names 16 x 16", ["RGBA32Float"], 16, tile_size=(16, 16)),
     lambda: case("named", "one RGBA16Float colour in a pass that names 16 x 16", ["RGBA16Float"], 16, tile_size=(16, 16)),
 ]

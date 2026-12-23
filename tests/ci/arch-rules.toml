@@ -93,6 +93,8 @@ allow = [
   "tests/dev/devrig.py",               # docstring: why it is not in /tmp
   "tests/xctest-parity/parity.py",     # a prefix test on paths
   "tools/native/x86loop/x86loop.sh",   # names the machine-wide lock of build/mac-build-arm64-shims.sh, to take it for older trees
+  "tools/native/build.sh",             # Darling's own folder of links to sockets, /tmp/.x86sim-afu: a stop removes the phone's
+  "tools/native/test_shutdown.py",     # tests that; its /tmp is a mktemp folder, mounted there in a namespace of its own
   # debt: small, short-lived, or a CI runner's
   "build/release/deps-ubuntu.sh",      # llvm.sh on a CI runner / container
   "tests/apps/sdkcov/build.sh",        # generated sources (mktemp -d /tmp/...); should take $TMPDIR

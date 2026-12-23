@@ -21,6 +21,8 @@
 // * setVertexAmplificationCount:viewMappings:. metalhostd's encoder is never called: a draw for 2 views drew one, and one
 //   for 3 was not refused.
 // * A sampler descriptor's lodBias and reductionMode (iOS 26): metalhostd's descriptor has neither.
+// * Which render encoders are one parallel render encoder's. metalhostd gets each as an encoder of its own, and two that
+//   counted visibility at one offset overwrote each other's result, where Metal adds them up.
 // Once metalhostd answers the handshake below, they go in calls the stream does hold:
 // * a concurrent compute encoder's first command is memoryBarrierWithScope: of VKMTL_CARRY_SCOPE_TAG |
 //   MTLDispatchTypeConcurrent (the stream holds a scope's low 16 bits; Metal's scopes are bits 0-2), which metalhostd
@@ -42,6 +44,12 @@
 //   one VKMTL_CARRY_FENCE_AMPMAP for each view mapping.
 // * a sampler's lodBias and reductionMode are in a slot of the handshake's buffer, which its descriptor's lodMaxClamp names
 //   (VKMTL_CARRY_SAMPLER_TAG).
+// * the second render encoder of a parallel one, and each later one, begins with an update of the carrier fence with
+//   stages VKMTL_CARRY_FENCE_PARALLEL.
+// * Why a command buffer failed. The app's NSError was made of a domain and a code that is always Internal or Timeout:
+//   no reason, and none of its encoders was ever said to be at fault.
+// * metalhostd writes Metal's own code, the encoder and the reason into the handshake's buffer before the command buffer
+//   completes, and the error is made of them here ("Failures" below).
 // A metalhostd that does not answer gets none: compute encoders stay serial, a stride bind binds without its stride
 // and says why here (mtlvk refuses by name a draw that fetches a dynamic layout through a plain bind), a queue
 // barrier is refused by name, and a render memory barrier, a vertex amplification count or a
@@ -68,7 +76,7 @@
 
 enum { CARRY_VERSION = 1, CARRY_DISPATCH_TYPE = 1, CARRY_STRIDE = 2, CARRY_QUEUE_BARRIER = 4, CARRY_RENDER_BARRIER = 8,
        CARRY_WORKING_SET = 16, CARRY_AMPLIFY = 32, CARRY_SAMPLER = 64, CARRY_OFFERS = 128,
-       CARRY_MAX_BUFFER = 256 };
+       CARRY_MAX_BUFFER = 256, CARRY_PARALLEL = 512, CARRY_FAILURES = 1024 };
 static const char k_carry_magic[16] = "x86Sim carry\0\0\0\1";            // VKMTL_CARRY_MAGIC
 typedef struct {
 	char magic[16];      // VKMTL_CARRY_MAGIC (client)
@@ -87,7 +95,7 @@ enum { kCarryStrideShift = 40 };                             // VKMTL_CARRY_STRI
 static const uint64_t kCarryStrideMax = 0x7fffffull;         // VKMTL_CARRY_STRIDE_MAX
 static const uint64_t kCarryOffsetMax = (1ull << 40) - 1;    // VKMTL_CARRY_OFFSET_MAX
 static const NSUInteger kCarryScopeTag = 0xc000;             // VKMTL_CARRY_SCOPE_TAG
-static const NSUInteger kCarryBufferLength = 4096;           // VKMTL_CARRY_BUFFER_LENGTH
+static const NSUInteger kCarryBufferLength = 8192;           // VKMTL_CARRY_BUFFER_LENGTH
 static const NSUInteger kQbarTag = 0xa000;                   // VKMTL_CARRY_QBAR_TAG
 static const NSUInteger kQbarBefore = 0x1000;                // VKMTL_CARRY_QBAR_BEFORE
 static const NSUInteger kQbarFillAt = 64;                    // VKMTL_CARRY_QBAR_FILL_AT
@@ -96,11 +104,21 @@ static const NSUInteger kFenceQbar = 0xa5b00000;             // VKMTL_CARRY_FENC
 static const NSUInteger kFenceRbar = 0xa5c00000;             // VKMTL_CARRY_FENCE_RBAR
 static const NSUInteger kFenceAmplify = 0xa5d00000;          // VKMTL_CARRY_FENCE_AMPLIFY
 static const NSUInteger kFenceAmpmap = 0xa5e00000;           // VKMTL_CARRY_FENCE_AMPMAP
+static const NSUInteger kFenceParallel = 0xa5f00000;         // VKMTL_CARRY_FENCE_PARALLEL
 static const uint32_t kSamplerTag = 0x7e000000;              // VKMTL_CARRY_SAMPLER_TAG
 static const uint32_t kSamplerMask = 0xff800000;             // VKMTL_CARRY_SAMPLER_MASK
 static const NSUInteger kSamplerAt = 2560;                   // VKMTL_CARRY_SAMPLER_AT
 enum { kSamplers = 96 };                                     // VKMTL_CARRY_SAMPLERS
 typedef struct { uint32_t filled, reductionMode; float lodBias, lodMaxClamp; } carry_sampler;  // vkmtl_carry_sampler
+static const NSUInteger kFailureAt = 4096;                   // VKMTL_CARRY_FAILURE_AT
+enum { kFailures = 8 };                                      // VKMTL_CARRY_FAILURE_SLOTS
+static const uint32_t kNoEncoder = 0xffffffff;               // VKMTL_CARRY_NO_ENCODER
+typedef struct {
+	uint64_t seq, start, end;
+	uint32_t code, encoder, encoders, pad;
+	char text[472];
+} carry_failure;  // vkmtl_carry_failure
+_Static_assert(sizeof(carry_failure) == 512, "vkmtl_carry_failure is 512 bytes");
 static const NSUInteger kStrideStatic = (NSUInteger)-1;      // MTLAttributeStrideStatic
 
 static int carry_on;
@@ -127,7 +145,7 @@ static uint32_t carry_bits;
 static uint64_t carry_working_set;
 static uint32_t carry_gpu_offers;
 static uint64_t carry_max_buffer;
-static id<MTLBuffer> carry_buf;  // the handshake's buffer, kept where queue barriers (a blit's fill names it) or samplers are carried
+static id<MTLBuffer> carry_buf;  // the handshake's buffer, kept where queue barriers (a blit's fill names it), samplers or failures are carried
 static __thread int carry_asking;  // this thread runs the handshake: what the device calls meanwhile is not carried
 
 static uint32_t carry_carried(id<MTLDevice> dev)
@@ -148,12 +166,13 @@ static uint32_t carry_carried(id<MTLDevice> dev)
 			(void)[b gpuAddress];  // metalhostd answers in the header before this returns
 			if (__atomic_load_n(&h->answered, __ATOMIC_ACQUIRE))
 				bits = h->carried & (CARRY_DISPATCH_TYPE | CARRY_STRIDE | CARRY_QUEUE_BARRIER | CARRY_RENDER_BARRIER |
-				                     CARRY_WORKING_SET | CARRY_AMPLIFY | CARRY_SAMPLER | CARRY_OFFERS | CARRY_MAX_BUFFER);
+				                     CARRY_WORKING_SET | CARRY_AMPLIFY | CARRY_SAMPLER | CARRY_OFFERS | CARRY_MAX_BUFFER |
+				                     CARRY_PARALLEL | CARRY_FAILURES);
 			if (bits & CARRY_WORKING_SET) carry_working_set = h->workingSet;
 			if (bits & CARRY_OFFERS) carry_gpu_offers = h->offers;
 			if (bits & CARRY_MAX_BUFFER) carry_max_buffer = h->maxBuffer;
 		}
-		if (bits & (CARRY_QUEUE_BARRIER | CARRY_SAMPLER)) carry_buf = b;
+		if (bits & (CARRY_QUEUE_BARRIER | CARRY_SAMPLER | CARRY_FAILURES)) carry_buf = b;
 		b = nil;
 		carry_asking = 0;
 		carry_bits = bits;
@@ -401,10 +420,28 @@ static void pe_qbar(id self, SEL _cmd, MTLStages a, MTLStages b)
 	pthread_mutex_unlock(&qbar_lock);
 }
 
+// The render encoders of a parallel one after its first say so (VKMTL_CARRY_PARALLEL). The first is noted on the
+// parallel encoder, which one thread makes encoders of.
+static void pe_goes_on(id pe, id sub)
+{
+	static char first_key;
+	if (!objc_getAssociatedObject(pe, &first_key))
+		objc_setAssociatedObject(pe, &first_key, @YES, OBJC_ASSOCIATION_RETAIN);
+	else if (carry_carried(carry_device(sub)) & CARRY_PARALLEL)
+		fence_carry(sub, kFenceParallel, "(a later one of a parallel encoder)");
+}
+
+// `enc` begins the rest of a Metal 4 pass that was suspended (simshim_mtl4.m): one pass with the encoder before it
+__attribute__((visibility("hidden"))) void shim_pass_resumes(id enc)
+{
+	if (carry_carried(carry_device(enc)) & CARRY_PARALLEL) fence_carry(enc, kFenceParallel, "(a resumed pass)");
+}
+
 static id pe_sub(id self, SEL _cmd)
 {
 	id sub = orig_pe_sub(self, _cmd);
 	MTLStages a, b;
+	if (sub) pe_goes_on(self, sub);
 	if (sub && pe_take(self, &a, &b)) [(id<MTLRenderCommandEncoder>)sub barrierAfterQueueStages:a beforeStages:b];
 	return sub;
 }
@@ -414,6 +451,7 @@ static void pe_end(id self, SEL _cmd)
 	MTLStages a, b;
 	if (pe_take(self, &a, &b)) {
 		id<MTLRenderCommandEncoder> sub = orig_pe_sub(self, @selector(renderCommandEncoder));
+		if (sub) pe_goes_on(self, sub);
 		[sub barrierAfterQueueStages:a beforeStages:b];
 		[sub endEncoding];
 	}
@@ -586,6 +624,99 @@ __attribute__((visibility("hidden"))) uint32_t shim_carry_offers(id dev)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// Failures (VKMTL_CARRY_FAILURES)
+//
+// A command buffer completes here with its GPU times in ns and an NSError of a domain and a code alone. The record with the
+// same times is this command buffer's; the error then has Metal's code, and its description says why. With errorOptions
+// EncoderExecutionStatus Metal follows the encoders itself, by blits around them, and works out each one's state: completed,
+// affected (begun, not ended) or pending. It never says which one is at fault. metalhostd does where it knows, and that one
+// is Faulted.
+
+// libsimshim links no Foundation: its classes are looked up at run time (every Metal client has it)
+#define CLS(n) ((Class)objc_getClass(#n))
+
+// Metal's names of its codes, as far as this stack gives them
+static const char* failure_name(uint32_t code)
+{
+	switch (code) {
+	case MTLCommandBufferErrorTimeout: return "Timeout";
+	case MTLCommandBufferErrorOutOfMemory: return "Insufficient Memory";
+	case MTLCommandBufferErrorInvalidResource: return "Invalid Resource";
+	default: return "Internal Error";
+	}
+}
+
+// a time as Apple's code passes it on may be cut or rounded
+static BOOL same_ns(uint64_t a, uint64_t b) { return a == b || a + 1 == b || b + 1 == a; }
+
+// the record of the command buffer that ran from `start` to `end`
+static BOOL failure_find(uint64_t start, uint64_t end, carry_failure* f)
+{
+	if (!__atomic_load_n(&carry_asked, __ATOMIC_ACQUIRE) || !(carry_bits & CARRY_FAILURES)) return NO;
+	const carry_failure* all = (const carry_failure*)((const char*)[carry_buf contents] + kFailureAt);
+	for (int i = 0; i < kFailures; i++) {
+		uint64_t seq = __atomic_load_n(&all[i].seq, __ATOMIC_ACQUIRE);
+		if (!seq) continue;
+		memcpy(f, &all[i], sizeof *f);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&all[i].seq, __ATOMIC_SEQ_CST) != seq || !same_ns(f->start, start) || !same_ns(f->end, end)) continue;
+		f->text[sizeof f->text - 1] = 0;
+		return YES;
+	}
+	return NO;
+}
+
+static NSError* failure_error(NSError* plain, const carry_failure* f)
+{
+	char text[600];
+	snprintf(text, sizeof text, "%s%s%s%s", failure_name(f->code), f->text[0] ? " (isim: " : "", f->text, f->text[0] ? ")" : "");
+	NSMutableDictionary* info = [CLS(NSMutableDictionary) dictionaryWithDictionary:[plain userInfo]];
+	NSString* s = [CLS(NSString) stringWithUTF8String:text];
+	if (s) [info setObject:s forKey:@"NSLocalizedDescription"];
+	return [CLS(NSError) errorWithDomain:[plain domain] code:(NSInteger)f->code userInfo:info];
+}
+
+static char fault_key;  // NSData: which encoder of how many is at fault
+static void (*orig_done)(id, SEL, uint64_t, uint64_t, id);
+static void cb_done(id self, SEL _cmd, uint64_t start, uint64_t end, NSError* error)
+{
+	carry_failure f;
+	if (error && failure_find(start, end, &f)) {
+		error = failure_error(error, &f) ?: error;
+		uint32_t v[2] = { f.encoder, f.encoders };
+		if (f.encoder != kNoEncoder)
+			objc_setAssociatedObject(self, &fault_key, [NSData dataWithBytes:v length:sizeof v], OBJC_ASSOCIATION_RETAIN);
+	}
+	orig_done(self, _cmd, start, end, error);
+}
+
+static Ivar infos_ivar;  // the command buffer's list of MTLCommandBufferEncoderInfo, in the encoders' order
+static void (*orig_infos)(id, SEL);
+static void cb_infos(id self, SEL _cmd)
+{
+	orig_infos(self, _cmd);
+	NSData* d = objc_getAssociatedObject(self, &fault_key);
+	NSArray* infos = d ? object_getIvar(self, infos_ivar) : nil;
+	uint32_t v[2];
+	if (!d) return;
+	memcpy(v, [d bytes], sizeof v);
+	// the two sides must count the same encoders, or the number names another one
+	if ([infos count] != v[1] || v[0] >= v[1]) {
+		carry_say("a failed command buffer: metalhostd counts %u encoders, Metal %lu: which one failed is not said", v[1], (unsigned long)[infos count]);
+		return;
+	}
+	((void (*)(id, SEL, NSInteger))objc_msgSend)([infos objectAtIndex:v[0]], @selector(setErrorState:), MTLCommandEncoderErrorStateFaulted);
+}
+
+// The records go to the clients that asked: a process that commits has, before its first command buffer can fail.
+static void (*orig_commit)(id, SEL);
+static void cb_commit(id self, SEL _cmd)
+{
+	carry_carried(carry_device(self));
+	orig_commit(self, _cmd);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 
 // `imp` for -[c sel], on c alone (a method c inherits gets an override); the IMP it had in *orig (apicov reads the
 // class and selector of each call: tests/metal/coverage/apicov.py HELPERS)
@@ -633,6 +764,15 @@ static void carry_added(const struct mach_header* mh, intptr_t slide)
 	put(rc, "memoryBarrierWithResources:count:afterStages:beforeStages:", (IMP)re_bar_res, (IMP*)&orig_rres);
 	put(rc, "setVertexAmplificationCount:viewMappings:", (IMP)re_amplify, (IMP*)&orig_amp);
 	put(cc, "barrierAfterQueueStages:beforeStages:", (IMP)ce_qbar, NULL);
+	Class cb = objc_getClass("MTLSimCommandBuffer"), info = objc_getClass("_MTLCommandBufferEncoderInfo");
+	if (cb && put(cb, "didCompleteWithStartTime:endTime:error:", (IMP)cb_done, (IMP*)&orig_done)) {
+		put(cb, "commit", (IMP)cb_commit, (IMP*)&orig_commit);
+		infos_ivar = class_getInstanceVariable(cb, "_encoderInfos");
+		if (infos_ivar && info && class_getInstanceMethod(info, @selector(setErrorState:)))
+			put(cb, "processEncoderInfos", (IMP)cb_infos, (IMP*)&orig_infos);
+		else
+			carry_say("no encoder infos to mark: which encoder of a command buffer failed is not said");
+	}
 	Class bc = objc_getClass("MTLSerializerBlitCommandEncoder"), pc = objc_getClass("MTLSerializerParallelRenderCommandEncoder");
 	if (bc) put(bc, "barrierAfterQueueStages:beforeStages:", (IMP)be_qbar, NULL);
 	// the parallel encoder has no barrierAfterQueueStages:beforeStages: of its own or inherited

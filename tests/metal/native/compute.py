@@ -108,7 +108,7 @@ from pathlib import Path
 from struct import pack, unpack_from
 
 from bindings import Table
-from extract import CHIPS, CONSTANT_PROGRAMS, check_preamble
+from extract import AGX3C, CHIPS, CONSTANT_PROGRAMS, check_preamble, isa_of
 import rtmeta
 import ftab
 from metalenum import ATTRIBUTEFORMAT, INDEXTYPE, STEPFUNCTION
@@ -150,8 +150,9 @@ CALL_FLAG, CALL_RECORD = 62, 61
 # Apple's driver slot of a kernel that encodes indirect command buffers (icb_layout.md section 2): the table of
 # per-kind object tables that `command_buffer` and `*_pipeline_state` IDs index. The recipe carries it as a free
 # Metal buffer slot (the driver takes slots 0..30 only) that the runtime binds to its own table, named by the
-# reply's third part.
-ICB_TABLE = 49  # also CALL_CONTEXT byte 40: a kernel with dynamic library calls has no ICB table
+# reply's third part. A kernel whose constant program encodes nothing itself gets the bases it needs preloaded, by a
+# uniform range from the same source: ICB_TABLE_BYTES is all the table's head holds (the runtime's bounds for it).
+ICB_TABLE, ICB_TABLE_BYTES = 49, 16  # 49 is also CALL_CONTEXT byte 40: a kernel with dynamic library calls has no ICB table
 # Tensors (tensor.py): the descriptor table's driver source, also CALL_CONTEXT byte 80, which
 # carries the table when the kernel binds tensors (zero otherwise), and the uniform range kind
 # that loads the address of the kernel's literal blob (plus 4 * the range's offset).
@@ -165,7 +166,7 @@ METADATA_FIELDS = frozenset({0, 1, 2, 3, 4, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17,
                              30, 31, 32, 33, 37, 38, 41, 42})
 LINKER_FIELDS = frozenset({2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 18, 23, 29, 30, 31, 38,
                            39, 40, 43, 44})
-# The matrix unit (16x16x16 products; of the chips in CHIPS only g17s has it: Apple's compiler emits none
+# The matrix unit (16x16x16 products; only the AGX3C targets have it: Apple's compiler emits none
 # for the others). Measured on compiled kernels with a known number of products and inputs
 # (test_compute.MATRIX_KERNELS):
 #   MATRIX_UNIT (44)     1: the kernel uses the unit.
@@ -224,11 +225,12 @@ MAX_IMAGEBLOCK_SAMPLE = 32
 # independent of the capacity of the allocation the driver selects.
 # G17S: two RIA3 intersector payloads. A 72-byte GEN1 primitive kernel
 # has the same size as a G17S static instance kernel but a different layout.
-RT_GEN1_CHIPS = ("g15s", "g16g", "g17p")
+RT_GEN1_CHIPS = tuple(chip for chip in CHIPS if chip not in AGX3C)
+RT_M5_CHIPS = tuple(sorted(AGX3C))
 RT_M5_COMPACT_BYTES = 40
 RT_M5_DRIVER_BYTES = 72
 RT_M5_QUERY_BYTES = 244
-RT_CHIPS = RT_GEN1_CHIPS + ("g17s",)
+RT_CHIPS = RT_GEN1_CHIPS + RT_M5_CHIPS
 RT_TABLE_BYTES = 168
 RT_REQUEST, RT_SCALAR = 50, 62
 RT_LOADS = {RT_REQUEST: 4, RT_SCALAR: 2}
@@ -243,7 +245,7 @@ RT_GEN1_DRIVER_BYTES = (RT_PRIMITIVE_BYTES, RT_INSTANCE_BYTES, RT_QUERY_BYTES)
 # (27: SCS driver bytes per thread; 32: profile discriminator, 35: instancing).
 # Kernels that take an intersection function table: (instancing, driver bytes, LD_MD 29, LD_MD 32) to
 # the (RIA3, RIA1) chips whose runtime has that payload (rt_layout.md, "Native wire and launch").
-RT_IFT_PROFILES = {(0, RT_M5_COMPACT_BYTES, 1, 112): (("g17s",), ()), (1, RT_M5_DRIVER_BYTES, 1, 232): (("g17s",), ()),
+RT_IFT_PROFILES = {(0, RT_M5_COMPACT_BYTES, 1, 112): (RT_M5_CHIPS, ()), (1, RT_M5_DRIVER_BYTES, 1, 232): (RT_M5_CHIPS, ()),
                    (0, RT_PRIMITIVE_BYTES, 1, 112): ((), RT_GEN1_CHIPS), (1, RT_INSTANCE_BYTES, 1, 232): ((), RT_GEN1_CHIPS)}
 # The driver token of the IFT3 record (Mesa hk_isim_compute_abi.h).
 RT_IFT_ACCEPT = "IF3"
@@ -421,7 +423,7 @@ def inspect(metadata, linker, function, calls=None, context=False, arch=None, te
                     and rt["entry_ipr_bytes"] == rt["largest_ipr_bytes"] == 20
                     and rt["request_load"] is None and not ift)
         if size == RT_M5_QUERY_BYTES and not m5_query:
-            raise ValueError("unsupported ray-tracing kernel on g17s: intersection_query "
+            raise ValueError("unsupported ray-tracing kernel on M5: intersection_query "
                              "needs the 244-byte RIA3 candidate queue layout")
         compact = not rt["ld35_instancing"] and 0 < size <= RT_COMPACT_BYTES
         m5_instance = (profile == (1, RT_M5_DRIVER_BYTES, 1, 232) and 120 not in rt["roles"]
@@ -485,8 +487,11 @@ def inspect(metadata, linker, function, calls=None, context=False, arch=None, te
             flag = start
             ranges.append((6, 0, start, count, 0, bytes(4)))
         elif kind == 5:
-            if not (source < 31 or source in (GRID_A, GRID_B, STAGE_IN)):
+            icb = source == ICB_TABLE and not calls and not context
+            if not (source < 31 or source in (GRID_A, GRID_B, STAGE_IN) or icb):
                 raise ValueError(f"unsupported uniform load source {source}")
+            if icb and offset + 2 * count > ICB_TABLE_BYTES:
+                raise ValueError("invalid indirect command buffer table range")
             if source == STAGE_IN and offset + 2 * count > STAGE_IN_BYTES:
                 raise ValueError("invalid stage-in region range")
             ranges.append((5, source, start, count, offset, b""))
@@ -652,14 +657,17 @@ def inspect(metadata, linker, function, calls=None, context=False, arch=None, te
     writable = {p[0] for p in pointers if p[2] and p[0] < 31}
     loaded = {r[1] for r in ranges if r[0] == 5 and r[1] < 31}
     icb_table = None
-    if ICB_TABLE in sources and not calls:  # with calls, 49 is CALL_CONTEXT's
+    icb_loads = any(r[0] == 5 and r[1] == ICB_TABLE for r in ranges)
+    if (ICB_TABLE in sources and not calls) or icb_loads:  # with calls, 49 is CALL_CONTEXT's
         # The kernel writes command words through the table: it has effects even with no writable buffer.
         free = sorted(set(range(31)) - {x for x in sources | loaded if x < 31})
         if not free:
             raise ValueError("no free buffer slot for the indirect command buffer table")
         icb_table = free[-1]
         pointers = [(icb_table if p[0] == ICB_TABLE else p[0], p[1], p[2]) for p in pointers]
+        ranges = [(5, icb_table, *r[2:]) if r[:2] == (5, ICB_TABLE) else r for r in ranges]
         sources = (sources - {ICB_TABLE}) | {icb_table}
+        loaded |= {icb_table} if icb_loads else set()
     # Tensor arguments (tensor.py): every one the kernel reads through the table at source 64.
     named = {int(slot): tensor.admit(name) for slot, name in (tensors or {}).items()}
     bound_tensors = {slot for slot in named if slot in sources}
@@ -758,7 +766,7 @@ def contained(chip, program, mesa):
     if mesa is None:
         raise ValueError("outlined functions need the instruction tables")
     from relocate import branches, isa
-    decoder, buckets = isa(Path(mesa), "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(Path(mesa), isa_of(chip))
     starts, moves, _ = branches(program, decoder, buckets, 0)
     if any(target not in starts for *_, target in moves):
         raise ValueError("constant program branches out of itself")
@@ -809,7 +817,7 @@ def linked(chip, directory, stage, mesa):
     code, entry, functions, patches = ftab.layout(chip, text, names, relocs, mesa, stage["linked_functions"])
     if entry > plan["main_offset_bytes"] or not plan["pre_gprs"]:
         raise ValueError("unexpected constant program")
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     decoder, buckets = isa(mesa, arch)
     operands = ftab.uniform_fields(mesa, arch)
     tps = ftab.tps_inputs(plan["live"])
@@ -852,13 +860,13 @@ def encode(chip, info, code, entry, pre_size, digest, functions=b"", *, accept=N
     elif functions and info["flags"] & FLAG_RAY_TRACING:
         raise ValueError("linked functions with ray tracing")
     # GEN1's 72-byte primitive profile cannot run a RIA3 instance program.
-    if info.get("rt_m5_instance") and chip != "g17s":
+    if info.get("rt_m5_instance") and chip not in AGX3C:
         raise ValueError(f"unsupported RIA3 instance intersector on {chip}")
     if info.get("rt_m5_query"):
-        if chip != "g17s" or info.get("rt_m5_instance") or not info["flags"] & FLAG_RAY_TRACING:
+        if chip not in AGX3C or info.get("rt_m5_instance") or not info["flags"] & FLAG_RAY_TRACING:
             raise ValueError(f"unsupported RIA3 primitive query on {chip}")
         if accept is None or not {"ISC1", "RT", "RQ3"} <= accept[0]:
-            raise ValueError("g17s intersection_query requires the 244-byte RIA3 candidate queue (RQ3)")
+            raise ValueError("M5 intersection_query requires the 244-byte RIA3 candidate queue (RQ3)")
     expected = (RT_M5_QUERY_BYTES if info.get("rt_m5_query") else
                 RT_M5_DRIVER_BYTES if info.get("rt_m5_instance") else RT_M5_COMPACT_BYTES)
     if (info["flags"] & FLAG_RAY_TRACING and chip not in RT_GEN1_CHIPS
@@ -870,10 +878,10 @@ def encode(chip, info, code, entry, pre_size, digest, functions=b"", *, accept=N
         raise ValueError(f"ray-tracing kernel refused on {chip}: triangle-leaf hit protocol "
                          f"unverified (rt_layout.md), {info['rt_driver_bytes']} SCS driver bytes per thread")
     # rt_layout.md "G15S dispatch and missed rays".
-    if (info["flags"] & FLAG_RAY_TRACING and chip == "g15s"
+    if (info["flags"] & FLAG_RAY_TRACING and chip in RT_GEN1_CHIPS and chip not in RT_HAL200_CHIPS
             and info["rt_driver_bytes"] == RT_INSTANCE_BYTES
             and (accept is None or "RI92" not in accept[0])):
-        raise ValueError("ray-tracing kernel refused on g15s: driver lacks corrected static "
+        raise ValueError(f"ray-tracing kernel refused on {chip}: driver lacks corrected static "
                          "instance traversal (RI92, rt_layout.md)")
     counts = [len(info[k]) for k in ("buffers", "textures", "samplers", "words", "live",
                                      "pointers", "ranges", "constants", "threadgroups")]
@@ -1067,7 +1075,7 @@ def check_m5_query_trace(code, mesa):
     """Static primitive query with P15 at 832 and ten P16 records per lane."""
     from relocate import instructions, isa
     if mesa is None:
-        raise ValueError("g17s intersection_query requires the instruction tables")
+        raise ValueError("M5 intersection_query requires the instruction tables")
     ops = list(instructions(code, *isa(Path(mesa), "agx3c")))
     control = set()
     fields = set()
@@ -1076,7 +1084,7 @@ def check_m5_query_trace(code, mesa):
     for _, _, op, _, f in ops:
         if op == "intersect_ray":
             if f[85] != 1 or f[63] != 92 or f[70] != 2:
-                raise ValueError("unsupported g17s intersection_query request")
+                raise ValueError("unsupported M5 intersection_query request")
             traces += 1
         elif op in ("ldscs", "stscs") and f[71] == 832 and f[70] == 2:
             control.add(op)
@@ -1088,7 +1096,7 @@ def check_m5_query_trace(code, mesa):
             stride = True
     if (not traces or waits < traces or control != {"ldscs", "stscs"} or not stride
             or not {960, 966, 968, 976} <= fields):
-        raise ValueError("unsupported g17s intersection_query 244-byte RIA3 candidate queue")
+        raise ValueError("unsupported M5 intersection_query 244-byte RIA3 candidate queue")
 
 
 def check_m5_instance_trace(code, mesa):
@@ -1340,9 +1348,9 @@ def reply(chip, root, ident, digest, mesa=None, accept=None):
         check_accepted(plan, accept)
     check_literals(plan, accept)
     code, entry, pre_size = image(chip, text, plan, main, program, body)
-    if chip == "g17s" and plan.get("rt_m5_query"):
+    if chip in AGX3C and plan.get("rt_m5_query"):
         check_m5_query_trace(code[entry:], mesa)
-    if chip == "g17s" and plan.get("rt_m5_instance"):
+    if chip in AGX3C and plan.get("rt_m5_instance"):
         check_m5_instance_trace(code[entry:], mesa)
     if chip in RT_GEN1_CHIPS and plan.get("rt_driver_bytes") in (
             RT_PRIMITIVE_BYTES, RT_INSTANCE_BYTES, RT_QUERY_BYTES):

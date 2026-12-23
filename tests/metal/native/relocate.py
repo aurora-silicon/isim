@@ -15,7 +15,7 @@ from pathlib import Path
 
 from agx3walk import Walker
 from bindings import PIXEL_CLASSES, decode, loader_mask
-from extract import CHIPS
+from extract import CHIPS, isa_of
 
 # Every PC-relative control transfer these ISAs encode: a signed 48-bit byte
 # offset in field 0 of a 10-byte form. CNDCALL takes its target from a
@@ -43,6 +43,57 @@ def instructions(code, decoder, walker, names=None):
     first pc where no form or more than one does, after the instructions before it. With NAMES (a tuple of form
     names), only the instructions it names come out: a caller that reads no other skips building their fields."""
     return walker.walk(code, names)
+
+
+# Stores to device memory.
+STORES = ("stdev", "atomicdev")
+# The special registers (rld field 21, of kind 23 = 7) that hold the address of what the compiler stores by itself, 32 bits
+# and 16: the records of a mesh threadgroup, and the payload and grid of an object threadgroup.
+OWN = {"mesh": (64, 65), "object": (62, 63)}
+# What may stand between them and the store: instructions that write one register and nothing else, each with the fields
+# of its first half, its kind (2 = GPR, 5 = a staging register) and its size (1 << size bytes).
+SCALAR = dict.fromkeys(("rld", "copy", "clr", "ldimm", "iadd", "isub", "imadd", "iadd32", "isub32", "imadd32", "sll", "srl",
+                        "bit_and", "bit_andc", "bit_or", "bit_xor", "iself16", "iseli16", "iself32", "iseli32"),
+                       (2, 9, 10)) | {"isel": (3, 10, 11)}
+
+
+def device_stores(chip, name, code, mesa):
+    """Whether stage NAME's code (constant program and linked functions included) stores to device memory.
+
+    A pointer table entry is writable only where a function stores through that Metal slot. A store through an address
+    the function reads from memory, such as a pointer in a `constant` argument buffer, shows in its code alone. A texture
+    write needs no look at the code: Apple marks it, one through a handle in an argument buffer too (slot 48).
+
+    A mesh function's record of a primitive and an object function's payload are not counted: those stores are the
+    compiler's own, and their address comes from two special registers (OWN). It is known by nothing less: both words
+    read into one GPR pair, and from there to the store only SCALAR instructions that leave the pair alone, with no
+    branch and nothing that branches in. Any other store counts, and code with an instruction the tables do not name
+    may store. So True is not certain for those two: the function's AIR tells (air_stores.stores)."""
+    decoder, walker = isa(mesa, isa_of(chip))
+    try:
+        if name not in OWN:
+            return any(True for _ in instructions(code, decoder, walker, STORES))
+        targets = {move[4] for move in branches(code, decoder, walker, 0, True)[1]}
+        words = [(2, size, register, 7) for size, register in zip((2, 1), OWN[name])]
+        low = own = None  # the GPR halves that hold the low word of the address, and the whole of it
+        for pc, _, op, _, f in instructions(code, decoder, walker):
+            if pc in targets:
+                low = own = None
+            if op in STORES:
+                # Its base operand (31): a GPR (38 = 2) of 64 bits (39 = 3).
+                if op != "stdev" or own is None or (f[31], f[38], f[39]) != (own, 2, 3):
+                    return True
+            elif op == "rld" and (f[9], f[10], f[21], f[23]) == words[0]:
+                low, own = f[2], None
+            elif op == "rld" and (f[9], f[10], f[21], f[23]) == words[1] and low is not None and f[2] == low + 2:
+                own = low
+            elif low is not None:
+                first, kind, size = (f[i] for i in SCALAR[op]) if op in SCALAR else (0, 0, 0)
+                if kind != 5 and (kind != 2 or first < low + 3 and low < first + ((1 << size) // 2 or 1)):
+                    low = own = None
+        return False
+    except ValueError:
+        return True
 
 
 def pixel_protocol(ops, release, held=0):
@@ -115,7 +166,7 @@ def pixel_scan(chip, code, mesa):
     "sample_loop" when an update sits inside a backward branch (the
     per-sample loop of a sample-rate fragment) and "per_sample" when it has a
     sample loop or stores one tile offset more than once (unrolled samples)."""
-    decoder, walker = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, walker = isa(mesa, isa_of(chip))
     ops, updates, loops, stores = [], [], [], {}
     release_form = None
     writes = set()
@@ -148,7 +199,7 @@ def pixel_scan(chip, code, mesa):
 
 def pixel_loader(chip, code, layout, mesa):
     """Encode the complementary loader PIXREL with the fragment's ISA form."""
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     decoder, walker = isa(mesa, arch)
     ops, release_form, writes = pixel_scan(chip, bytes(code), mesa)
     if release_form is None:
@@ -305,7 +356,7 @@ def relocate(chip, path, mesa, stage="fragment", function=None, entry=None):
     """
     if path.name != f"{chip}.{stage}.text":
         raise ValueError("expected the batch shader text for this chip")
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     text = path.read_bytes()
     metadata = path.with_suffix(".GPU_METADATA").read_bytes()
     linker = path.with_suffix(".GPU_LD_MD").read_bytes()

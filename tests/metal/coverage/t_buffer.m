@@ -128,6 +128,75 @@ MC_TEST(buffer, allocated_total, "MTLDevice currentAllocatedSize;MTLResource all
 	return MC_PASS;
 }
 
+// setPurgeableState: answers the state from before the call. The table is an M3 Max's (metal2vulkan's recordings
+// heap-purgeable-states and resource-purgeable-states): from a new object's NonVolatile to `from`, then to `to`.
+// A heap's buffer and a small one of the device's cannot be purged and stay NonVolatile.
+static NSString* purgeable(BOOL can, NSUInteger (^make_set)(BOOL fresh, MTLPurgeableState s)) {
+	static const MTLPurgeableState all[] = { MTLPurgeableStateNonVolatile, MTLPurgeableStateVolatile, MTLPurgeableStateEmpty };
+	for (int f = 0; f < 3; f++) for (int t = 0; t < 3; t++) {
+		NSUInteger non = MTLPurgeableStateNonVolatile, from = all[f], to = all[t];
+		// Volatile does not bring an Empty object's contents back
+		NSUInteger after = from == MTLPurgeableStateEmpty && to == MTLPurgeableStateVolatile ? MTLPurgeableStateEmpty : to;
+		NSUInteger want[4] = { non, non, can ? from : non, can ? after : non };
+		NSUInteger got[4] = { make_set(YES, MTLPurgeableStateKeepCurrent), make_set(NO, from), make_set(NO, to), make_set(NO, MTLPurgeableStateKeepCurrent) };
+		if (memcmp(want, got, sizeof want))
+			return [NSString stringWithFormat:@"%lu then %lu: %lu %lu %lu %lu, not %lu %lu %lu %lu", (unsigned long)from, (unsigned long)to,
+				(unsigned long)got[0], (unsigned long)got[1], (unsigned long)got[2], (unsigned long)got[3],
+				(unsigned long)want[0], (unsigned long)want[1], (unsigned long)want[2], (unsigned long)want[3]];
+	}
+	return nil;
+}
+MC_TEST(buffer, purgeable_states, "MTLResource setPurgeableState:;MTLHeap setPurgeableState:") {
+	MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:64 mipmapped:NO];
+	td.storageMode = MTLStorageModePrivate;
+	MTLHeapDescriptor* hd = [MTLHeapDescriptor new];
+	hd.size = 1 << 20; hd.storageMode = MTLStorageModePrivate;
+	__block id<MTLHeap> h = nil;
+	__block id<MTLResource> r = nil;
+	NSString* e = purgeable(YES, ^NSUInteger(BOOL fresh, MTLPurgeableState s) {
+		if (fresh) r = [dev newTextureWithDescriptor:td];
+		return [r setPurgeableState:s];
+	});
+	MC_CHECK(!e, @"a texture, %@", e);
+	e = purgeable(YES, ^NSUInteger(BOOL fresh, MTLPurgeableState s) {
+		if (fresh) h = [dev newHeapWithDescriptor:hd];
+		return [h setPurgeableState:s];
+	});
+	MC_CHECK(!e, @"a heap, %@", e);
+	e = purgeable(NO, ^NSUInteger(BOOL fresh, MTLPurgeableState s) {
+		if (fresh) { h = [dev newHeapWithDescriptor:hd]; r = [h newBufferWithLength:4096 options:MTLResourceStorageModePrivate]; }
+		return [r setPurgeableState:s];
+	});
+	MC_CHECK(!e, @"a heap's buffer, %@", e);
+	e = purgeable(NO, ^NSUInteger(BOOL fresh, MTLPurgeableState s) {
+		if (fresh) r = [dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+		return [r setPurgeableState:s];
+	});
+	MC_CHECK(!e, @"a buffer of 4096 bytes, %@", e);
+	return MC_PASS;
+}
+
+// What a cache of textures does: a texture it may lose is Volatile, and when it is wanted again the answer to
+// NonVolatile says whether it has to be drawn anew. While it does not say Empty, the contents have to be there.
+MC_TEST(buffer, purgeable_contents, "MTLResource setPurgeableState:") {
+	id<MTLTexture> t = mc_tex(dev, MTLPixelFormatRGBA8Unorm, 64, 64, MTLTextureUsageShaderRead);
+	uint32_t* px = malloc(64 * 64 * 4);
+	for (int i = 0; i < 64 * 64; i++) px[i] = 0xff000000u | (uint32_t)i;
+	[t replaceRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0 withBytes:px bytesPerRow:256];
+	[t setPurgeableState:MTLPurgeableStateVolatile];
+	MTLPurgeableState was = [t setPurgeableState:MTLPurgeableStateNonVolatile];
+	uint32_t* got = calloc(64 * 64, 4);
+	[t getBytes:got bytesPerRow:256 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+	BOOL same = !memcmp(px, got, 64 * 64 * 4);
+	free(px); free(got);
+	MC_CHECK(was == MTLPurgeableStateVolatile || was == MTLPurgeableStateEmpty, @"Volatile came back as %lu", (unsigned long)was);
+	MC_CHECK(was == MTLPurgeableStateEmpty || same, @"the contents are gone and the state is %lu", (unsigned long)was);
+	[detail appendFormat:@"state %lu, contents %s", (unsigned long)was, same ? "kept" : "lost"];
+	// nothing is under pressure in this test: a texture that was drawn a moment ago is not lost
+	MC_CHECK(was == MTLPurgeableStateVolatile, @": told to draw it again");
+	return MC_PASS;
+}
+
 // over vm_allocate'd pages. (posix_memalign'd pages crash Apple's simulator client itself, on a Mac too:
 // xpc_shmem_create_readonly traps on malloc memory.)
 MC_TEST(buffer, no_copy, "MTLDevice newBufferWithBytesNoCopy:length:options:deallocator:") {

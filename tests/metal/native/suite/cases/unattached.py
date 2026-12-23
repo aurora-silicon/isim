@@ -7,6 +7,8 @@ its pass has a Depth32Float_Stencil8 attachment alone.
 What such a pass wrote is shown by a second pass over the stored depth and stencil, which draws a colour where the
 depth equals each value written, or the stencil the reference.
 """
+from struct import pack
+
 from cases.common import *  # noqa: F401,F403
 from formats import DEPTH
 
@@ -27,6 +29,15 @@ fragment O @FN@(V in [[stage_in]], constant float4 &c [[buffer(0)]]) {
 FS_DEPTH = """
 struct O { float4 c [[color(0)]]; @SECOND@ float d [[depth(any)]]; };
 fragment O @FN@(constant float4 &c [[buffer(0)]]) { O o; o.c = c; @STORE@ o.d = 0.25; return o; }
+"""
+# A triangle over the whole target, and a function that marks each sample it runs for.
+VS_WHOLE = """
+vertex float4 @FN@(uint v [[vertex_id]]) {
+    return float4((v & 1u) != 0u ? 3.0 : -1.0, (v & 2u) != 0u ? 3.0 : -1.0, 0.5, 1.0); }
+"""
+FS_MARK = """
+fragment void @FN@(float4 p [[position]], uint s [[sample_id]], device atomic_uint *seen [[buffer(0)]]) {
+    atomic_fetch_or_explicit(&seen[uint(p.y) * 16u + uint(p.x)], 1u << s, memory_order_relaxed); }
 """
 # The samples with an odd index discarded.
 FS_DISCARD_ODD = """
@@ -195,4 +206,19 @@ fragment O @FN@(constant float4 &c [[buffer(0)]]) { O o; o.c = c; return o; }
     return c
 
 
-CASES = [lambda: depth_only(1), lambda: depth_only(4), depth_stencil, second_color, unnamed_color]
+
+def none():
+    c = Case("unattached_none", "unattached", "passes with no attachment, of 1 and of 4 samples by their "
+             "defaultRasterSampleCount: a void fragment function marks each sample it runs for in its pixel's word",
+             w=16, h=16)
+    vs, fs = c.function(VS_WHOLE, "vertex"), c.function(FS_MARK, "fragment")
+    for samples in (1, 4):
+        seen = c.buffer(bytes(16 * 16 * 4))
+        c.commit(wire.render_pass([], 16, 16, samples=samples), wire.pipeline(c.pipeline(vs, fs, (), samples=samples)),
+                 wire.buffer(FRAGMENT, 0, seen), wire.draw(TRIANGLE, 0, 3), wire.end())
+        c.check_buffer(f"samples_{samples}x", seen, 0, pack("<I", (1 << samples) - 1) * 256,
+                       wire.spec(wire.UNSIGNED, 4, 4, 64))
+    return c
+
+
+CASES = [lambda: depth_only(1), lambda: depth_only(4), depth_stencil, second_color, unnamed_color, none]

@@ -34,16 +34,26 @@
 #import <errno.h>
 #import <string.h>
 #import <unistd.h>
+#import <signal.h>
 #include "simshim_tilestream.h"
 #include "vkmtl_proto.h"
 #include "vkmtl_reach.h"
 #include "vkmtl_link.h"
+#include "vkmtl_runs.h"
+#include "vkmtl_client.h"
 #include "simshim_icbwire.h"
 #include "simshim_meshstream.h"
 #include "vkmtl_ibcarry.h"
 #include "vkmtl_sparse_carrier.h"
 #include "vkmtl_sparse_shim.h"
 #include "simshim_features.h"
+#include "surf_work.h"
+
+// The command buffers mtlvk has, and which of them run with no more help from a program: where vk_work counts them
+static runs_list g_runs;
+static pthread_mutex_t g_runs_lock = PTHREAD_MUTEX_INITIALIZER;
+static void vk_surfaces_move(void);
+static void vk_surfaces_lost(void);
 
 #define VKLOG(...) do { fprintf(stderr, "vkmtl: " __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 static int g_verbose;
@@ -74,6 +84,8 @@ static BOOL g_vk_native;
 static BOOL g_vk_sparse;
 static BOOL g_vk_event_wait;  // HELLO offered VKMTL_FEATURE_EVENT_WAIT: waits for event values are mtlvk's, not polled
 static BOOL g_vk_fmt_holds;   // HELLO offered VKMTL_FEATURE_FMT_HOLDS
+static BOOL g_vk_abandon;     // HELLO offered VKMTL_FEATURE_QUEUE_ABANDON
+static __thread vkmtl_client* t_client;  // the app this thread works for (vkmtl_client.h), NULL: none, or not known
 #define VKTRACE(...) do { if (g_verbose) VKLOG(__VA_ARGS__); } while (0)
 
 // Platforms 1: the same libSystem symbol under another name (tvOS/watchOS headers mark syscall() unavailable)
@@ -160,7 +172,11 @@ static void* vk_call_fd(uint32_t op, const void* payload, uint32_t size, int fd,
 static void* vk_call(uint32_t op, const void* payload, uint32_t size, uint32_t* out_size) { return vk_call_fd(op, payload, size, -1, out_size); }
 
 @class VKMTLCommandBuffer;
-static void vk_cb_done(uint64_t cb, uint32_t status, uint32_t error, double start, double end);
+// what is known of a failed command buffer besides Internal or Timeout: Metal's own code (0: not known), the command that
+// failed (VK_NO_COMMAND: not known) and why (malloc'd, or NULL)
+typedef struct { uint32_t code, command; char* why; } vk_failure;
+#define VK_NO_COMMAND 0xffffffffu
+static void vk_cb_done(uint64_t cb, uint32_t status, uint32_t error, double start, double end, vk_failure f);
 static void vk_event_answer(uint64_t wait, uint32_t status);
 static void vk_event_waits_lost(void);
 
@@ -182,8 +198,14 @@ static void* vk_reader(void* arg) {
 			uint64_t cb; uint32_t st, er; double t0, t1;
 			memcpy(&cb, data, 8); memcpy(&st, (char*)data + 8, 4); memcpy(&er, (char*)data + 12, 4);
 			memcpy(&t0, (char*)data + 16, 8); memcpy(&t1, (char*)data + 24, 8);
+			vk_failure f = { 0, VK_NO_COMMAND, NULL };
+			if (h.size >= 48) {
+				uint32_t len;
+				memcpy(&f.code, (char*)data + 32, 4); memcpy(&f.command, (char*)data + 36, 4); memcpy(&len, (char*)data + 40, 4);
+				if (len <= h.size - 48) f.why = strndup((char*)data + 48, len);
+			}
 			free(data);
-			vk_cb_done(cb, st, er, t0, t1);
+			vk_cb_done(cb, st, er, t0, t1, f);
 		} else if (h.op == VKMTL_EV_EVENT && h.size >= 24) {
 			uint64_t wait; uint32_t st;
 			memcpy(&wait, data, 8); memcpy(&st, (char*)data + 16, 4);
@@ -205,6 +227,7 @@ static void* vk_reader(void* arg) {
 	pthread_cond_broadcast(&g_pcond);
 	pthread_mutex_unlock(&g_plock);
 	vk_event_waits_lost();
+	vk_surfaces_lost();
 	return NULL;
 }
 
@@ -486,6 +509,32 @@ static BOOL vk_carry_sampler(vkmtl_samplerdesc* sd)
 	return ok;
 }
 
+// A failed command buffer's record, to every client (VKMTL_CARRY_FAILURES): whose it is, nothing here says.
+_Static_assert(sizeof(vkmtl_carry_failure) == 512, "vkmtl_carry_failure is 512 bytes");
+_Static_assert(VKMTL_CARRY_SAMPLER_AT + VKMTL_CARRY_SAMPLERS * sizeof(vkmtl_carry_sampler) <= VKMTL_CARRY_FAILURE_AT &&
+	VKMTL_CARRY_FAILURE_AT + VKMTL_CARRY_FAILURE_SLOTS * sizeof(vkmtl_carry_failure) <= VKMTL_CARRY_BUFFER_LENGTH, "the handshake's buffer holds both");
+static void vk_carry_failure_tell(double start, double end, uint32_t code, uint32_t encoder, uint32_t encoders, const char* why)
+{
+	static uint64_t number;  // under g_carry_lock
+	// the times as Apple's code passes them on: whole ns
+	vkmtl_carry_failure f = { .start = (uint64_t)(start * 1e9), .end = (uint64_t)(end * 1e9), .code = code, .encoder = encoder, .encoders = encoders };
+	size_t n = strlen(why), cap = sizeof f.text - 1;
+	if (n > cap) for (n = cap; n && ((uint8_t)why[n] & 0xc0) == 0x80; n--) {}  // not in the middle of a character
+	memcpy(f.text, why, n);
+	pthread_mutex_lock(&g_carry_lock);
+	f.seq = ++number;
+	for (uint32_t i = 1; i < VKMTL_CARRY_IDS; i++) {
+		VKMTLBuffer* b = g_carry_bufs[i];
+		if (!b || b->_length < VKMTL_CARRY_BUFFER_LENGTH) continue;
+		vkmtl_carry_failure* to = (vkmtl_carry_failure*)((char*)b->_contents + VKMTL_CARRY_FAILURE_AT) + number % VKMTL_CARRY_FAILURE_SLOTS;
+		__atomic_store_n(&to->seq, 0, __ATOMIC_SEQ_CST);
+		__atomic_thread_fence(__ATOMIC_SEQ_CST);
+		memcpy(&to->start, &f.start, sizeof f - offsetof(vkmtl_carry_failure, start));
+		__atomic_store_n(&to->seq, f.seq, __ATOMIC_RELEASE);
+	}
+	pthread_mutex_unlock(&g_carry_lock);
+}
+
 // The client's serializer carriers (vkmtl_proto.h "x86Sim serializer carriers"): a buffer whose contents begin with
 // the carriers' header (answered 0) is answered once, with what this metalhostd decodes.
 static void vk_carry_handshake(VKMTLBuffer* b)
@@ -494,11 +543,12 @@ static void vk_carry_handshake(VKMTLBuffer* b)
 	vkmtl_carry_header* h = (vkmtl_carry_header*)b->_contents;
 	if (memcmp(h->magic, VKMTL_CARRY_MAGIC, sizeof h->magic) != 0 || h->answered) return;
 	h->carried = h->version == VKMTL_CARRY_VERSION ? VKMTL_CARRY_DISPATCH_TYPE | VKMTL_CARRY_STRIDE : 0;
-	if (h->carried) h->carried |= VKMTL_CARRY_AMPLIFY;
+	if (h->carried) h->carried |= VKMTL_CARRY_AMPLIFY | VKMTL_CARRY_PARALLEL;
 	if (h->carried && g_vk_qbar) h->carried |= VKMTL_CARRY_QUEUE_BARRIER;
 	if (h->carried && g_vk_re_barrier) h->carried |= VKMTL_CARRY_RENDER_BARRIER;
-	h->id = h->carried && b->_length >= VKMTL_CARRY_BUFFER_LENGTH ? vk_carry_hold(b) : 0;
+	h->id = h->carried && b->_length >= VKMTL_CARRY_FAILURE_AT ? vk_carry_hold(b) : 0;
 	if (h->id) h->carried |= VKMTL_CARRY_SAMPLER;
+	if (h->id && b->_length >= VKMTL_CARRY_BUFFER_LENGTH) h->carried |= VKMTL_CARRY_FAILURES;
 	if (h->carried && g_device && g_device->_workingSet) {
 		h->workingSet = g_device->_workingSet;
 		h->carried |= VKMTL_CARRY_WORKING_SET;
@@ -1050,6 +1100,7 @@ uint32_t VKMTLFormatHolds(MTLTextureDescriptor* d) {
 	NSMutableArray* _listeners; // [value, block, listener]
 	_Atomic BOOL _waited;       // notifyListener: made a wait of mtlvk's (vk_event_wait)
 	mach_port_t _port;          // Platforms 2: what newSharedEventHandle hands out (see vk_event_for_port)
+	runs_event _runs;           // its value as far as metalhostd knows (vkmtl_runs.h), under g_runs_lock
 }
 - (void)checkListeners;
 @end
@@ -1073,6 +1124,7 @@ typedef struct vk_event_wait {
 	struct vk_event_wait* next;
 	uint64_t id, event;
 	uint32_t status;                          // a thread's: 0 waiting, else the answer's
+	vkmtl_client* client;                     // a thread's: the app it waits for
 	pthread_cond_t cond;                      // a thread's
 	MTLSharedEventNotificationBlock block;    // a listener's, nil for a thread
 	id listener;
@@ -1140,6 +1192,12 @@ static void vk_event_waits_drop(uint64_t event) {
 	while (gone) { vk_event_wait* next = gone->next; vk_event_listener_free(gone); gone = next; }
 }
 static void vk_event_waits_lost(void) { @autoreleasepool { vk_event_waits_drop(0); } }
+// An app is gone: the threads that wait for it stop. MTLSimImplementation keeps all the app had until they have.
+static void vk_event_waits_end(vkmtl_client* client) {
+	pthread_mutex_lock(&g_plock);
+	for (vk_event_wait* w = g_event_waits; w; w = w->next) if (!w->block && w->client == client) pthread_cond_signal(&w->cond);
+	pthread_mutex_unlock(&g_plock);
+}
 
 @implementation VKMTLSharedEvent
 - (instancetype)initShared:(BOOL)shared {
@@ -1202,17 +1260,24 @@ static void vk_event_waits_lost(void) { @autoreleasepool { vk_event_waits_drop(0
 - (void)setSignaledValue:(uint64_t)v {
 	uint64_t p[2] = { _vkid, v };
 	vk_send(VKMTL_EVENT_SET, p, sizeof(p));
+	[self vkRunsValue:v];
 	[self checkListeners];
+}
+// it has this value now: what waits for it may run
+- (void)vkRunsValue:(uint64_t)v {
+	pthread_mutex_lock(&g_runs_lock);
+	if (runs_set(&g_runs, &_runs, v)) vk_surfaces_move();
+	pthread_mutex_unlock(&g_runs_lock);
 }
 - (BOOL)waitUntilSignaledValue:(uint64_t)v timeoutMS:(uint64_t)ms {
 	if (g_vk_event_wait) {
 		if (!ms) return self.signaledValue >= v;
-		vk_event_wait w = { .event = _vkid, .value = v, .cond = PTHREAD_COND_INITIALIZER };
+		vk_event_wait w = { .event = _vkid, .value = v, .cond = PTHREAD_COND_INITIALIZER, .client = t_client };
 		uint64_t begun = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), limit = ms > UINT64_MAX / 1000000 ? UINT64_MAX : ms * 1000000;
 		[self retain];
 		vk_event_wait_begin(&w);
 		pthread_mutex_lock(&g_plock);
-		while (!w.status && g_sock >= 0) {
+		while (!w.status && g_sock >= 0 && !vkmtl_client_gone(w.client)) {
 			uint64_t spent = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - begun;
 			if (spent >= limit) break;
 			uint64_t left = MIN(limit - spent, 3600 * NSEC_PER_SEC);
@@ -1299,10 +1364,10 @@ static void vk_check_all_listeners(void) {
 @public
 	NSUInteger _max;
 	// x86Sim: command buffers run in the order they were enqueued (Metal: -enqueue reserves the place, -commit may come
-	// later and from another thread). Enqueued, not yet sent to mtlvk, oldest first; not retained (see -dealloc).
-	pthread_mutex_t _olock;
-	VKMTLCommandBuffer* _ohead;
-	VKMTLCommandBuffer* _otail;
+	// later and from another thread). Enqueued, not yet sent to mtlvk, oldest first; not retained (see -dealloc). And the
+	// app it is of: once that is gone they are dropped (vkmtl_client.h).
+	vkmtl_queue _order;
+	runs_queue _runs;                     // under g_runs_lock
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb;
 - (void)vkRemove:(VKMTLCommandBuffer*)cb;
@@ -1343,14 +1408,22 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 	pthread_mutex_t _lock;
 	pthread_cond_t _cond;
 	NSMutableArray* _keep;     // resources used (retained until completion, like retainedReferences)
-	uint32_t* _surfs; uint32_t _nsurfs;  // IOSurfaces under textures in _keep: their implicit-sync counts (see vk_pending)
-	VKMTLCommandBuffer* _onext;           // the queue's enqueue order (VKMTLCommandQueue _ohead), under its _olock
-	BOOL _enqueued, _ready;               // in that order / committed, waiting for the ones enqueued before it
+	uint32_t* _surfs; uint32_t _nsurfs;  // IOSurfaces under textures in _keep: where each is counted (see vk_work), under g_runs_lock
+	runs_cb _runs;                        // its signals and waits, and whether it runs without help (vkmtl_runs.h), under g_runs_lock
+	vkmtl_turn _turn;                     // in the queue's enqueue order (VKMTLCommandQueue _order), under its lock
 	char* _refused;                       // why none of its work runs (vkRefuse:): it completes with an error at commit
+	struct vk_enc { uint32_t first, end; } *_encs;  // the app's encoders: their commands' numbers, end VK_NO_COMMAND while open
+	uint32_t _nencs, _refusedIn;          // how many, and the one vkRefuse: was called in (VKMTL_CARRY_NO_ENCODER: none)
 	uint32_t _waitms, _waitasked;         // its shortest wait with a limit: the ms used and the number the app gave
+	BOOL _visBegun;                       // the last pass, or an encoder before it of its parallel one, counted visibility
+	BOOL _tileMemory;                     // the same, and set a length of threadgroup memory of its tiles
 }
 - (void)vkSend;
 - (void)vkRefuse:(const char*)why;
+- (void)vkEncoderBegins;
+- (void)vkEncoderEnds;
+- (void)vkEncoderIsNone;
+- (void)vkEncoderGoesOn;
 - (void)vkCountSurfaces;
 - (void)addCommand:(uint32_t)kind data:(const void*)d size:(uint32_t)n;
 - (void)appendCommands:(const void*)d size:(size_t)n count:(uint32_t)count;
@@ -1363,6 +1436,7 @@ typedef NS_ENUM(int, VKCBState) { VKCBRecording, VKCBCommitted, VKCBDone };
 static NSMutableDictionary* g_inflight; // @(cb id) -> VKMTLCommandBuffer
 static pthread_mutex_t g_inflight_lock = PTHREAD_MUTEX_INITIALIZER;
 static dispatch_queue_t g_completion_queue;
+static void vk_watch_clients(void);
 
 @interface VKMTLEncoder : VKMTLObject {
 @public
@@ -1412,12 +1486,21 @@ static dispatch_queue_t g_completion_queue;
 - (void)dealloc { [_cb release]; [super dealloc]; }
 @end
 
-@interface VKMTLBlitCommandEncoder : VKMTLEncoder
+@interface VKMTLBlitCommandEncoder : VKMTLEncoder {
+@public
+	uint32_t _firstAt;  // the number of its first command
+	BOOL _mark;         // it filled 4 bytes with 0xff, as Metal's progress blits do
+}
 @end
 
 @implementation VKMTLBlitCommandEncoder
 static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
-- (void)endEncoding {}
+// Metal follows a command buffer with errorOptions by blits of its own before and after each encoder, which fill 4 bytes
+// with 0xff and do nothing else: they are none of the app's encoders.
+- (void)endEncoding {
+	[_cb vkEncoderEnds];
+	if (_mark && _cb->_count == _firstAt + 1) [_cb vkEncoderIsNone];
+}
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)so toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dof size:(NSUInteger)n {
 	uint64_t c[5] = { vid(src), so, vid(dst), dof, n };
 	[_cb keep:src]; [_cb keep:dst];
@@ -1504,6 +1587,7 @@ static uint64_t vid(id o) { return o ? ((VKMTLObject*)o)->_vkid : 0; }
 		[_cb addCommand:VKMTL_C_TIMESTAMP data:t size:sizeof(t)];
 		return;
 	}
+	_mark = range.length == 4 && value == 0xff;
 	uint64_t c[4] = { vid(buffer), range.location, range.length, value };
 	[_cb keep:buffer];
 	[_cb addCommand:VKMTL_C_FILL data:c size:sizeof(c)];
@@ -1608,7 +1692,7 @@ static void vk_as_desc(wbuf* b, MTLAccelerationStructureDescriptor* d, VKMTLComm
 @interface VKMTLAccelerationStructureCommandEncoder : VKMTLEncoder
 @end
 @implementation VKMTLAccelerationStructureCommandEncoder
-- (void)endEncoding { [_cb addCommand:VKMTL_C_AS_END data:NULL size:0]; }
+- (void)endEncoding { [_cb addCommand:VKMTL_C_AS_END data:NULL size:0]; [_cb vkEncoderEnds]; }
 - (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)dst descriptor:(MTLAccelerationStructureDescriptor*)d
 	scratchBuffer:(id<MTLBuffer>)scratch scratchBufferOffset:(NSUInteger)off {
 	[_cb keep:dst]; [_cb keep:scratch];
@@ -2226,6 +2310,7 @@ _Static_assert(sizeof(vk_sparse_tex_cmd) == 136 && sizeof(vk_sparse_buf_cmd) == 
 	_dispatchType = t;
 	uint32_t c[2] = { (uint32_t)t, 0 };
 	_beginAt = [_cb vkCommandsLength];
+	[_cb vkEncoderBegins];
 	[_cb addCommand:VKMTL_C_CS_BEGIN data:c size:sizeof(c)];
 	return self;
 }
@@ -2393,7 +2478,7 @@ _Static_assert(sizeof(vk_sparse_tex_cmd) == 136 && sizeof(vk_sparse_buf_cmd) == 
 	[_cb keep:t];
 	[_cb addCommand:VKMTL_C_CS_IFT data:c size:12];
 }
-- (void)endEncoding { [_cb addCommand:VKMTL_C_CS_END data:NULL size:0]; }
+- (void)endEncoding { [_cb addCommand:VKMTL_C_CS_END data:NULL size:0]; [_cb vkEncoderEnds]; }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)p {
 	uint64_t c = vid(p);
 	[_cb keep:p];
@@ -2808,6 +2893,8 @@ static id vk_rate_map_new(id<MTLDevice> dev, MTLRasterizationRateMapDescriptor* 
 @public
 	vkmtl_pass _pass;
 	uint64_t _tileWidth, _tileHeight, _imageblockSampleLength, _threadgroupMemoryLength;
+	struct xt_pass _asked;        // what XT_PASS named, for a plain mtlvk: put into the pass at its first tile dispatch
+	BOOL _tileMemory;             // it set a length of threadgroup memory of the pass's tiles
 	wbuf _rc;
 	MTLVertexAmplificationViewMapping _ampMap[2];  // carried view mappings (VKMTL_CARRY_FENCE_AMPMAP), until their count
 	uint32_t _ampCount;  // the count last sent to mtlvk (0: none, one view)
@@ -2816,6 +2903,7 @@ static id vk_rate_map_new(id<MTLDevice> dev, MTLRasterizationRateMapDescriptor* 
 	id<MTLBuffer> _vis;           // Platforms 2: the pass's visibilityResultBuffer
 	uint32_t _visType;            // its visibilityResultType
 	BOOL _visSent;                // a VKMTL_C_RE_VISIBILITY is among the pass's commands
+	BOOL _goesOn;                 // not the first encoder of its parallel encoder (VKMTL_CARRY_FENCE_PARALLEL)
 	NSMutableIndexSet* _visOffsets;  // offsets a draw's visibility query writes (an mtlvk that does not count)
 	VKMTLRenderPipelineState* _bound;  // the last setRenderPipelineState:'s (kept by the command buffer), or nil
 }
@@ -2837,6 +2925,7 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 - (instancetype)initWithPass:(MTLRenderPassDescriptor*)p cb:(VKMTLCommandBuffer*)cb {
 	self = [super init];
 	_cb = [cb retain];
+	[_cb vkEncoderBegins];
 	memset(&_pass, 0, sizeof(_pass));
 	for (int i = 0; i < VKMTL_MAX_COLOR; i++) {
 		MTLRenderPassColorAttachmentDescriptor* c = p.colorAttachments[i];
@@ -2881,8 +2970,9 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 }
 // the pass's list, which endEncoding sends after the pass
 - (void)vkEncode:(uint32_t)kind data:(const void*)d size:(uint32_t)n { [self cmd:kind data:d size:n]; }
-// The client's render carriers (VKMTL_CARRY_FENCE_*): the fence update of a queue barrier, a memory barrier or a vertex
-// amplification count, which Apple's deserializer would drop; every other fence update is ordered already (encoders are, Platforms 2)
+// The client's render carriers (VKMTL_CARRY_FENCE_*): the fence update of a queue barrier, a memory barrier, a vertex
+// amplification count or a parallel encoder's later encoder, which Apple's deserializer would drop; every other fence
+// update is ordered already (encoders are, Platforms 2)
 - (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s {
 	(void)f;
 	uint32_t v = (uint32_t)s;
@@ -2897,6 +2987,10 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 		_ampMap[v >> 17 & 1] = (MTLVertexAmplificationViewMapping){ v >> 12 & 0x1f, v & 0xfff };
 	else if ((v & VKMTL_CARRY_FENCE_MASK) == VKMTL_CARRY_FENCE_AMPLIFY)
 		[self setVertexAmplificationCount:v & 0xff viewMappings:v & 0x100 ? _ampMap : NULL];
+	else if (v == VKMTL_CARRY_FENCE_PARALLEL && !_goesOn) {
+		_goesOn = YES;
+		[_cb vkEncoderGoesOn];
+	}
 }
 - (void)endEncoding {
 	if (_ended) return;
@@ -2907,11 +3001,17 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	all[VKMTL_MAX_COLOR] = &_pass.depth; all[VKMTL_MAX_COLOR + 1] = &_pass.stencil;
 	for (int i = 0; i < VKMTL_MAX_COLOR + 2; i++)
 		if (all[i]->storeAction == MTLStoreActionUnknown) all[i]->storeAction = all[i]->resolveTexture ? MTLStoreActionMultisampleResolve : MTLStoreActionStore;
+	// one pass's results add up over the encoders of a parallel encoder: the first of them that sets a mode begins them
+	if (!_goesOn) _cb->_visBegun = NO;
 	if (_visSent) {
-		struct { uint64_t buffer; uint32_t type, pad; } vc = { vid(_vis), _visType, 0 };
+		struct { uint64_t buffer; uint32_t type, goesOn; } vc = { vid(_vis), _visType, _cb->_visBegun };
+		_cb->_visBegun = YES;
 		[_cb keep:_vis];
 		[_cb addCommand:VKMTL_C_VISIBILITY_BUFFER data:&vc size:sizeof(vc)];
 	}
+	// for the encoders of the pass that come after this one (setThreadgroupMemoryLength:offset:atIndex:)
+	if (!_goesOn) _cb->_tileMemory = NO;
+	if (_tileMemory) _cb->_tileMemory = YES;
 	if (_tileWidth || _tileHeight || _imageblockSampleLength || _threadgroupMemoryLength) {
 		vkmtl_tile_pass tile = { _pass, _tileWidth, _tileHeight, _imageblockSampleLength, _threadgroupMemoryLength };
 		[_cb addCommand:VKMTL_C_RENDER_PASS_TILE data:&tile size:sizeof(tile)];
@@ -2920,6 +3020,7 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 	}
 	[_cb appendCommands:_rc.p size:_rc.n count:_rcount];
 	[_cb addCommand:VKMTL_C_RE_END data:NULL size:0];
+	[_cb vkEncoderEnds];
 	// Platforms 2: an mtlvk that does not count (no VKMTL_FEATURE_VISIBILITY) leaves the buffer as it was, and
 	// RealityKit's occlusion culling read those stale results and dropped whole meshes at random each frame (visionOS's
 	// room flickered: no walls in one frame, no furniture in the next). There every queried draw answers "visible",
@@ -3246,22 +3347,34 @@ static void vk_att(vkmtl_attachment* a, MTLRenderPassAttachmentDescriptor* d, VK
 }
 @end
 
-// x86Sim: implicit IOSurface GPU sync (see host/iosurfaced: a Lock without kIOSurfaceLockAvoidSync waits until the
-// surface's count is 0). Every committed command buffer counts once for each IOSurface whose texture it uses, until
-// mtlvk reports it done: then a CPU reader in any process sees what the GPU wrote, as with Apple's driver.
-#define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
-#define IOSURF_PENDING_N 65536
-static _Atomic uint32_t* vk_pending(void) {
-	static _Atomic uint32_t* table;
+// x86Sim: implicit IOSurface GPU sync (host/iosurfaced: surf_work.h). Every committed command buffer counts once for each
+// IOSurface whose texture it uses, until mtlvk reports it done: then a CPU reader in any process sees what the GPU wrote,
+// as with Apple's driver. A Lock waits to the end for those that run with no more help from a program (g_runs), and a second
+// at most for the others: one enqueued before it is not committed, or an event it waits for has no signal under way.
+static surf_work* vk_work(void) {
+	static surf_work* work;
 	static dispatch_once_t once;
 	dispatch_once(&once, ^{
-		int fd = open(IOSURF_PENDING_PATH, O_RDWR);
-		if (fd < 0) { VKLOG("%s: %s: no implicit IOSurface sync", IOSURF_PENDING_PATH, strerror(errno)); return; }
-		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		close(fd);
-		if (m != MAP_FAILED) table = m;
+		surf_work* t = surf_work_map(SURF_WORK_PATH);
+		if (t && surf_work_begin(t, SURF_WORK_PATH, SURF_WORK_METALHOSTD)) work = t;
+		else VKLOG("%s: %s: no implicit IOSurface sync", SURF_WORK_PATH, strerror(errno));
 	});
-	return table;
+	return work;
+}
+// g_runs_lock held: every command buffer sent and not done is counted where it belongs now
+static void vk_surfaces_move(void) {
+	surf_work* work = g_sock >= 0 ? vk_work() : NULL;
+	if (work) for (runs_cb* c = g_runs.first; c; c = c->next) {
+		VKMTLCommandBuffer* cb = c->of;
+		for (uint32_t i = 0; i < cb->_nsurfs; i++) cb->_surfs[i] = surf_work_move(work, cb->_surfs[i], c->runs);
+	}
+}
+// without mtlvk nothing is done any more (this process ends then, unless X86SIM_VKMTL_KEEP_ON_LOSS keeps it): no Lock waits for it
+static void vk_surfaces_lost(void) {
+	pthread_mutex_lock(&g_runs_lock);
+	surf_work* work = vk_work();
+	if (work) surf_work_clear(work, SURF_WORK_METALHOSTD);
+	pthread_mutex_unlock(&g_runs_lock);
 }
 
 @implementation VKMTLCommandBuffer
@@ -3279,8 +3392,8 @@ static _Atomic uint32_t* vk_pending(void) {
 	return self;
 }
 - (void)dealloc {
-	if (_enqueued) [_queue vkRemove:self];   // enqueued and never committed: don't hold up the ones after it
-	free(_cmds.p); free(_surfs); free(_refused);
+	if (_turn.in) [_queue vkRemove:self];   // enqueued and never committed: don't hold up the ones after it
+	free(_cmds.p); free(_surfs); free(_refused); free(_encs); free(_runs.points);
 	[_queue release]; [_scheduled release]; [_completed release]; [_keep release]; [_error release];
 	pthread_mutex_destroy(&_lock); pthread_cond_destroy(&_cond);
 	[super dealloc];
@@ -3290,7 +3403,28 @@ static _Atomic uint32_t* vk_pending(void) {
 // Something in it cannot be carried: none of its work runs and it completes with an error (never runs without it)
 - (void)vkRefuse:(const char*)why {
 	VKLOG("REFUSED: %s (command buffer %llu fails: none of its work runs)", why, _vkid);
-	@synchronized (self) { if (!_refused) _refused = strdup(why); }
+	@synchronized (self) {
+		if (_refused) return;
+		_refused = strdup(why);
+		_refusedIn = _nencs && _encs[_nencs - 1].end == VK_NO_COMMAND ? _nencs - 1 : VKMTL_CARRY_NO_ENCODER;
+	}
+}
+// Which commands are whose: one encoder is open at a time, and its commands follow each other.
+- (void)vkEncoderBegins {
+	if (!(_nencs & 15)) _encs = realloc(_encs, (_nencs + 16) * sizeof *_encs);
+	_encs[_nencs++] = (struct vk_enc){ _count, VK_NO_COMMAND };
+}
+- (void)vkEncoderEnds { if (_nencs) _encs[_nencs - 1].end = _count; }
+- (void)vkEncoderIsNone { if (_nencs) _nencs--; }  // the last one is not the app's
+- (void)vkEncoderGoesOn {  // the last one is a part of the one before it
+	if (_nencs < 2) return;
+	_nencs--;
+	_encs[_nencs - 1].end = VK_NO_COMMAND;
+}
+- (uint32_t)vkEncoderOf:(uint32_t)command {
+	for (uint32_t i = 0; command != VK_NO_COMMAND && i < _nencs; i++)
+		if (command >= _encs[i].first && command < _encs[i].end) return i;
+	return VKMTL_CARRY_NO_ENCODER;
 }
 // What the command buffer reaches without naming it (vkmtl_reach.h): the slots of the argument buffers it binds (and
 // of those they hold) and the resources of the heaps it used. *out malloc'd.
@@ -3327,6 +3461,8 @@ static _Atomic uint32_t* vk_pending(void) {
 - (id<MTLDevice>)device { return (id<MTLDevice>)g_device; }
 - (id<MTLCommandQueue>)commandQueue { return (id<MTLCommandQueue>)_queue; }
 - (BOOL)retainedReferences { return _retained; }
+// the client's own command buffer has the app's errorOptions, and Metal there follows its encoders (docs/METAL.md "What a
+// failed command buffer says")
 - (MTLCommandBufferErrorOption)errorOptions { return MTLCommandBufferErrorOptionNone; }
 - (MTLCommandBufferStatus)status { return _status; }
 - (NSError*)error { return _error; }
@@ -3341,6 +3477,7 @@ static _Atomic uint32_t* vk_pending(void) {
 	if (!g_vk_as) return nil;
 	VKMTLAccelerationStructureCommandEncoder* e = [[VKMTLAccelerationStructureCommandEncoder alloc] init];
 	e->_cb = [self retain];
+	[self vkEncoderBegins];
 	[self addCommand:VKMTL_C_AS_BEGIN data:NULL size:0];
 	return [(id<MTLAccelerationStructureCommandEncoder>)e autorelease];
 }
@@ -3350,6 +3487,8 @@ static _Atomic uint32_t* vk_pending(void) {
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder {
 	VKMTLBlitCommandEncoder* e = [[VKMTLBlitCommandEncoder alloc] init];
 	e->_cb = [self retain];
+	e->_firstAt = _count;
+	[self vkEncoderBegins];
 	return [(id<MTLBlitCommandEncoder>)e autorelease];
 }
 - (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor*)d { (void)d; return [self blitCommandEncoder]; }
@@ -3363,17 +3502,26 @@ static _Atomic uint32_t* vk_pending(void) {
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor*)d {
 	return [self computeCommandEncoderWithDispatchType:d ? d.dispatchType : MTLDispatchTypeSerial];
 }
+// (an event that is not ours is not counted: mtlvk fails the command buffer)
+- (void)vkPoint:(id)e value:(uint64_t)v signal:(BOOL)signal {
+	if (![e isKindOfClass:[VKMTLSharedEvent class]]) return;
+	_runs.points = realloc(_runs.points, (_runs.n + 1) * sizeof(*_runs.points));
+	_runs.points[_runs.n++] = (runs_point){ &((VKMTLSharedEvent*)e)->_runs, v, signal };
+	_runs.waits += !signal;
+}
 - (void)encodeSignalEvent:(id<MTLEvent>)e value:(uint64_t)v {
 	// newSharedEventWithMachPort: answers nil for an event whose owner is gone: nobody can hear the signal, and sending it
 	// would fail the command buffer, with work that is shown. (A wait on nil does fail it: its value never comes.)
 	if (!e) { VKLOG("command buffer %llu: a signal of %llu dropped: its event is nil (unknown, or its owner is gone)", _vkid, v); return; }
 	uint64_t c[2] = { vid(e), v };
 	[self keep:e];
+	[self vkPoint:e value:v signal:YES];
 	[self addCommand:VKMTL_C_SIGNAL data:c size:sizeof(c)];
 }
 - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v {
 	uint64_t c[2] = { vid(e), v };
 	[self keep:e];
+	[self vkPoint:e value:v signal:NO];
 	[self addCommand:VKMTL_C_WAIT data:c size:sizeof(c)];
 }
 // The selector is not in Apple's headers: that its 32-bit number is ms, like every other timeout of Metal, is an
@@ -3386,6 +3534,7 @@ static _Atomic uint32_t* vk_pending(void) {
 	const uint32_t ms = t && t < WAIT_LIMIT_MS ? t : WAIT_LIMIT_MS;
 	uint64_t c[3] = { vid(e), v, ms * 1000000ull };
 	[self keep:e];
+	[self vkPoint:e value:v signal:NO];
 	[self addCommand:VKMTL_C_WAIT data:c size:sizeof(c)];
 	if (!_waitms || ms < _waitms) { _waitms = ms; _waitasked = t; }
 }
@@ -3433,37 +3582,44 @@ static _Atomic uint32_t* vk_pending(void) {
 	// could reach us swapped. SceneKit's first frame commits its resource command buffer (the blit filling the private
 	// vertex buffer) and then the frame's: run the other way round, the frame drew from an empty buffer (snapshot all 0).
 	[_queue vkEnqueue:self];
-	pthread_mutex_lock(&_queue->_olock);
-	_ready = YES;
-	pthread_mutex_unlock(&_queue->_olock);
+	pthread_mutex_lock(&_queue->_order.lock);
+	_turn.ready = YES;
+	pthread_mutex_unlock(&_queue->_order.lock);
 	[_queue vkFlush];
+	vk_watch_clients();
 }
 // implicit IOSurface sync: counts once for each IOSurface under a texture this command buffer uses, until
 // finishWithStatus (at commit: everything is encoded)
 - (void)vkCountSurfaces {
-	_Atomic uint32_t* pend = vk_pending();
-	if (pend) for (id o in _keep) {
+	pthread_mutex_lock(&g_runs_lock);
+	surf_work* work = g_sock >= 0 ? vk_work() : NULL;
+	if (work) for (id o in _keep) {
 		if (![o isKindOfClass:[VKMTLTexture class]]) continue;
 		IOSurfaceRef sf = ((VKMTLTexture*)o)->_iosurface;
 		if (!sf) continue;
 		uint32_t sid = IOSurfaceGetID(sf), i;
-		for (i = 0; i < _nsurfs && _surfs[i] != sid; i++) {}
+		for (i = 0; i < _nsurfs && !surf_work_is(_surfs[i], sid); i++) {}
 		if (i < _nsurfs) continue;
 		_surfs = realloc(_surfs, (_nsurfs + 1) * sizeof(uint32_t));
-		_surfs[_nsurfs++] = sid;
-		atomic_fetch_add(&pend[sid % IOSURF_PENDING_N], 1);
+		_surfs[_nsurfs++] = surf_work_add(work, SURF_WORK_METALHOSTD, sid);
 	}
+	pthread_mutex_unlock(&g_runs_lock);
 }
-// to mtlvk (the queue's _olock held: in enqueue order)
+// to mtlvk (the queue's _order.lock held: in enqueue order)
 - (void)vkSend {
 	if (_refused) {
 		// never to mtlvk: it completes now, with the error (in its turn: the ones before it went first)
 		pthread_mutex_lock(&_lock);
 		pthread_cond_broadcast(&_cond);
 		pthread_mutex_unlock(&_lock);
-		vk_cb_done(_vkid, MTLCommandBufferStatusError, MTLCommandBufferErrorInternal, 0, 0);
+		vk_cb_done(_vkid, MTLCommandBufferStatusError, MTLCommandBufferErrorInternal, 0, 0, (vk_failure){ 0, VK_NO_COMMAND, NULL });
 		return;
 	}
+	pthread_mutex_lock(&g_runs_lock);
+	_runs.queue = &_queue->_runs; _runs.of = self;
+	runs_sent(&g_runs, &_runs);
+	vk_surfaces_move();
+	pthread_mutex_unlock(&g_runs_lock);
 	vk_push_copied();
 	// x86Sim: what its shaders reach without a command naming it, last: mtlvk copies the mirrors of all of it (on a
 	// device that imports no guest memory) around the whole command buffer
@@ -3485,8 +3641,9 @@ static _Atomic uint32_t* vk_pending(void) {
 	pthread_cond_broadcast(&_cond);
 	pthread_mutex_unlock(&_lock);
 }
-// The error codes a command buffer may fail with, whoever says it failed (vkSend, mtlvk's VKMTL_EV_CB_DONE): this is the
-// only place that makes its NSError. MTLSimImplementation takes others for a fault of the simulator and aborts this
+// The error codes a command buffer may fail with on this side of the wire, whoever says it failed (vkSend, mtlvk's
+// VKMTL_EV_CB_DONE): this is the only place that makes its NSError. The client puts Metal's own code in the app's error
+// (VKMTL_CARRY_FAILURES). MTLSimImplementation takes others for a fault of the simulator and aborts this
 // process, and Metal ends for every app: seen with InvalidResource ("encountered GPU execution error 9"). Internal and
 // Timeout were seen to reach the app alone. Another code goes here only once a phone has shown that it does as well.
 static MTLCommandBufferError vk_cb_error(uint32_t er) {
@@ -3497,15 +3654,45 @@ static MTLCommandBufferError vk_cb_error(uint32_t er) {
 	if (er) VKLOG("command buffer error %u reported as Internal: Apple's code may abort on it", er);
 	return MTLCommandBufferErrorInternal;
 }
-- (void)finishWithStatus:(uint32_t)st error:(uint32_t)er start:(double)t0 end:(double)t1 {
+// The time a command buffer that never reached the GPU failed at, in seconds: a device's failed ones have times too, and
+// the client knows this one by it, so no two are the same.
+static double vk_failed_at(void) {
+	static uint64_t last;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&lock);
+	uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+	last = now = now < last + 1000 ? last + 1000 : now;  // 1 us apart: seconds in a double hold that
+	pthread_mutex_unlock(&lock);
+	return now / 1e9;
+}
+// Two failed command buffers with the same times would be told the same: the later one's end moves by some ns
+static double vk_failed_apart(double t0, double t1) {
+	static double seen[VKMTL_CARRY_FAILURE_SLOTS][2];
+	static unsigned next;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	pthread_mutex_lock(&lock);
+	for (unsigned i = 0; i < VKMTL_CARRY_FAILURE_SLOTS; i++)
+		if (fabs(seen[i][0] - t0) < 4e-9 && fabs(seen[i][1] - t1) < 4e-9) { t1 += 8e-9; i = -1; }  // again, against all
+	seen[next][0] = t0; seen[next][1] = t1;
+	next = (next + 1) % VKMTL_CARRY_FAILURE_SLOTS;
+	pthread_mutex_unlock(&lock);
+	return t1;
+}
+- (void)finishWithStatus:(uint32_t)st error:(uint32_t)er start:(double)t0 end:(double)t1 failure:(vk_failure)f {
 	vk_pull_copied();
 	NSArray* done;
 	@synchronized (self) {
+		if (st != MTLCommandBufferStatusCompleted && !(t0 > 0 && t1 >= t0)) t0 = t1 = vk_failed_at();
+		if (st != MTLCommandBufferStatusCompleted) t1 = vk_failed_apart(t0, t1);
 		_start = t0; _end = t1;
 		if (st != MTLCommandBufferStatusCompleted) {
+			const char* why = _refused ?: f.why ?: "";
+			uint32_t code = f.code ?: er ?: MTLCommandBufferErrorInternal, in = _refused ? _refusedIn : [self vkEncoderOf:f.command];
 			NSDictionary* info = _refused ? @{ NSLocalizedDescriptionKey: [NSString stringWithFormat:@"x86Sim: refused: %s", _refused] } : nil;
 			_error = [[NSError alloc] initWithDomain:MTLCommandBufferErrorDomain code:vk_cb_error(er) userInfo:info];
-			VKLOG("command buffer %llu failed (status %u error %u)", _vkid, st, er);
+			VKLOG("command buffer %llu failed (status %u error %u code %u, encoder %d of %u)", _vkid, st, er, code, (int)in, _nencs);
+			// every app reads the same few places: work that was dropped with its app takes none from the living
+			if (!vkmtl_client_gone(_queue->_order.client)) vk_carry_failure_tell(t0, t1, code, in, _nencs, why);
 			if (_waitms && er == MTLCommandBufferErrorTimeout) VKLOG("command buffer %llu: a wait for an event gave up "
 				"(its shortest limit: %u ms, asked for as %u)", _vkid, _waitms, _waitasked);
 		}
@@ -3513,10 +3700,16 @@ static MTLCommandBufferError vk_cb_error(uint32_t er) {
 		done = [_completed copy];
 		[_completed removeAllObjects];
 	}
+	// which of its signals came before it failed: what waits for those runs on, and a Lock has to wait for it
+	if (st != MTLCommandBufferStatusCompleted && !_refused) for (id o in [NSSet setWithArray:_keep])
+		if ([o isKindOfClass:[VKMTLSharedEvent class]]) [o vkRunsValue:[o signaledValue]];
 	// the GPU is done with the surfaces: CPU locks may go ahead (before the handlers: they may read them too)
-	_Atomic uint32_t* pend = _nsurfs ? vk_pending() : NULL;
-	for (uint32_t i = 0; pend && i < _nsurfs; i++) atomic_fetch_sub(&pend[_surfs[i] % IOSURF_PENDING_N], 1);
+	pthread_mutex_lock(&g_runs_lock);
+	surf_work* work = _nsurfs && g_sock >= 0 ? vk_work() : NULL;
+	for (uint32_t i = 0; work && i < _nsurfs; i++) surf_work_done(work, SURF_WORK_METALHOSTD, _surfs[i]);
 	free(_surfs); _surfs = NULL; _nsurfs = 0;
+	if (runs_done(&g_runs, &_runs, st == MTLCommandBufferStatusCompleted)) vk_surfaces_move();
+	pthread_mutex_unlock(&g_runs_lock);
 	for (MTLCommandBufferHandler h in done) h((id<MTLCommandBuffer>)self);
 	[done release];
 	[_keep removeAllObjects];
@@ -3537,15 +3730,16 @@ static MTLCommandBufferError vk_cb_error(uint32_t er) {
 }
 @end
 
-static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double start, double end) {
+static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double start, double end, vk_failure f) {
 	pthread_mutex_lock(&g_inflight_lock);
 	VKMTLCommandBuffer* cb = [g_inflight[@(cbid)] retain];
 	[g_inflight removeObjectForKey:@(cbid)];
 	pthread_mutex_unlock(&g_inflight_lock);
-	if (!cb) { VKLOG("completion for unknown command buffer %llu", cbid); return; }
+	if (!cb) { VKLOG("completion for unknown command buffer %llu", cbid); free(f.why); return; }
 	VKTRACE("cb %llu done: status %u", cbid, status);
 	dispatch_async(g_completion_queue, ^{
-		@autoreleasepool { [cb finishWithStatus:status error:error start:start end:end]; }
+		@autoreleasepool { [cb finishWithStatus:status error:error start:start end:end failure:f]; }
+		free(f.why);
 		[cb release];
 	});
 }
@@ -3559,57 +3753,99 @@ static void vk_cb_done(uint64_t cbid, uint32_t status, uint32_t error, double st
 	return [(id<MTLCommandBuffer>)[[VKMTLCommandBuffer alloc] initWithQueue:self retained:NO] autorelease];
 }
 - (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor*)d {
-	if (d.errorOptions != MTLCommandBufferErrorOptionNone)
-		VK_GAP_ONCE("a command buffer's errorOptions %#lx: its error has no per-encoder status", (unsigned long)d.errorOptions);
 	return [(id<MTLCommandBuffer>)[[VKMTLCommandBuffer alloc] initWithQueue:self retained:d.retainedReferences] autorelease];
 }
 - (instancetype)init {
 	self = [super init];
-	pthread_mutex_init(&_olock, NULL);
+	vkmtl_queue_begin(&_order, t_client, self);
 	return self;
 }
 - (void)vkEnqueue:(VKMTLCommandBuffer*)cb {
-	pthread_mutex_lock(&_olock);
-	if (!cb->_enqueued && !cb->_ready) {   // (_ready: committed, maybe sent already)
-		cb->_enqueued = YES;
-		cb->_onext = nil;
-		if (_otail) _otail->_onext = cb; else _ohead = cb;
-		_otail = cb;
-		VKTRACE("enqueue cb %llu on queue %llu", cb->_vkid, _vkid);
-	}
-	pthread_mutex_unlock(&_olock);
+	pthread_mutex_lock(&_order.lock);
+	cb->_turn.of = cb;
+	if (vkmtl_turn_take(&_order, &cb->_turn)) VKTRACE("enqueue cb %llu on queue %llu", cb->_vkid, _vkid);
+	pthread_mutex_unlock(&_order.lock);
 }
 - (void)vkRemove:(VKMTLCommandBuffer*)cb {
-	pthread_mutex_lock(&_olock);
-	VKMTLCommandBuffer* prev = nil;
-	for (VKMTLCommandBuffer* c = _ohead; c; prev = c, c = c->_onext) {
-		if (c != cb) continue;
-		if (prev) prev->_onext = c->_onext; else _ohead = c->_onext;
-		if (_otail == c) _otail = prev;
-		break;
-	}
-	cb->_enqueued = NO;
-	pthread_mutex_unlock(&_olock);
+	pthread_mutex_lock(&_order.lock);
+	vkmtl_turn_leave(&_order, &cb->_turn);
+	pthread_mutex_unlock(&_order.lock);
 	[self vkFlush];
 }
-// send the committed command buffers at the head of the enqueue order
+// send the committed command buffers at the head of the enqueue order; once the app is gone, end every committed one
 - (void)vkFlush {
-	pthread_mutex_lock(&_olock);
-	while (_ohead && _ohead->_ready) {
-		VKMTLCommandBuffer* c = _ohead;
-		_ohead = c->_onext;
-		if (!_ohead) _otail = nil;
-		c->_onext = nil; c->_enqueued = NO;
+	pthread_mutex_lock(&_order.lock);
+	bool drop;
+	for (vkmtl_turn* t; (t = vkmtl_turn_next(&_order, &drop));) {
+		VKMTLCommandBuffer* c = t->of;
+		if (drop && !c->_refused) {
+			c->_refused = strdup("its app is gone");
+			c->_refusedIn = VKMTL_CARRY_NO_ENCODER;
+		}
 		[c vkSend];
 	}
-	if (_ohead) VKTRACE("queue %llu: cb %llu waits for cb %llu (enqueued before it, not committed)", _vkid, _otail->_vkid, _ohead->_vkid);
-	pthread_mutex_unlock(&_olock);
+	if (_order.first) VKTRACE("queue %llu: cb %llu waits for cb %llu (enqueued before it, not committed)", _vkid,
+		((VKMTLCommandBuffer*)_order.last->of)->_vkid, ((VKMTLCommandBuffer*)_order.first->of)->_vkid);
+	pthread_mutex_unlock(&_order.lock);
 }
 - (void)insertDebugCaptureBoundary {}
 - (void)setMaxCommandBufferCount:(NSUInteger)n { _max = n; }
 - (NSUInteger)maxCommandBufferCount { return _max; }
-- (void)dealloc { vk_send(VKMTL_OBJ_DEL, &_vkid, 8); pthread_mutex_destroy(&_olock); [super dealloc]; }
+- (void)dealloc { vkmtl_queue_end(&_order); vk_send(VKMTL_OBJ_DEL, &_vkid, 8); [super dealloc]; }
 @end
+
+// The apps (vkmtl_client.h). metalhostd.m says whose events and work a thread is handling, and when an app is gone.
+vkmtl_client* VKMTLClientEnter(vkmtl_client* client) {
+	vkmtl_client* before = t_client;
+	t_client = client;
+	return before;
+}
+static void vk_queue_drop(void* queue) {
+	VKMTLCommandQueue* q = queue;
+	[q vkFlush];
+	if (g_vk_abandon) vk_send(VKMTL_QUEUE_ABANDON, &q->_vkid, 8);
+}
+void VKMTLClientGone(vkmtl_client* client) {
+	if (!client || vkmtl_client_gone(client)) return;
+	uint32_t n = 0;
+	pthread_mutex_lock(&g_inflight_lock);
+	for (NSNumber* k in g_inflight) n += ((VKMTLCommandBuffer*)g_inflight[k])->_queue->_order.client == client;
+	pthread_mutex_unlock(&g_inflight_lock);
+	if (!vkmtl_client_end(client, vk_queue_drop)) return;
+	vk_event_waits_end(client);
+	if (n) VKLOG("pid %d is gone with %u command buffers not done: those that are not at the GPU are dropped", client->pid, n);
+}
+// Should a connection's end not reach us, its app's does: while command buffers are on their way, the processes they are of
+// are looked at every 2 s. This never ends work of a process that lives (one that could not be found when it sent its first
+// message is not looked at: vkmtl_client.found), nor work at the GPU. It misses an app whose pid is in use again, or that
+// nobody has reaped yet, and with more than MOST apps at work at once some of them.
+static _Atomic BOOL g_watching;
+static void vk_watch_clients(void) {
+	if (atomic_load_explicit(&g_watching, memory_order_relaxed) || atomic_exchange(&g_watching, YES)) return;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_global_queue(0, 0), ^{
+		enum { MOST = 64 };
+		vkmtl_client* of[MOST];
+		int n = 0;
+		atomic_store(&g_watching, NO);
+		pthread_mutex_lock(&g_inflight_lock);
+		const BOOL any = g_inflight.count != 0;
+		for (NSNumber* k in g_inflight) {
+			vkmtl_client* c = ((VKMTLCommandBuffer*)g_inflight[k])->_queue->_order.client;
+			int i = 0;
+			while (i < n && of[i] != c) i++;
+			if (c && c->found && i == n && n < MOST) of[n++] = vkmtl_client_retain(c);
+		}
+		pthread_mutex_unlock(&g_inflight_lock);
+		for (int i = 0; i < n; i++) {
+			if (!vkmtl_client_gone(of[i]) && kill(of[i]->pid, 0) != 0 && errno == ESRCH) {
+				VKLOG("pid %d is gone and its connection's end did not come", of[i]->pid);
+				VKMTLClientGone(of[i]);
+			}
+			vkmtl_client_release(of[i]);
+		}
+		if (any) vk_watch_clients();
+	});
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // Device
@@ -5740,12 +5976,12 @@ static void vk_borrow_device_methods(void) {
 // leaves it open (the segment header's continuation and "more" bytes), so the encoder begins and ends once, where the
 // segment says. A segment with none of these goes to the decoder as it is. The hook wraps whatever decoder is there
 // when it is made, so other client streams cut the same way (their hooks made earlier) still see their commands.
-// A bind or threadgroup memory length is recorded on the encoder (vk_tile_record). At dispatchThreadsPerTile: with a
-// tile render pipeline bound (setRenderPipelineState: keeps it), the slots set since the last such dispatch go to
-// mtlvk's tile stage through the encoder's own setTile* and setThreadgroupMemoryLength:offset:atIndex: calls
-// (vk_tile_send; mtlvk refuses tile threadgroup memory by name), then the dispatch. So an encoder that only binds sends
-// mtlvk nothing, and a dispatch with no tile render pipeline bound fails the command buffer by name
-// (VKMTL_C_RE_REFUSE).
+// A bind is recorded on the encoder (vk_tile_record). At dispatchThreadsPerTile: with a tile render pipeline bound
+// (setRenderPipelineState: keeps it), the slots set since the last such dispatch go to mtlvk's tile stage through the
+// encoder's own setTile* calls (vk_tile_send), then the dispatch. So an encoder that only binds sends mtlvk nothing, and
+// a dispatch with no tile render pipeline bound fails the command buffer by name (VKMTL_C_RE_REFUSE). A threadgroup
+// memory length goes to a native mtlvk at once, as fragment functions read it too; for a plain one, which refuses it by
+// name, it is recorded like a bind, so an encoder that only sets it completes there.
 
 static IMP g_tile_rpd, g_tile_render;
 static void (*g_tile_decode)(id, SEL, const uint8_t*, id);
@@ -5877,7 +6113,7 @@ static void vk_tile_record(VKMTLRenderCommandEncoder* e, const char* kind, uint3
 }
 
 // At a dispatch with a tile render pipeline bound: the slots set since the last such dispatch, to mtlvk's tile stage
-// (stage 4) through the encoder's own calls. Threadgroup memory goes too: mtlvk refuses it by name (C_RE_TGMEM).
+// (stage 4) through the encoder's own calls. Threadgroup memory is among them for a plain mtlvk only (XT_TGMEM below).
 static void vk_tile_send(VKMTLRenderCommandEncoder* e) {
 	id<MTLRenderCommandEncoder> re = (id<MTLRenderCommandEncoder>)e;
 	NSDictionary* r = objc_getAssociatedObject(e, &g_tile_record_key);
@@ -5909,6 +6145,14 @@ static void vk_tile_send(VKMTLRenderCommandEncoder* e) {
 			VKLOG("tile stage %s: a record metalhostd did not write", k.UTF8String);
 	}
 	[dirty removeAllObjects];
+}
+
+// What the app's descriptor names of its tiles, into the pass, which goes to mtlvk as the encoder ends (vkmtl_tile_pass)
+static void vk_tile_pass(VKMTLRenderCommandEncoder* e, const struct xt_pass* c) {
+	e->_tileWidth = c->tile_width;
+	e->_tileHeight = c->tile_height;
+	e->_imageblockSampleLength = c->sample_length;
+	e->_threadgroupMemoryLength = c->threadgroup_length;
 }
 
 static void vk_tile_apply(VKMTLRenderCommandEncoder* e, id deser, uint32_t type, const uint8_t* p, uint64_t n) {
@@ -5963,7 +6207,10 @@ static void vk_tile_apply(VKMTLRenderCommandEncoder* e, id deser, uint32_t type,
 	case XT_TGMEM: {
 		struct xt_tgmem c;
 		memcpy(&c, p, sizeof c);
-		vk_tile_record(e, "threadgroup", c.index, @[ @(c.length), @(c.offset) ]);
+		if (g_vk_native)
+			[(id<MTLRenderCommandEncoder>)e setThreadgroupMemoryLength:c.length offset:c.offset atIndex:c.index];
+		else
+			vk_tile_record(e, "threadgroup", c.index, @[ @(c.length), @(c.offset) ]);
 		return;
 	}
 	case XT_DISPATCH: {
@@ -5975,6 +6222,7 @@ static void vk_tile_apply(VKMTLRenderCommandEncoder* e, id deser, uint32_t type,
 		else if (c.depth != 1)
 			snprintf(t, sizeof t, "dispatchThreadsPerTile:{%u, %u, %u}: a depth other than 1", c.width, c.height, c.depth);
 		else {
+			if (!g_vk_native) vk_tile_pass(e, &e->_asked);
 			vk_tile_send(e);
 			[(id<MTLRenderCommandEncoder>)e dispatchThreadsPerTile:MTLSizeMake(c.width, c.height, 1)];
 			return;
@@ -5985,11 +6233,17 @@ static void vk_tile_apply(VKMTLRenderCommandEncoder* e, id deser, uint32_t type,
 	case XT_PASS: {
 		struct xt_pass c;
 		memcpy(&c, p, sizeof c);
-		// the pass goes to mtlvk as the encoder ends (vkmtl_tile_pass)
-		e->_tileWidth = c.tile_width;
-		e->_tileHeight = c.tile_height;
-		e->_imageblockSampleLength = c.sample_length;
-		e->_threadgroupMemoryLength = c.threadgroup_length;
+		// A plain mtlvk refuses a pass that has any of the four, and an encoder that only sets a threadgroup memory
+		// length draws the same without them: there they wait for a tile dispatch
+		if (g_vk_native) vk_tile_pass(e, &c);
+		else e->_asked = c;
+		return;
+	}
+	case XT_PASS_COUNTS: {
+		struct xt_pass_counts c;
+		memcpy(&c, p, sizeof c);
+		e->_pass.defaultRasterSampleCount = c.raster_samples;
+		e->_visType = c.visibility_type;
 		return;
 	}
 	case XT_REFUSE: {
@@ -6109,6 +6363,7 @@ static void vk_make_device(void) {
 		dispatch_source_set_event_handler(src, ^{ @autoreleasepool { vk_dump_shared(); } });
 		dispatch_resume(src);
 	}
+	vk_work();  // before any client has a device: what a metalhostd before this one counted is dead
 	g_verbose = getenv("X86SIM_VKMTL_LOG") != NULL;
 	g_dump_libs = getenv("X86SIM_VKMTL_DUMP") != NULL;
 	vk_hook_constant_values();
@@ -6146,6 +6401,7 @@ static void vk_make_device(void) {
 	g_vk_fmt_holds = (features & VKMTL_FEATURE_FMT_HOLDS) != 0;
 	g_vk_event_wait = (features & VKMTL_FEATURE_EVENT_WAIT) != 0;
 	g_vk_visibility = (features & VKMTL_FEATURE_VISIBILITY) != 0;
+	g_vk_abandon = (features & VKMTL_FEATURE_QUEUE_ABANDON) != 0;
 	free(r);
 	// MTLDeviceFeatureProfile: 10001 = Mac2 + Common3 (a non-Apple GPU Mac: no tile shaders/imageblocks).
 	// The client derives its GPU families and limits from this value alone (docs/protocols/METAL.md section 1).
@@ -6454,9 +6710,8 @@ VK_STAGE_TEXTURES(Mesh, VKMTL_MESH_STAGE_MESH)
 @end
 
 // The tile stage of a render encoder (MTL4 render encoders replay theirs here too, and the simulator client's reach it
-// through vk_tile_send): every call reaches mtlvk's tile stage (conn/tile.rs: a native build runs the tile function,
-// the plain build refuses tile pipelines by name, and tile threadgroup memory is refused by name); none is dropped as an
-// unknown selector.
+// through vk_tile_send): every call reaches mtlvk's tile stage (conn/tile.rs: a native build runs the tile function, the
+// plain build refuses tile pipelines and tile threadgroup memory by name); none is dropped as an unknown selector.
 @implementation VKMTLRenderCommandEncoder (VKTile)
 - (void)setTileBuffer:(id<MTLBuffer>)b offset:(NSUInteger)o atIndex:(NSUInteger)i { [self vkBuffer:b offset:o stage:VKMTL_TILE_STAGE index:i]; }
 - (void)setTileBuffers:(const id<MTLBuffer> __unsafe_unretained*)bs offsets:(const NSUInteger*)os withRange:(NSRange)r {
@@ -6471,6 +6726,16 @@ VK_STAGE_TEXTURES(Tile, VKMTL_TILE_STAGE)
 	[self cmd:VKMTL_C_RE_DISPATCH_TILE data:c size:sizeof(c)];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)n offset:(NSUInteger)o atIndex:(NSUInteger)i {
+	if (n) _tileMemory = YES;
+	// Each encoder of a parallel one, or of a pass that was suspended, is a pass of its own to mtlvk, whose tiles' memory
+	// begins at zero. Where an earlier encoder of the pass had some, this one's length goes as 0: mtlvk then refuses the
+	// tile functions and the draws that take the argument, and an encoder that only sets it runs.
+	if (n && _goesOn && _cb->_tileMemory) {
+		VK_GAP_ONCE("setThreadgroupMemoryLength:offset:atIndex: in a later encoder of a parallel render encoder or in a resumed "
+		            "pass, where an earlier encoder of the pass set one: the tiles' threadgroup memory is not carried across, so "
+		            "what takes the argument is refused as having no memory");
+		n = o = 0;
+	}
 	uint32_t c[4] = { VKMTL_TILE_STAGE, (uint32_t)i, (uint32_t)n, (uint32_t)o };
 	[self cmd:VKMTL_C_RE_TGMEM data:c size:sizeof(c)];
 }

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Tests tools/native/isim on any Linux host, without Darling or a runtime: a stand-in Darling install in a temporary
-# ISIM_WORK (bin/darling runs view/fakesim.py as the device, with its openurl queue; bin/darlingserver is a copy of
-# sleep that marks the device's mount namespace), so the real build.sh, darling-holder.sh and openurl.py paths run:
+# ISIM_WORK (bin/darling runs view/fakesim.py as the device, with its openurl queue, beside a process that looks like
+# the darlingserver of its prefix and marks the device's mount namespace), so the real build.sh, darling-holder.sh and
+# openurl.py paths run:
 # boot, status, shot, install (an .app; also apps/hello, built, when there is a toolchain), launch, dev check,
 # pbcopy / pbpaste, suspend / resume (when the systemd user manager runs), stop, and the times of the no-op commands
 # (the target is 50 ms).
@@ -64,14 +65,17 @@ timeit() { # timeit NAME CMD...: median of RUNS runs
 # the stand-in Darling: /opt is $W/dinst/opt in the holder's namespace
 D=$W/dinst/opt/isim/darling/bin
 mkdir -p "$D" "$ISIM_DEVICE/data" "$ISIM_DEVICE/LaunchDaemons"
-cp "$(command -v sleep)" "$D/darlingserver"
+# darlingserver has its name and its prefix as its first argument: python, which runs that directory's __main__.py
+ln -s "$(python3 -c "import sys; print(sys.executable)")" "$D/darlingserver"
+mkdir -p "$DPREFIX"
+echo "import time; time.sleep(2**31 - 1)" > "$DPREFIX/__main__.py"
 cat > "$D/darling" << EOF
 #!/bin/bash
 # stand-in for Darling's launcher (tools/native/test-isim.sh)
 case \$1 in
 shell)
 	dev=\${2#/Volumes/SystemRoot}; dev=\${dev%/boot.sh}
-	exec unshare -m bash -c '/opt/isim/darling/bin/darlingserver 2147483647 & echo \$! > "\$1/.fake-ds"
+	exec unshare -m bash -c '(exec -a darlingserver /opt/isim/darling/bin/darlingserver "$DPREFIX") & echo \$! > "\$1/.fake-ds"
 		python3 "\$2" "\$1" --openurl --home-log --size 390x844 2> "\$1/fakesim.err" & echo \$! > "\$1/.fake-sim"
 		wait' sh "\$dev" "$N/view/fakesim.py" ;;
 shutdown)
@@ -125,6 +129,12 @@ check "Spotlight uses this runtime" test "$(readlink "$DPREFIX/$fw")" = "/Volume
 check "status: up" "$I" status
 expect "status says up" "$DEVN: up"
 expect "status counts the container" "container: 3 processes"
+# the native compiler's container runs the same program with a prefix of its own
+mkdir "$T/metal-prefix" && cp "$DPREFIX/__main__.py" "$T/metal-prefix/"
+(exec -a darlingserver "$D/darlingserver" "$T/metal-prefix") & cp=$!
+bash -c '. "$1/cores.sh"; is_server "$2" "$3" && ! is_server "$4" "$3" && ! is_server 0 "$3"' sh "$N" "$(cat "$ISIM_DEVICE/.fake-ds")" "$DPREFIX" "$cp" &&
+	echo "ok    the compiler's container is not taken for the phone's" || { echo "FAIL  the compiler's container is taken for the phone's"; fails=$((fails + 1)); }
+kill "$cp"
 timeit "boot (already up)" "$I" boot
 timeit "status (up)" "$I" status
 check "shot" "$I" shot "$T/shot.png"

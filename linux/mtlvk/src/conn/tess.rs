@@ -198,7 +198,7 @@ impl State {
                 if KNOBS.log_passes {
                     eprintln!("mtlvk:   draw patches {} from {} x{} ({} control points) {:?}", d.patch_count, d.patch_start, d.instance_count, d.control_points, self.tess[&pipeline]);
                 }
-                self.counted(enc, |enc| enc.draw_patches(d.control_points, d.patch_start, d.patch_count, None, d.instance_count, d.base_instance))
+                enc.draw_patches(d.control_points, d.patch_start, d.patch_count, None, d.instance_count, d.base_instance)
                     .map_err(|err| format!("patch draw with {name}: {err}"))
             }
             _ => Err(format!("unknown tessellation command {kind}")),

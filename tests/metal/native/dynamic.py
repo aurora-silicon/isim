@@ -37,7 +37,9 @@ FUNCTIONS = 0x39
 # imgwci through pointer code IMAGE_TABLE, Apple's slot 50: one PBE descriptor
 # per position of its texture table (slot 49), every texture the stage reads
 # or writes in Metal slot order. u8 version 1, then u32 the written textures
-# as Metal slots, a subset of the fragment's textures. The driver fills a
+# as Metal slots, a subset of the fragment's textures. Version 2, where one is
+# not written as a 2D (or 1D) texture: then u32 those written as an array, as a
+# cube, as a 3D texture (accept form IMT). The driver fills a
 # written position from the texture's storage descriptor and every other one
 # with a null PBE. Present exactly when the fragment's pointer table has
 # IMAGE_TABLE; needs PIXEL flag WRITES_MEMORY (FW).
@@ -56,8 +58,9 @@ LOAD_VERTEX_COUNT = 248
 LOAD_ATTRIBUTE_STRIDE = 249
 # Load binding 239 (mesh.py, mesh_tess.md): the mesh stage's 4 uniform halves take the address of
 # the draw's {x, y, z} threadgroup grid, where a mesh program that reads threadgroups_per_grid
-# finds it (agx3_patch.grid_patch).
-LOAD_MESH_GRID = 239
+# finds it (agx3_patch.grid_patch). In the object stage of G17S (form OGS) offset 0 is the same, and offset
+# MESH_GRID_THREADS the address of the {x, y, z} threads of the object threadgroups (mesh.object_grid).
+LOAD_MESH_GRID, MESH_GRID_THREADS = 239, 8
 # Load binding 238 (tile.py): 2 uniform halves of a tile function take the byte offset the
 # application gave its [[threadgroup(n)]] argument, the argument record DISPATCH v4 names.
 LOAD_THREADGROUP_OFFSET = 238
@@ -97,8 +100,13 @@ ALPHA_TO_COVERAGE, ALPHA_TO_ONE, PER_SAMPLE, DISCARD = 1 << 3, 1 << 4, 1 << 5, 1
 WRITES_MEMORY, EARLY_TESTS = 1 << 8, 1 << 9
 # The fragment owns the gate and every pixel class: Apple's loader releases
 # none (GPU_METADATA_2 root field 1 absent, release 0), so the driver's loader
-# has no PIXREL. For drivers that accept PO (check_owned).
+# has no PIXREL. For drivers that accept PO (check_owned), and with EARLY_TESTS
+# OE (recipes.owned_writes).
 OWNS_PIXEL = 1 << 10
+# A vertex, mesh or object function stores to device buffers
+# (ISIM_RECIPE_VERTEX_WRITES_MEMORY). For drivers that accept VW
+# (check_vertex_writes).
+VERTEX_WRITES_MEMORY = 1 << 11
 # Fragment pointer to the viewport depth-range table (Apple slot 35), one of
 # the depth/stencil/sample load bindings reserved for owner (d).
 DEPTH_RANGE = 244
@@ -210,6 +218,7 @@ def _loads(text, count):
             literal = bytes(_values(m[5], offset))
         elif not (binding in (45, LOAD_VERTEX_COUNT, BLEND_CONSTANT, LOAD_MESH_GRID,
                               LOAD_THREADGROUP_OFFSET) and not m[4] and not m[5]
+                  or binding == LOAD_MESH_GRID and offset == MESH_GRID_THREADS and not m[5]
                   or binding < MAX_BUFFERS and m[4]):
             raise ValueError("invalid load source")
         yield start, size, binding, offset, literal
@@ -318,11 +327,18 @@ def tess_record(tessellation, layouts=()):
 
 def images_record(specs):
     """Record IMAGES: u8 version 1, u32 the fragment's written textures
-    (Metal slots). Present exactly when the fragment writes textures."""
+    (Metal slots); or version 2 and three masks more, images.Types. Present
+    exactly when the fragment writes textures."""
     if specs and specs[0].get("images"):
         raise ValueError("unsupported vertex texture writes")
     written = specs[1].get("images", 0) if len(specs) > 1 else 0
-    return [(IMAGES, pack("<BI", 1, written))] if written else []
+    if not written:
+        return []
+    types = specs[1].get("image_types", (0, 0, 0))
+    layered, cube, volume = types
+    if (layered | cube | volume) & ~written or (layered | cube) & volume:
+        raise ValueError("invalid types of the written textures")
+    return [(IMAGES, pack("<B4I", 2, written, *types) if any(types) else pack("<BI", 1, written))]
 
 
 def heaps(spec):
@@ -385,7 +401,7 @@ def release_ok(written, release):
     ``written``: gate bit 9; from bit 2, two bits per colour partition, which
     the loader releases unless the fragment orders that partition itself
     (bindings.loader_mask); bits 0-1 for coverage (clear bit 0: sample mask;
-    Borealis keys Xgc's class 1 on 0x2f0). 0 is a pipeline with no fragment
+    both clear: the fragment keeps class 1 too, and orders a colour). 0 is a pipeline with no fragment
     stage. The ordered partitions need not be the written slots: a read-only
     [[color(n)]] and raster_order_group(n) order other partitions."""
     if not release:
@@ -395,7 +411,7 @@ def release_ok(written, release):
     except ValueError:
         return False
     if not written:
-        return not release & ~0x2ff and release & 0xfc == 0xfc and ((release & 3) in (2, 3) or release == 0x2f0)
+        return not release & ~0x2ff and release & 0xfc == 0xfc and (release & 3) in (2, 3)
     return bool(partitions)
 
 
@@ -441,6 +457,18 @@ def tile_plain(chip, accept):
     return tile_compute(chip, accept) and "TR" in accept[0]
 
 
+def tile_samples(chip, accept):
+    """Whether a driver draws a tile function in a pass with several samples a pixel: form TMS, DISPATCH v1. Such a
+    driver has tile_plain() too, so tile_air.py has seen every function that needs its threads together."""
+    return tile_plain(chip, accept) and "TMS" in accept[0]
+
+
+def tile_layers(chip, accept):
+    """Whether a driver draws a tile function in every layer of a layered pass: form TLA, DISPATCH flag 4. Such a driver
+    has tile_plain() too, so tile_air.py has seen every function that needs its threads together."""
+    return tile_plain(chip, accept) and "TLA" in accept[0]
+
+
 def tile_local(chip, accept):
     """How a driver wants a tile function with barriers drawn (DISPATCH v4), or 0 for one that
     takes none: 1 the triangle, 2 the strip. A driver of a chip with the strip names one of them,
@@ -457,6 +485,10 @@ def check_linkage(blob, accept):
         raise ValueError(f"driver accepts linkage 1, worker emits linkage {version}")
     if version == 2 and {0xF4, 0xF5} & set(blob[7::2]):
         check_barycentric(accept)
+    codes = blob[7::2] if version == 2 else b""
+    # Z has its place behind 1/W, or first without it. Behind anything else it needs a driver that says CO.
+    if 0xF1 in codes and codes.index(0xF1) != int(codes[0] == 0xF0) and "CO" not in accept[0]:
+        raise ValueError("driver accepts no depth coefficient behind other bindings (CO)")
 
 
 def check_barycentric(accept):
@@ -484,11 +516,21 @@ def check_fragment_writes(accept, flags=WRITES_MEMORY, attachment=False):
         raise ValueError("driver accepts no fragment memory writes under Apple's depth mode (FD)")
 
 
-def check_texture_writes(accept):
+def check_vertex_writes(accept):
+    """Refuse, by name, a vertex, mesh or object function that stores to device
+    memory for a driver that would not know the draw writes memory (VW)."""
+    if "VW" not in accept[0]:
+        raise ValueError("driver accepts no vertex, mesh or object memory writes (VW)")
+
+
+def check_texture_writes(accept, types=(0, 0, 0)):
     """Refuse, by name, a fragment that writes textures (record IMAGES,
-    pointer code IMAGE_TABLE) for a driver that cannot fill its image table."""
+    pointer code IMAGE_TABLE) for a driver that cannot fill its image table,
+    or not for the ``types`` of its textures (images.Types)."""
     if IMAGES not in accept[1]:
         raise ValueError(f"driver accepts no fragment texture writes (record IMAGES, {IMAGES:02x})")
+    if any(types) and "IMT" not in accept[0]:
+        raise ValueError("driver accepts no fragment writes to array, cube or 3D textures (IMT)")
 
 
 def check_owned(accept):
@@ -496,6 +538,36 @@ def check_owned(accept):
     OWNS_PIXEL, release 0) for a driver whose loader always releases some."""
     if "PO" not in accept[0]:
         raise ValueError("driver accepts no fragment that owns every pixel class (PO)")
+
+
+def check_kept_classes(accept, release):
+    """Refuse, by name, a fragment that keeps pixel classes 0 and 1 and orders
+    another colour partition than the first, or several, for a driver whose
+    loader knows only the form with the first (0x2f0)."""
+    if release and not release & 3 and release != 0x2f0 and "PC1" not in accept[0]:
+        raise ValueError("driver accepts no fragment that keeps pixel class 1 beside several colours (PC1)")
+
+
+def check_table_inputs(accept, records):
+    """Refuse, by name, a fragment with function tables that reads the viewport
+    depth ranges (code DEPTH_RANGE in record FUNCTIONS' pointer table) for a
+    driver whose table holds buffers alone."""
+    if "FTZ" not in accept[0] and any(tag == FUNCTIONS and DEPTH_RANGE in p[13:13 + p[12]] for tag, p in records):
+        raise ValueError("driver accepts no depth ranges beside a fragment's function tables (FTZ)")
+
+
+def check_constant_spills(accept, specs, records=()):
+    """Refuse, by name, a stage whose constant program spills registers behind its
+    inputs for a driver that takes only a frame of inputs. Record FUNCTIONS
+    carries the inputs from half 64 on of the stage with function tables."""
+    from linkage import input_frame
+    linked = sum(int.from_bytes(p[4:12], "little").bit_count() for tag, p in records if tag == FUNCTIONS)
+    for s in specs:
+        live = _u64(s["live"]).bit_count() + sum(w.bit_count() for w in s.get("live_high", ()))
+        if s.get("record_pointers"):
+            live += linked
+        if s["pre_scratch"] > input_frame(live) and "CSP" not in accept[0]:
+            raise ValueError(f"driver accepts no constant program that spills ({s['pre_scratch']} bytes) (CSP)")
 
 
 def check_calls(accept):
@@ -632,7 +704,7 @@ def encode(specs, formats, masks, samples, buffers, classes, release, packed, re
         raise ValueError("invalid native recipe")
     if (len(specs) != (2 if release or owned else 1) or samples not in (SAMPLES if PIXEL in tags else (1, 4))
             or not 0 <= buffers <= MAX_BUFFERS or packed not in (0, 1)
-            or not (not release and (classes or reader) and not pix_flags & EARLY_TESTS if owned
+            or not (not release and (classes or reader) and not (DISPATCH in tags and pix_flags & EARLY_TESTS) if owned
                     else release_ok(classes, release))):
         raise ValueError("invalid native recipe")
     if dict(records).get(ARGUMENTS) != dict(arguments(specs)).get(ARGUMENTS):

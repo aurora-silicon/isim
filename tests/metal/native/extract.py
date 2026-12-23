@@ -5,7 +5,20 @@ from pathlib import Path
 from struct import error as StructError, unpack_from
 
 METADATA = ("GPU_METADATA", "GPU_LD_MD", "GPU_ARCH_LD_MD", "GPU_METADATA_2")
-CHIPS = {"g15s": 419, "g16g": 403, "g17p": 323, "g17s": 355}
+# The targets of Apple's compiler (`applegpu_<name>`) for the GPUs Borealis runs on, with the Mach-O cpusubtype it writes:
+# M3, M3 Pro and M3 Max, M4, A18 Pro (and M4 Pro and Max, as Borealis runs them), M5, M5 Pro and M5 Max. A Max has no
+# target of its own, the compiler knows none: it uses the Pro's (gpuchip.name says so for a Mac).
+CHIPS = {"g15g": 275, "g15s": 419, "g16g": 403, "g17p": 323, "g17g": 339, "g17s": 355}
+# The targets of the AGX3C encoding. What a target of it needs here is the same for both: Apple's compiler writes the
+# same code for g17g and g17s. No g15g or g17g code has run on an M3 or an M5 yet: compiled and imported on a PC only.
+AGX3C = frozenset({"g17g", "g17s"})
+
+
+def isa_of(chip):
+    """The instruction encoding of a target, as Borealis' decoder tables name it."""
+    return "agx3c" if chip in AGX3C else "agx3b"
+
+
 # A stage's constant program, by the name its symbol (with a leading "_") and its GPU_METADATA field 26 entry
 # carry. Apple's compiler names it "<function>.constant_program" and appends ".cfg" when the program has
 # control flow of its own (an `if` on uniform values: cndst, bn, cndend). Either is the stage's one constant
@@ -76,11 +89,11 @@ def check_preamble(chip, stage, prefix):
     # producer precedes END. Require the entire padded prefix, never a
     # matching first instruction of a real constant program.
     if stage == "mesh":
-        if chip == "g17s" and prefix == bytes.fromhex("430007024220a002") + end + nop * 26:
+        if chip in AGX3C and prefix == bytes.fromhex("430007024220a002") + end + nop * 26:
             return
         stage = "vertex"
     if stage in wait:
-        copy = bytes.fromhex(wait[stage][chip == "g17s"])
+        copy = bytes.fromhex(wait[stage][chip in AGX3C])
         if prefix == copy + end + nop * ((60 - len(copy)) // 2):
             return
     raise ValueError(f"{stage} requires an unsupported constant program")

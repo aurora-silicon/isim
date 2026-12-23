@@ -18,7 +18,8 @@
 //! which needs vertex amplification hardware state Borealis does not program); amplification in a rate-mapped
 //! pass; a draw under 2 views with a function that reads `[[amplification_count]]`, or `[[amplification_id]]` outside
 //! an ordinary draw's vertex function (a mesh or patch draw that reads neither is the same for each view: it is replayed
-//! as it is); and, without the native AGX compiler, any amplified draw whose program reads the amplification id
+//! as it is); a draw under 2 views whose vertex, mesh or object function stores to memory ([`once`]: each view would
+//! store again); and, without the native AGX compiler, any amplified draw whose program reads the amplification id
 //! (metal2vulkan's own translation has none).
 use super::*;
 
@@ -45,6 +46,17 @@ impl Uses {
 
 const REFUSED_WORDS: &str = "REFUSED: a draw under vertex amplification with a function that reads [[amplification_count]], or \
                              [[amplification_id]] outside an ordinary draw's vertex function";
+
+/// Before a draw runs again, for the next view or the next zone of a rate map (raster.rs): refused where a function
+/// before the rasterizer stores to memory, which it would do again.
+pub(super) fn once(enc: &RenderCommandEncoder) -> Res<()> {
+    if enc.stores_before_rasterizer() {
+        return Err("REFUSED: a draw replayed for each view of a vertex amplification or each zone of a rate map, with a \
+                    vertex, mesh or object function that writes memory"
+            .into());
+    }
+    Ok(())
+}
 
 pub(super) fn uses(code: &[u8]) -> Uses {
     Uses {
@@ -221,6 +233,9 @@ impl State {
         }
         let layered = cfg!(feature = "native-agx") && a.layered && u.layer;
         for view in 1..=a.count {
+            if view > 1 {
+                once(enc)?;
+            }
             let p = self.amp_variant(id, if u.id { view } else { 1 }, layered)?;
             enc.set_render_pipeline_state(&p).map_err(|e| e.to_string())?;
             self.render_command(enc, kind, &mut Rd::new(body))?;

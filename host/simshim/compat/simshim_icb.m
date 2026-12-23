@@ -946,7 +946,7 @@ static void q_submit(id self, SEL _cmd, const id* cbs, NSUInteger n)
 	q_submit_orig(self, _cmd, cbs, n);
 }
 
-// A command buffer that failed on a refusal noted above: its error names it (MTLSimDriver's has only the code)
+// A command buffer that failed on a refusal noted above: its error names it
 static id (*cb_error_orig)(id, SEL);
 static id cb_error(id self, SEL _cmd)
 {
@@ -957,11 +957,11 @@ static id cb_error(id self, SEL _cmd)
 	if (named) return named;
 	id domain = ((id(*)(id, SEL))objc_msgSend)(e, @selector(domain));
 	NSInteger code = ((NSInteger(*)(id, SEL))objc_msgSend)(e, @selector(code));
-	// the counted form: dictionaryWithObjectsAndKeys: is variadic, and on arm64 a variadic method reads its arguments
-	// from the stack, so through a non-variadic objc_msgSend cast it read garbage (the app died with SIGSEGV)
-	id objs[2] = { why, e }, keys[2] = { @"NSLocalizedDescription", @"NSUnderlyingError" };
-	id info = ((id(*)(id, SEL, const id*, const id*, NSUInteger))objc_msgSend)(CLS(NSDictionary),
-		@selector(dictionaryWithObjects:forKeys:count:), objs, keys, (NSUInteger)2);
+	// over what the error had: the list of encoders of a command buffer with errorOptions stays
+	id info = ((id(*)(id, SEL, id))objc_msgSend)(CLS(NSMutableDictionary), @selector(dictionaryWithDictionary:),
+		((id(*)(id, SEL))objc_msgSend)(e, @selector(userInfo)));
+	((void (*)(id, SEL, id, id))objc_msgSend)(info, @selector(setObject:forKey:), why, @"NSLocalizedDescription");
+	((void (*)(id, SEL, id, id))objc_msgSend)(info, @selector(setObject:forKey:), e, @"NSUnderlyingError");
 	named = info ? ((id(*)(id, SEL, id, NSInteger, id))objc_msgSend)(CLS(NSError), @selector(errorWithDomain:code:userInfo:), domain, code, info) : nil;
 	if (!named) return e;
 	objc_setAssociatedObject(self, &ic_error_key, named, OBJC_ASSOCIATION_RETAIN);

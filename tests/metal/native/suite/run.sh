@@ -4,7 +4,8 @@
 #   ./run.sh plain-<chip> [case-regex]   reference: mtlvk-plain (translation build, SPIR-V) + the same
 #                                        Borealis driver, no native compiler
 #   ./run.sh plain [case-regex]          reference on the system Vulkan driver
-# chip: g15s (M3 Pro), g16g (M4), g17p (Neo), g17s (M5 Pro).
+# chip: g15g (M3), g15s (M3 Pro and Max), g16g (M4), g17p (A18 Pro), g17g (M5), g17s (M5 Pro and Max).
+# g15g and g17g were compiled and imported on a PC only, never run on an M3 or an M5.
 # Native runs need libvulkan_aurora-<chip>.so, overlay-<chip>.json and oncc_client.py (the compiler client) here, and
 # the Mac's own native compiler (oncc) listening on /var/tmp/isim-oncc/<chip>/compiler.sock, or on $ISIM_AGX_SOCKET
 # when that is set. There is no compile bridge: without that socket a native run is refused by name.

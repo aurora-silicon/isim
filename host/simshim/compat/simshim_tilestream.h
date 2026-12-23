@@ -42,9 +42,13 @@ enum {
 	// {u32 length, length bytes of text}: metalhostd fails the command buffer with the text
 	XT_REFUSE,
 	// {u64 tileWidth, tileHeight, imageblockSampleLength, threadgroupMemoryLength} as the encoder's render pass names
-	// them, in front of its first XT_DISPATCH where one is not 0: MetalSerializer's copy of the descriptor has none
+	// them, in front of its first XT_TGMEM or XT_DISPATCH where one is not 0: MetalSerializer's copy of the descriptor
+	// has none
 	XT_PASS,
-	XT_LAST = XT_PASS,
+	// {u32 defaultRasterSampleCount, u32 MTLVisibilityResultType} of the encoder's render pass, its first command where
+	// one is not 0: the same copy has neither
+	XT_PASS_COUNTS,
+	XT_LAST = XT_PASS_COUNTS,
 	XT_RESERVED_LAST = 0x585400ff,
 };
 
@@ -57,6 +61,7 @@ struct xt_tgmem { uint32_t index, length, offset; };
 struct xt_dispatch { uint32_t width, height, depth; };
 struct xt_refuse { uint32_t length; };
 struct xt_pass { uint64_t tile_width, tile_height, sample_length, threadgroup_length; };
+struct xt_pass_counts { uint32_t raster_samples, visibility_type; };
 
 // in front of a tile render pipeline sent through MetalSerializer's render pipeline operation
 #define XT_TILE_RPD_MARKER "x86sim-tile-rpd"
@@ -122,6 +127,7 @@ static inline int xt_payload_ok(uint32_t type, const uint8_t* p, uint64_t n)
 		memcpy(&a, p, 4);
 		return a <= n - sizeof(struct xt_refuse);
 	case XT_PASS: return n >= sizeof(struct xt_pass);
+	case XT_PASS_COUNTS: return n >= sizeof(struct xt_pass_counts);
 	default: return 0;
 	}
 }
@@ -242,8 +248,8 @@ static inline uint32_t xt_tile_bytes(uint32_t format)
 // tile whose pixels fit 32 KB of tile memory, the smallest native chip's: a pixel holds its colours, or
 // imageblockSampleLength where that is more, in steps of 8 bytes. With one sample the tile is square, as the native
 // path's tile passes are; mtlvk begins a pass that dispatches a tile function with this same size (conn/tile.rs
-// `tile_side`; tile_size.tsv holds both to one list). With more samples it is Borealis's own choice, which has at most
-// 2048 samples a tile (agx_select_tile_size): no tile function runs in such a pass, the size is only told.
+// `tile_size`; tile_size.tsv holds both to one list). With more samples it is Borealis's own choice, which has at most
+// 2048 samples a tile (agx_select_tile_size), so 32x16 at four samples.
 static inline void xt_tile_size(const uint32_t formats[XT_TILE_RPD_COLORS], uint32_t samples, uint64_t sample_length,
                                 uint64_t* width, uint64_t* height)
 {

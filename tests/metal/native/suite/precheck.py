@@ -6,7 +6,7 @@ and record which pipelines the worker refuses and why.
 
     python3 -B precheck.py OUT CHIP... [--worker ~/scratch/suite3d/worker-%s] [--jobs 6]
                            [--driver KIT/libvulkan_aurora-%s.so | --accept 'ISR1 ISR2 01 ...']
-                           [--view "view 2 layered 1"]
+                           [--view "view 2 layered 1" | --view "layered 0"]
 
 A driver that exports isim_recipe_accept makes mtlvk send its accept record as a fifth request record, and the
 worker refuses recipes that driver cannot decode. Give the kit's driver (--driver) or its accept string (--accept)
@@ -34,6 +34,7 @@ import wire  # noqa: E402
 
 NAMES = json.loads((Path.home() / "scratch/suite3d/rust_enum_names.json").read_text()) \
     if (Path.home() / "scratch/suite3d/rust_enum_names.json").exists() else None
+ONE_LAYER = " layered 0"     # a mesh pipeline's request in a pass of one layer (conn/mesh.rs one_layer())
 EMPTY = "FunctionConstantValues { by_index: {}, by_name: {} }"
 DATA_TYPES_RS = HERE.parents[3] / "external/metal2vulkan/crates/metal2vulkan-air/src/metal/generated.rs"
 _DATA_TYPES = None
@@ -105,7 +106,9 @@ def records(data):
 def requests(path, suffix=""):
     """(case, vertex, mesh or tile name, fragment name, request bytes, header) for each RPS_NEW, MESH_RPS_NEW,
     TILE_RPS_NEW and CPS_NEW of a case file (request: the reason text when mtlvk refuses before asking the
-    worker). suffix goes on each render header (mtlvk's per-draw driver words, --view)."""
+    worker). suffix goes on each render header (mtlvk's per-draw driver words, --view);
+    ONE_LAYER goes on the mesh headers alone."""
+    one, suffix = (suffix, "") if suffix == ONE_LAYER else ("", suffix)
     libs, funcs = {}, {}
     frag_linked = []  # RPS_LINKED: the next RPS_NEW's fragment linked functions (conn/ftab.rs)
     frag_for = {}  # RPS_LINK: the fragment linked functions of the RPS_NEW of an id, in table order
@@ -208,16 +211,17 @@ def requests(path, suffix=""):
             max_object, _, max_grid, payload = unpack_from("<4I", body, at + 24)
             ml, mn, _, mconsts = funcs[mf]
             fname = funcs[ff][1] if ff else None
-            if not raster or not ff:
-                why = f"{mn}/{fname}: a mesh pipeline without {'a fragment function' if raster else 'rasterization'} is not imported"
-                yield case, mn, fname, why, "mesh refused"
+            if not raster:
+                yield case, mn, fname, f"{mn}/{fname or '?'}: a mesh pipeline without rasterization is not imported", "mesh refused"
                 continue
-            fl, _, _, fconsts = funcs[ff]
             labels_dbg = "[" + ", ".join(f'"{s}"' for s in labels) + "]"
             alpha = f" a2c {int(a2c != 0)} a2o {int(a2o != 0)}" if a2c or a2o else ""
-            text = (f"mesh colors {labels_dbg} depth {df} stencil {sf} samples {samples}{alpha}\nmesh: {mn}\n"
-                    f"frag: {fname}\n")
-            state = f"[{', '.join(colors)}]\n{constants_debug(mconsts)}\nSome({constants_debug(fconsts)})\n"
+            text = f"mesh colors {labels_dbg} depth {df} stencil {sf} samples {samples}{alpha}{one}\nmesh: {mn}\n"
+            frag, frag_lib = "None", b""
+            if ff:
+                text += f"frag: {fname}\n"
+                frag, frag_lib = f"Some({constants_debug(funcs[ff][3])})", libs[funcs[ff][0]]
+            state = f"[{', '.join(colors)}]\n{constants_debug(mconsts)}\n{frag}\n"
             mesh_lib = libs[ml]
             if of:
                 ol, on, _, oconsts = funcs[of]
@@ -225,7 +229,7 @@ def requests(path, suffix=""):
                 state += f"{constants_debug(oconsts)}\n"
                 mesh_lib = b"MOL1" + wire.u32(len(mesh_lib)) + mesh_lib + libs[ol]
             req = wire.text(text) + wire.text(state)
-            for lib in (mesh_lib, libs[fl]):
+            for lib in (mesh_lib, frag_lib):
                 req += wire.u32(len(lib)) + lib
             yield case, mn, fname, req, text.splitlines()[0]
         elif op == wire.TILE_RPS_NEW:
@@ -464,7 +468,8 @@ def main():
     g = p.add_mutually_exclusive_group()
     g.add_argument("--driver", help="the kit's driver for each chip (%%s = chip): send its isim_recipe_accept record")
     g.add_argument("--accept", help="the accept string to send (as isim_recipe_accept), for every chip")
-    p.add_argument("--view", default="", help="mtlvk's per-draw driver words, e.g. 'view 2 layered 1'")
+    p.add_argument("--view", default="", help="mtlvk's per-draw driver words, e.g. 'view 2 layered 1', or 'layered 0' for mesh "
+                   "pipelines in a pass of one layer")
     args = p.parse_args()
     items = []
     for path in sorted((args.out / "cases").glob("*.s3d")):

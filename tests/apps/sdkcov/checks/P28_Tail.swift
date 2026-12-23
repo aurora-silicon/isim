@@ -1,5 +1,5 @@
 // SDK coverage, round 30 wave 2 (P28): public API of the SDK still not referenced by any check after P27
-// (~/scratch/r30/apisurf.py), area: Tail. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
+// (apisurf.py), area: Tail. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
 // Types only the system makes (results, sessions, extension principal protocols an app conforms to in its own
 // extension target) are asserted the way an app meets them: decoded from JSON through their Codable conformance,
 // built by the API that returns them, or (protocols with no app-side instance here) their Swift runtime metadata.

@@ -11,7 +11,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from struct import pack, unpack_from
 
 from bindings import Table
-from extract import CONSTANT_PROGRAMS
+from extract import CONSTANT_PROGRAMS, isa_of
 from relocate import isa, instructions, move, placement
 
 # Pointer-table sources (BufferType.UserBuffer indices) every kernel with a
@@ -43,6 +43,9 @@ PROGRAM_PATCH = 2
 # Fragment tile and pixel ops: fltnorm sources follow the convention
 # (agx3_fltnorm_core.c: kind 23/40, uniform 17/34); pixwait and pixrel take
 # immediates only; lldcol/lstcol colour and mask operands are registers.
+# movmsk moves thread masks and depthf updates depth and stencil, both from
+# immediates and registers alone: a fragment that stores to a buffer takes its
+# helper threads out with the first and its depth test with the second.
 # iself16/iself32 (agx3c): selects with the four generic source operand
 # groups of iseli32 (agx3c_tables.txt), no other uniform operand.
 AUDITED = frozenset("""
@@ -52,7 +55,7 @@ AUDITED = frozenset("""
     bit_and bit_or bit_xor bit_andc inv
     f32add f32mul f32fma f32min f32max fsel fseli32 iseli32 fcmp
     f16add f16mul f16fma i2f u2f f2i f2u int2flt
-    fltnorm lldcol lstcol pixwait pixrel
+    fltnorm lldcol lstcol pixwait pixrel movmsk depthf
 """.split())
 # Register arithmetic: every operand of every form is an immediate, a register
 # or a uniform half named the usual way (operand_fields), in the tables of both
@@ -390,7 +393,7 @@ def layout(chip, text, names, relocs, mesa, linked):
     low one, and the offset counts from main, or from the start of the constant
     program with PROGRAM_PATCH in half. Apple compares a table entry with the
     functions' addresses there when every thread uses the same index."""
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     decoder, buckets = isa(mesa, arch)
     by_name = {v: k for k, v in names.items()}
     if "_agc.main" not in by_name or program_offset(by_name) not in (None, 0):
@@ -590,7 +593,7 @@ def render_layout(chip, text, names, relocs, mesa, linked):
     functions Apple put before main (relocate.move(); it does so from five
     functions on). Offsets count from its start, and each low relocation holds
     its function's offset, as Apple left it where nothing moved."""
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     decoder, buckets = isa(mesa, arch)
     by_name = {v: k for k, v in names.items()}
     if "_agc.main" not in by_name or program_offset(by_name) != 0:
@@ -756,8 +759,12 @@ def render_context(entries, table_start, tables, reads, indexed, main_reads):
     one table the directory word takes the table's buffer and the table's own
     word reads ZERO (index 0). With several the directory word reads ZERO and
     each table's word takes its buffer. A table without a word was folded
-    (called_tables); with none left nothing may read the directory. Refuses a
-    read of any other context word."""
+    (called_tables); with none left nothing may read the directory. The
+    viewport depth ranges take DEPTH_RANGE where the fragment reads them: one
+    that stores to a buffer does its own depth test. Refuses a read of any
+    other context word."""
+    from dynamic import DEPTH_RANGE
+    from recipes import DEPTH_RANGE_SLOT
     if not tables:
         raise ValueError("linked functions without a visible function table")
     if any(rel % 4 for _, _, rel in entries) or len({rel for _, _, rel in entries}) != len(entries):
@@ -784,6 +791,10 @@ def render_context(entries, table_start, tables, reads, indexed, main_reads):
             if len(called) == 1:
                 binding[rel // 4], = called
             words[start], directory = False, True
+        elif kind == USER and source == DEPTH_RANGE_SLOT and halves & reads:
+            if start in indexed:
+                raise ValueError("unexpected use of the viewport depth ranges")
+            binding[rel // 4] = DEPTH_RANGE
         elif halves & reads:
             raise ValueError(f"fragment reads context slot {source:#x}")
     if called and not directory:

@@ -446,6 +446,57 @@ class InspectTests(unittest.TestCase):
             with self.subTest(), self.assertRaisesRegex(ValueError, "bound samplers in a bindless kernel"):
                 inspect(m, ld)
 
+    def test_icb_table(self):
+        """A kernel that encodes indirect command buffers: the table is the highest free buffer slot, by pointer, preloaded
+        from its head by a range, or both."""
+        T, F = compute.ICB_TABLE, compute.FLAG_WRITES
+        load = {0: 5, 1: T, 2: 2, 3: 20, 4: 2}          # 8 bytes at byte 8: the pipelines' base
+
+        def one(pointer, *loads):
+            m, ld = kernel()
+            if pointer:
+                add_pointer(m, T)
+            m[2].extend(dict(r) for r in loads)
+            m[26][0][3] = [0, 1, 32] + [40, 42] * bool(loads)
+            return inspect(m, ld)
+        table = [(0, 0, 1), (30, 8, 0)]
+        loaded = [(5, 1, 32, 4, 12, b""), (5, 30, 40, 4, 8, b"")]
+        self.assertEqual(one(True), dict(BASE, table_bytes=16, pointers=table, buffers=[(0, R | W), (1, R | B), (30, R)],
+                                         flags=F, icb_table=30))
+        self.assertEqual(one(True, load), dict(BASE, live=[0, 1, 32, 40, 42], table_bytes=16, pointers=table, ranges=loaded,
+                                               buffers=[(0, R | W), (1, R | B), (30, R | B)], flags=F, icb_table=30))
+        self.assertEqual(one(False, load), dict(BASE, live=[0, 1, 32, 40, 42], ranges=loaded,
+                                                buffers=[(0, R | W), (1, R | B), (30, R | B)], flags=F, icb_table=30))
+        for past in ({**load, 4: 3}, {**load, 2: 4}):
+            with self.subTest(past), self.assertRaisesRegex(ValueError, "invalid indirect command buffer table range"):
+                one(False, past)
+        # A writable table is no table.
+        m, ld = kernel()
+        add_pointer(m, T, 1)
+        with self.assertRaisesRegex(ValueError, "writable driver pointer"):
+            inspect(m, ld)
+        # In a kernel with a call context, source 49 is the context's byte 40 and not this table.
+        m, ld = kernel()
+        m[2].append(dict(load))
+        m[26][0][3] = [0, 1, 32, 40, 42]
+        for calls in (dict(calls=CALLS), dict(context=True)):
+            with self.subTest(calls), self.assertRaisesRegex(ValueError, f"unsupported uniform load source {T}"):
+                compute.inspect(flatbuffer({0: m}), flatbuffer({0: ld}), "k", **calls)
+
+    def test_icb_table_without_a_free_slot(self):
+        """The table takes the one slot a kernel leaves free. One that leaves none has nowhere to put it."""
+        for used, slot in ((30, 30), (31, None)):
+            m, ld = kernel()                            # uses slots 0 and 1
+            for source in (*range(2, used), compute.ICB_TABLE):
+                add_pointer(m, source)
+            m[1], m[2][1][3], m[26][0][3] = 66, 64, [0, 1, 128]     # the table reaches past u32 now, where the load was
+            with self.subTest(used):
+                if slot is None:
+                    with self.assertRaisesRegex(ValueError, "no free buffer slot for the indirect command buffer table"):
+                        inspect(m, ld)
+                else:
+                    self.assertEqual(inspect(m, ld)["icb_table"], slot)
+
     def test_stage_in(self):
         """Apple's fetch of a [[stage_in]] kernel: the region's pointer and its origin's words."""
         m, ld = kernel()

@@ -50,8 +50,11 @@ refusal. Use an existing complete capture for the workload. Check for any
 capture errors in the log. Keep inputs and generated binaries local.
 
 On the x86_64 Linux build host use the launcher with Darling and the
-optional Metal tools. Choose `g15s` for M3 Pro, `g16g` for M4, `g17p` for
-Neo or `g17s` for M5 Pro. `RT` points to the simulator runtime root.
+optional Metal tools. Choose `g15g` for M3, `g15s` for M3 Pro and Max,
+`g16g` for M4, `g17p` for A18 Pro, `g17g` for M5 or `g17s` for M5 Pro and Max.
+What is made for `g15g` and `g17g` was compiled and imported on a PC only,
+never run on an M3 or an M5.
+`RT` points to the simulator runtime root.
 
 ```sh
 x86sim dev setup metal --native
@@ -122,7 +125,7 @@ and relocates fragment tile loads and stores for the actual attachment order.
 Apple's fragment programs order colour-attachment accesses with pixel
 classes: `pixwait`/`pixrel` masks within `0x2ff`. Class `0x200` is the gate
 and the final release, bit 0 is coverage/depth and device-memory writes,
-bit 1 is `Xgc`'s, and colour attachment (or raster order group) `n` uses
+bit 1 stays, with bit 0, with a fragment that makes calls (`Xgc`), and colour attachment (or raster order group) `n` uses
 the pair `12 << 2n`. Within a pair, a read (`lldcol`) waits for the high
 class and a write (`lstcol`) waits for the low one. The fragment's
 `__GPU_METADATA_2` root field 1 is the release mask, the classes the loader
@@ -135,7 +138,10 @@ loader `0x20`).
   touches at all stays with the shader. `relocate.pixel_protocol` checks
   that loader and shader together release every class once.
   `hk_isim.h` `isim_release_partitions` derives the same loader in the
-  driver from the release mask in the dynamic recipe.
+  driver from the release mask in the dynamic recipe. Classes 0 and 1 stay
+  with the fragment together or class 1 goes to the loader
+  (`isim_keeps_class_1`); a driver without `PC1` takes both only beside
+  colour pair 0 alone.
 - A driver that accepts record TILES (`13`) gets Apple's `lldcol`/`lstcol`
   offsets unchanged with Apple's slots in record TARGETS, and moves them to
   the pass's own tilebuffer layout when it links the fragment
@@ -173,12 +179,13 @@ What runs and what is refused:
 |---|---|
 | `[[color(n)]]` reads (float/half, BGRA8, RGBA16F, MRT, blending on another attachment, MSAA; with differing layouts, MRT past two or MSAA MRT needs record TILES) | imported with Apple's protocol |
 | `raster_order_group(n)` on colour attachments | imported, pairs renamed as above (two pairs owned: each on its own pair; all three: every group ordered on pair 0), MSAA MRT as for `[[color(n)]]` reads |
-| fragment stores to device buffers, raster order groups on device memory | imported for drivers that accept `FW`: PIXEL flag `ISIM_RECIPE_WRITES_MEMORY` marks the draw as writing memory (Apple brackets the store with class 1 and orders a device-memory group on its colour pair). Tests run where Apple's depth mode puts them: late for ANY, before the stores for UNCHANGED (`ISIM_RECIPE_EARLY_TESTS`). Early tests, or a depth or stencil attachment, need `FD` |
-| fragment stores with a depth or stencil attachment | imported for drivers that accept `FD`, tested where Apple's depth mode puts them (late for ANY, early for UNCHANGED); refused by the worker: UNCHANGED with a depth write, any other depth mode, and early tests in a fragment that owns every pixel class |
-| fragment texture writes (incl. raster order groups on textures) | imported for drivers that accept record IMAGES (`32`) and `FW`: 2D (and 1D) textures at an immediate position, through the fragment's dense image table (Apple's slot 50, ISR2.md). Refused by the worker by name: 3D, cube and array writes, register- or uniform-indexed writes, vertex texture writes, writes with linked functions, and texture atomics (heap mode, `unsupported fragment writable pointer (slot 48 ...)`) |
+| fragment stores to device buffers, raster order groups on device memory | imported for drivers that accept `FW`: PIXEL flag `ISIM_RECIPE_WRITES_MEMORY` marks the draw as writing memory (Apple brackets the store with class 1 and orders a device-memory group on its colour pair). Tests run where Apple's depth mode puts them: late for ANY, before the stores for UNCHANGED (`ISIM_RECIPE_EARLY_TESTS`). Early tests, or a depth or stencil attachment, need `FD`. A store through an argument buffer, which only the code shows, refuses nothing: one that has early tests in a fragment that owns every pixel class is drawn without the flag by a driver without `OE`, and nothing waits for it (ISR2.md) |
+| vertex, mesh and object function stores to device buffers, through a bound buffer or a pointer in an argument buffer, with or without rasterization or a fragment function | an object function's refused by name on G17S (mesh_tess.md); else imported for drivers that accept `VW`: PIXEL flag `ISIM_RECIPE_VERTEX_WRITES_MEMORY` (ISR2.md), found in Apple's metadata, in the function's code (`relocate.device_stores`), and for a mesh or object function in its AIR where the code leaves it open (`air_stores.stores`). Refused by name under a vertex amplification count of 2 or a rasterization rate map: such a draw is replayed (mtlvk's conn/amplify.rs), and would store again. Refused by name without rasterization beside a depth or stencil attachment, for a vertex function's writable pointer: the draw still writes depth there (`recipes.check_unrasterized_writes`). A store through an argument buffer shows no such pointer and is imported: the buffer gets its words, and where the draw writes depth it can leave holes in what is drawn behind it |
+| fragment stores with a depth or stencil attachment | imported for drivers that accept `FD`, tested where Apple's depth mode puts them (late for ANY, early for UNCHANGED); refused by the worker, where Apple's metadata names the buffer: UNCHANGED with a depth write, any other depth mode, and for drivers without `OE` early tests in a fragment that owns every pixel class |
+| fragment texture writes (incl. raster order groups on textures) | imported for drivers that accept record IMAGES (`32`) and `FW`: textures at an immediate position, through the fragment's dense image table (Apple's slot 50, ISR2.md), at any level and layer. Arrays and 3D textures need accept `IMT`. Refused by the worker by name: writes to a cube or cube array, register- or uniform-indexed writes, vertex texture writes, writes with linked functions, and texture atomics (heap mode, `unsupported fragment writable pointer (slot 48 ...)`) |
 | `R32Uint` and other renderable formats | imported through record TARGETS |
 | memoryless textures | real transient attachments; load action, `getBytes`/`replaceRegion`, buffer-backed and resolve-destination use, and store actions other than DontCare/MultisampleResolve are refused (mtlvk `conn/tile.rs`) |
-| tile render pipelines (`newRenderPipelineStateWithTileDescriptor`, MTL4 `MTL4TileRenderPipelineDescriptor`), `setTile*`, `dispatchThreadsPerTile` | imported for drivers that accept record DISPATCH (`14`): the tile function runs as the fragment program of one triangle at the pass's tile size (`isim_cmd_dispatch_tile`, `tile.md`). Refused by name: threadgroup memory and barriers, multisampled, layered and multiview passes, `threadsPerTile` other than the pass's tile, memory-writing tile functions over partial tiles, and a request 45 without its descriptor |
+| tile render pipelines (`newRenderPipelineStateWithTileDescriptor`, MTL4 `MTL4TileRenderPipelineDescriptor`), `setTile*`, `dispatchThreadsPerTile` | imported for drivers that accept record DISPATCH (`14`): the tile function runs as the fragment program of one triangle at the pass's tile size (`isim_cmd_dispatch_tile`, `tile.md`). One that waits at a barrier or uses threadgroup memory runs as a kernel between two halves of the pass (`tile_air.py`). In a layered pass it runs in every layer. Refused by name: multiview passes, `threadsPerTile` other than the pass's tile, memory-writing tile functions over partial tiles, and a request 45 without its descriptor |
 | imageblocks in fragment functions | refused by the worker (tile offset past the colour attachments) |
 | imageblocks in compute kernels | refused by the worker (`unsupported compute imageblock`): Apple marks them with `__GPU_METADATA` field 19 and gives the sample bytes in `__GPU_ARCH_LD_MD` field 0, and the kernel addresses the imageblock with `lldcol`/`lstcol` at thread coordinates; Borealis' native compute SPECLM carries only threadgroup memory, and its imageblock geometry record exists for fragments only |
 
@@ -194,7 +201,7 @@ Colour and device-memory groups pass on all four chips, so libsimshim
 answers `areRasterOrderGroupsSupported` (and Metal's own
 `supportsRasterOrderGroups`) YES on the native profiles
 (`host/simshim/compat/simshim_features.h`). Texture groups import as
-fragment texture writes (record IMAGES) on 2D textures. The translation
+fragment texture writes (record IMAGES). The translation
 profile 10001 answers YES too: metal2vulkan orders memory groups in
 Borealis' sample interlock (`SampleInterlockOrderedEXT`) in a pipeline of
 one sample, where it orders every fragment of the pixel, and refuses a
@@ -274,7 +281,8 @@ Copy that `metal-<build>` directory to the Mac. `oncc.py serve` runs a warm
 worker there. It speaks the same AGX1 protocol as `worker.py` and binds each
 reply to its request with SHA-256. It runs this directory's recipe generator
 in its own process. Only Apple's `metallib` and `applegpu-nt` run in isim's
-rootless Darling. They run in a private holder and prefix, so a compile
+rootless Darling. `metallib` runs only for a pipeline that needs linking: an app's
+library of one function goes to `applegpu-nt` as it is. They run in a private holder and prefix, so a compile
 never waits for a container start. The setup also builds
 `liboncczygote.dylib` (`build/oncc-zygote.c`) into the toolchain. With it,
 each tool starts once and parks after dyld, its plugins and its argument
@@ -293,6 +301,11 @@ share those pages. Each keeps its instruction decodes across compiles. One
 that grew past `GENERATOR_MB` exits after its compile, and those idle for
 30 s exit, all but the one used last. They ask the server for every Apple
 tool run, so all compiles share one set of shells and parked tools.
+The compiles' files are in memory, in a folder of the server's own in
+`XDG_RUNTIME_DIR`. The server uses a folder next to its socket instead if
+Darling does not see that one, or once it is gone or has less than 64 MB
+free. It removes its folder at the end, and at its start those of servers
+that were killed. `--work` names another.
 Identical requests in flight compile once. Replies go to a private cache,
 keyed by the request, the chip, the contents of the toolchain files and
 the generator sources, so they outlive a restart and a reinstall of the

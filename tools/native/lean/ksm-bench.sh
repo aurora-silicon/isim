@@ -1,6 +1,7 @@
 #!/bin/bash
 # tools/native/lean/ksm-bench.sh OUT: same-page merging on a device booted with ISIM_KSM=1 (docs/native/LEAN.md "One
-# copy of identical pages"). Needs `sudo -n` for /sys/kernel/mm/ksm (a lab Mac; the owner's decision elsewhere).
+# copy of identical pages"). Needs `sudo -n` for /sys/kernel/mm/ksm: it changes the whole computer's
+# settings, so that is its owner's decision.
 #   1. the device's profile before merging (15 s)
 #   2. saves the host's ksm settings (to $KSM_ORIG, default OUT/ksm.orig), starts ksmd (run=1, pages_to_scan
 #      $KSM_PAGES (500), sleep_millisecs $KSM_SLEEP (20), use_zero_pages 1), waits until pages_sharing settles

@@ -1,4 +1,4 @@
-// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (~/scratch/r30/apisurf.py),
+// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (apisurf.py),
 // area: Media. Each check asserts what Apple's simulator answers (ref-mac.sh --only); ids start with "p27-".
 // Metal: the descriptor families (render / compute / blit / resource-state / acceleration-structure passes and their
 // sample-buffer attachment arrays, vertex / stage-input / pipeline-buffer layouts, samplers, queues), reflection

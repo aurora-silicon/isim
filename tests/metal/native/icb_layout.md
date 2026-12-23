@@ -157,6 +157,7 @@ VDM chunk contents written by `draw_primitives(type, start=0x111, count=0x2222, 
 | `0x58` | one byte, read-modify-write by each dispatch (a "dispatch valid / mode" flag) |
 | `0x40` | `set_threadgroup_memory_length(len, k)` → u32 `len` at `elem + 4*k`. It then recomputes the launch's local-memory config: copies 0x88 bytes from a PSO-derived block into `[0x28]+0x88..0x110` and packs u16 fields into `[0x38]` (long code; it differs between g15s and g17s) |
 | `0x28`, `0x30`, `0x38`, `0x44`, `0x48`, `0x64` | PSO-derived launch state (`set_compute_pipeline_state`), cleared by `reset` |
+| `0x28` | `+0x30..+0x48` = the stage-in region: `set_stage_in_region(origin, size)` writes the origin's x/y/z and the size's, one u32 each. `reset` zeroes those 24 bytes; no barrier, buffer, pipeline or dispatch call writes them (g15s, g16g, g17p and g17s) |
 
 * `concurrent_dispatch_threadgroups(uint3(0x11,0x22,0x33), uint3(4,5,6))` stores
   `{0x44, 0xaa, 0x132, 4}` at `chunk+0x14` and `{5, 6}` at `chunk+0x24`. The hardware is given
@@ -221,7 +222,7 @@ VDM chunk contents written by `draw_primitives(type, start=0x111, count=0x2222, 
 * The PSO blob layout (render PSO bytes 0..0x180, compute local-memory packing) is copied, not
   interpreted.
 * Untested API calls: draw_patches, mesh/object, set_*_buffer with an explicit stride, set_cull_mode
-  and other per-command render state, set_stage_in_region, set_imageblock_size, set_object/mesh
+  and other per-command render state, set_imageblock_size, set_object/mesh
   buffers, and `copy_command`/`set_*` on `compute_command` beyond those listed.
 
 **To implement it:**
@@ -245,6 +246,9 @@ layout in which every field Apple's kernel writes has room and no two fields ove
   the pipeline table, each indexed by resource ID times 8.
 * compute.py maps pointer source 49 to a free Metal buffer slot. Its reply gets a third part, `"ICBT" + slot`.
   metal2vulkan binds that slot to T (`set_icb_table`), so Borealis needs no change.
+* A kernel that sets a pipeline state beside other calls in one straight run reads T's head without a pointer: a uniform
+  range (kind 5) from source 49, 8 bytes at byte offset 8, puts `T[8]` in uniforms. compute.py maps that source to the same
+  slot, with bounds; the runtime answers them as 16 bytes, the two bases.
 * The wire has two requests:
   * `ICB_GPU` (26) `{u64 icb}`: mtlvk allocates H and the per-field arrays in one shared buffer and replies with
     the gpuResourceID.
@@ -297,20 +301,20 @@ layout in which every field Apple's kernel writes has room and no two fields ove
   buffer address, the threadgroup memory length, the barrier word, the dispatch's sizes and sysvals, the Index List.
   Taking the gpuResourceID of an ICB with CPU commands writes those there. The last writer of each field wins, so a
   command may have its pipeline state from the CPU and its draw from a kernel.
-* What none of the allowed kernel calls writes stays beside the memory: per-command render state, the stage-in
-  region, a draw's `setBarrier` and an indexed draw. The last has the word `0x43505544` where the Index List begins,
-  which a kernel's `draw_primitives` overwrites.
+* A stage-in region is in the memory too, where section 4 has it: a kernel's barrier calls leave the CPU's, its `reset`
+  drops it, and its `set_stage_in_region` replaces it. A command that has none runs with none: neither the encoder's nor
+  the command's before it (read from the layout, where each command has its own words; `icb_region` checks it).
+* What none of the allowed kernel calls writes stays beside the memory: per-command render state, a draw's `setBarrier`
+  and an indexed draw. The last has the word `0x43505544` where the Index List begins, which a kernel's `draw_primitives`
+  overwrites.
 * A blit copy between a CPU-encoded and a GPU-encoded ICB converts the commands.
-* Refused: a stage-in region set on the CPU in a command whose barrier word a kernel wrote since. `reset` clears the
-  region, `clear_barrier` and `set_barrier` do not, and the word does not tell which of them ran: `reset` and
-  `clear_barrier` both write `0x60000000`, and a `set_barrier` after either replaces it. The CPU's `setBarrier` writes
-  `0x60000001`, or `0x60000003` over a kernel's word, so that a kernel's reset still shows.
 * The plain build refuses both sides on one ICB.
 
 **Allowed calls (everything else is refused at pipeline creation):**
 * `draw_primitives`, `set_vertex_buffer`, `set_fragment_buffer` and `set_pipeline_state` on `render_command`.
 * `set_kernel_buffer`, `concurrent_dispatch_threadgroups`, `concurrent_dispatch_threads`, `set_pipeline_state`,
-  `set_barrier`, `clear_barrier`, `reset` and `set_threadgroup_memory_length` on `compute_command`.
+  `set_barrier`, `clear_barrier`, `reset`, `set_threadgroup_memory_length` and `set_stage_in_region` on
+  `compute_command`.
 * Indexed draws are refused because the order of their 7 words is not confirmed offline. Render `reset()` is
   refused because it leaves the old Index List in place.
 
@@ -324,7 +328,7 @@ layout in which every field Apple's kernel writes has room and no two fields ove
 **Evidence:**
 * suite3d `modern_icb_compute_gpu`, `modern_icb_render_gpu` and `modern_icb_compute_gpu_threads` compile on
   g15s, g16g, g17p and g17s. All encoding kernels use pointer source 49.
-* Hardware: kit icbgpu-1 on g17p (Neo), 2026-12-16 10:00Z. Native 10/10 with exact results, including both
+* Hardware: kit icbgpu-1 on g17p (A18 Pro), 2026-12-16 10:00Z. Native 10/10 with exact results, including both
   GPU-encoded cases, and no GPU faults.
 * Hardware: integration kit int-2 (isim 524d8fe8, which contains this work at e92be79a; m2v 56c841e6; mesa
   7d7df36d), 10:24-10:27Z. Both GPU-encoded cases pass natively on g15s, g16g, g17p and g17s.

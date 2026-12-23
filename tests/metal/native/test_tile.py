@@ -6,7 +6,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest import mock
 
-from bindings import decode, launch_layout
+from batch import EMPTY_CONSTANTS
+from bindings import FRAGMENT_MEMORY, decode, launch_layout
 from dynamic import DISPATCH, WRITES_MEMORY
 from extract import CHIPS
 from linkage import tile_linkage
@@ -58,20 +59,39 @@ class RequestTests(unittest.TestCase):
         (capture / "1-vert.metallib").write_bytes(b"TILE")
         if extra:
             (capture / "1-frag.metallib").write_bytes(b"MORE")
-        tile.capture(capture, vertex=lambda work, source="VERT": source.encode(), chip=chip)
+        tile.capture(capture, vertex=lambda work, source: source.encode(), chip=chip)
         return capture
 
     def test_capture_is_a_render_form(self):
         # The tile function becomes the fragment, the worker's vertex function the vertex stage.
         capture = self.capture()
         self.assertEqual((capture / "1-frag.metallib").read_bytes(), b"TILE")
-        self.assertEqual((capture / "1-vert.metallib").read_bytes(), b"VERT")
+        self.assertEqual((capture / "1-vert.metallib").read_text(), tile.VERTEX_SOURCE)
         self.assertEqual((capture / "1.txt").read_text().splitlines(),
                          ['colors ["0:BGRA8Unorm"] depth 0 stencil 0 samples 1 topo 3 vd 0 layouts 0 attrs 0 '
                           'a2c 0 a2o 0 raster 1', "vert: isim_tile_vertex", "frag: tile_rewrite"])
         self.assertEqual(tile.options(capture / "1.tile"), {"matches": True})
         capture = self.capture(TEXT.replace("matches 1", "matches 0"))
         self.assertEqual(tile.options(capture / "1.tile"), {"matches": False})
+
+    def test_linked_once_the_linker_has_made_both_libraries(self):
+        path = self.capture("tile colors [] samples 1 matches 1\ntile: t\n") / "1.txt"
+        path.with_suffix(".state").write_text(f"[{', '.join(['None'] * 8)}]\nNone\n{EMPTY_CONSTANTS}\n"
+                                              f"Some({EMPTY_CONSTANTS})\n")
+        runs = ("metallib", "applegpu-nt") * 2
+        for fails in range(4):
+            row, ran = {"linked": False}, []
+
+            def tool(directory, name, *args):
+                ran.append(name)
+                if len(ran) > fails:
+                    raise ValueError("stop")
+
+            with (self.subTest(fails=runs[fails]), mock.patch("batch.tool", tool), TemporaryDirectory() as out,
+                  mock.patch("batch.air", lambda *_: b"AIR"), mock.patch("batch.function_air", lambda *_: b"AIR"),
+                  self.assertRaisesRegex(ValueError, "stop")):
+                tile.compile_one(path, "g17s", Path(out), row, "mesa")
+            self.assertEqual((ran, row["linked"]), (list(runs[:fails + 1]), fails == 3))
 
     def test_strip_requires_chip_and_driver_support(self):
         for chip, accept, strip in (("g15s", ACCEPT, False), ("g17s", ACCEPT + " TQ", False),
@@ -82,7 +102,7 @@ class RequestTests(unittest.TestCase):
             with self.subTest(chip=chip, accept=accept):
                 path = self.capture(chip=chip, accept=accept)
                 opts = tile.options(path / "1.tile")
-                self.assertEqual((path / "1-vert.metallib").read_text(), tile.STRIP_SOURCE if strip else "VERT")
+                self.assertEqual((path / "1-vert.metallib").read_text(), tile.STRIP_SOURCE if strip else tile.VERTEX_SOURCE)
                 self.assertEqual(tile.dispatch_record(opts), bytes([2 if strip else 1, 1]))
         with self.assertRaisesRegex(ValueError, "TQ"):
             tile.check_dispatch((frozenset({"ISR2"}), frozenset({0x14})), True)
@@ -95,11 +115,51 @@ class RequestTests(unittest.TestCase):
     def test_capture_refusals(self):
         for kwargs, why in ((dict(accept=ACCEPT.replace(" 14", "")), r"no tile dispatch \(ISR2 record 14\)"),
                             (dict(accept=None), "no tile dispatch"),
-                            (dict(text=TEXT.replace("samples 1", "samples 4")),
-                             "rasterSampleCount 4: multisampled tile dispatch is not imported"),
+                            (dict(text=TEXT.replace("samples 1", "samples 3")), "rasterSampleCount 3$"),
+                            (dict(text=TEXT.replace("samples 1", "samples 4")), r"rasterSampleCount 4: .* \(TMS\)"),
                             (dict(extra=True), "carries one library")):
             with self.subTest(kwargs=kwargs), self.assertRaisesRegex(ValueError, why):
                 self.capture(**kwargs)
+
+    def test_several_samples(self):
+        # The triangle runs the function once in each pixel; a strip would in the pixels of its diagonal twice.
+        whole = ACCEPT + " TQ TQ3 TC TR TMS"
+        for chip in ("g15s", "g16g", "g17p", "g17s"):
+            for samples in (2, 4, 8):
+                path = self.capture(TEXT.replace("samples 1", f"samples {samples}"), whole, chip=chip)
+                with self.subTest(chip=chip, samples=samples):
+                    self.assertEqual((path / "1-vert.metallib").read_text(), tile.VERTEX_SOURCE)
+                    self.assertIn(f" samples {samples} topo 3 ", (path / "1.txt").read_text().splitlines()[0])
+                    opts = tile.options(path / "1.tile")
+                    self.assertEqual(opts, {"matches": True, "plain": True})
+                    self.assertEqual(tile.dispatch_record(opts), b"\x01\x01")
+            self.assertEqual(tile.options(self.capture(accept=whole, chip=chip) / "1.tile"),
+                             {"matches": True, "strip": True, "plain": True})
+            # A driver that names TMS without what comes with it: tile_air.py has not looked at the function.
+            for lost in ("TQ", "TC", "TR", "TMS"):
+                accept = " ".join(t for t in whole.split() if t != lost)
+                with self.subTest(chip=chip, lost=lost), self.assertRaisesRegex(ValueError, r"\(TMS\)"):
+                    self.capture(TEXT.replace("samples 1", "samples 4"), accept, chip=chip)
+
+    def test_every_layer(self):
+        # The driver draws an instance for each layer of the pass, which the vertex function puts there.
+        whole = ACCEPT + " TQ TQ3 TC TR TMS TLA"
+        for chip in ("g15s", "g16g", "g17p", "g17s"):
+            for samples, strip in ((1, True), (4, False)):
+                path = self.capture(TEXT.replace("samples 1", f"samples {samples}"), whole, chip=chip)
+                with self.subTest(chip=chip, samples=samples):
+                    source = (path / "1-vert.metallib").read_text()
+                    self.assertIn("uint layer [[render_target_array_index]]; };", source)
+                    self.assertIn("return V{float4(" + ("(id & 1u)" if strip else "id == 1"), source)
+                    self.assertIn(", 0.0f, 1.0f), layer};", source)
+                    self.assertTrue((path / "1.txt").read_text().splitlines()[0].endswith(" raster 1 view 1 layered 1"))
+                    opts = tile.options(path / "1.tile")
+                    self.assertEqual(opts, {"matches": True, "plain": True, "layered": True} | ({"strip": True} if strip else {}))
+                    self.assertEqual(tile.dispatch_record(opts), bytes([2 if strip else 1, 5]))
+            for lost in ("TQ", "TC", "TR", "TLA"):
+                accept = " ".join(t for t in whole.split() if t != lost)
+                self.assertNotIn("layer", (self.capture(accept=accept, chip=chip) / "1-vert.metallib").read_text())
+        self.assertEqual(tile.dispatch_record({"matches": True, "strip": True, "helper": True, "layered": True}), b"\x02\x07")
 
     def test_barrier_geometry(self):
         # A driver names one geometry for tile functions with barriers, beside the strip of its chip.
@@ -129,6 +189,8 @@ class RequestTests(unittest.TestCase):
             for bad in ('{"matches": true, "strip": 1}', '{"matches": true, "strip": false}',
                         '{"matches": 1}', '{"matches": true, "x": 0}', "{}",
                         '{"matches": true, "strip": true, "local": 0}', '{"matches": true, "strip": true, "local": 3}',
+                        '{"matches": true, "layered": true}', '{"matches": true, "plain": true, "layered": 1}',
+                        '{"matches": true, "strip": true, "local": 1, "layered": true}',
                         '{"matches": true, "strip": true, "local": true}', '{"matches": true, "local": 1}'):
                 path.write_text(bad)
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid tile marker"):
@@ -222,7 +284,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(plan["pointers"], [dict(start_halfs=0, slot=0, flags=1)])
         with self.assertRaisesRegex(ValueError, r"tile threadgroup memory .*constant 43.*slot, uniform half.*\(0, 4\)"):
             tile.check_program({"GPU_METADATA": md, "GPU_LD_MD": ld}, "sum")
-        with self.assertRaisesRegex(ValueError, "unsupported driver constant"):
+        with self.assertRaisesRegex(ValueError, f"^{FRAGMENT_MEMORY}$"):
             decode(md, flatbuffer({0: {2: b"fragment", 7: b"sum"}}), "fragment", "sum")
 
     def test_threadgroup_offset_padding(self):
@@ -278,6 +340,16 @@ class RecordTests(unittest.TestCase):
             info, blob = tile_linkage(directory, "g15s")
             self.assertEqual(blob, bytes.fromhex("02000400000000"))
             self.assertEqual(info["remap"], {})
+            with self.assertRaisesRegex(ValueError, "unexpected tile vertex outputs"):
+                tile_linkage(directory, "g15s", True)
+            # With the layer, in a word of its own.
+            (directory / "g15s.vertex.GPU_LD_MD").write_bytes(flatbuffer({1: vertex | {3: 5}}))
+            (directory / "g15s.vertex.GPU_ARCH_LD_MD").write_bytes(flatbuffer({0: arch | {1: 1}}))
+            self.assertEqual(tile_linkage(directory, "g15s", True)[1], bytes.fromhex("02020500000000"))
+            with self.assertRaisesRegex(ValueError, "unexpected tile vertex outputs"):
+                tile_linkage(directory, "g15s")
+            (directory / "g15s.vertex.GPU_LD_MD").write_bytes(flatbuffer({1: vertex}))
+            (directory / "g15s.vertex.GPU_ARCH_LD_MD").write_bytes(flatbuffer({0: arch}))
             (directory / "g15s.fragment.GPU_LD_MD").write_bytes(flatbuffer({0: {6: 64}, 5: {2: []}}))
             with self.assertRaisesRegex(ValueError, "tile program reads varyings"):
                 tile_linkage(directory, "g15s")

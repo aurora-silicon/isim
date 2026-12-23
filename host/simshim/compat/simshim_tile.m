@@ -36,7 +36,10 @@
 //   does for a parallel render encoder's too. The usual dispatchThreadsPerTile:{enc.tileWidth, enc.tileHeight, 1}
 //   covers each tile so. What the pass itself names (its tile size, imageblockSampleLength and threadgroupMemoryLength)
 //   goes in front of the encoder's first tile dispatch (XT_PASS): MetalSerializer's copy of the descriptor leaves all
-//   four out, and nothing but a tile dispatch depends on them.
+//   four out, and nothing but a tile dispatch depends on them;
+// - that copy also leaves out defaultRasterSampleCount, without which a pass that has no attachment has no sample count
+//   and is refused, and visibilityResultType, without which a pass that adds to its results writes over them. Both go as
+//   the encoder's first command, where the pass names one (XT_PASS_COUNTS).
 // A method is replaced or added only where the runtime's is the one described above (its own aborting entry point,
 // MetalSerializer's raising method, its own 0 answer, none at all) and its type encoding is the one written for (for
 // one it has none of, the protocol's where this runtime's Metal declares it, else the SDK's: iOS 27.3's
@@ -53,6 +56,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xpc/xpc.h>
+#include "simshim_reflect.h"
 #include "simshim_tilestream.h"
 
 #pragma clang diagnostic ignored "-Wunguarded-availability"
@@ -364,15 +368,18 @@ static id xt_tile_request(id dev, MTLTileRenderPipelineDescriptor* d, char* why,
 static int pipeline_refusals;
 
 // -newRenderPipelineStateWithTileDescriptor:options:reflection:error:: the state, or nil and the NSError naming the
-// refusal. No reflection (MTLPipelineOptionArgumentInfo): the simulator's render pipelines make none either.
+// refusal. The reflection its options ask for is Metal's own of the tile function (simshim_reflect.m).
 static id dev_tile_pipeline(id self, SEL _cmd, MTLTileRenderPipelineDescriptor* d, MTLPipelineOption options,
                             MTLAutoreleasedRenderPipelineReflection* reflection, NSError** error)
 {
-	(void)_cmd, (void)options;
+	(void)_cmd;
 	if (reflection) *reflection = nil;
 	char why[400], text[480];
 	id state = xt_tile_request(self, d, why, sizeof why);
-	if (state) return state;
+	if (state) {
+		if (reflection) *reflection = shim_tile_reflection(self, [d tileFunction], options);
+		return state;
+	}
 	snprintf(text, sizeof text, "x86Sim: tile render pipeline refused: %s", why);
 	if (__atomic_fetch_add(&pipeline_refusals, 1, __ATOMIC_RELAXED) < 8) xt_say("%s", text);
 	if (error) *error = xt_error(text);
@@ -391,8 +398,9 @@ static void dev_tile_pipeline_async(id self, SEL _cmd, MTLTileRenderPipelineDesc
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		@autoreleasepool {
 			NSError* e = nil;
-			id state = dev_tile_pipeline(self, _cmd, copy, options, NULL, &e);
-			h(state, nil, e);
+			MTLRenderPipelineReflection* reflection = nil;
+			id state = dev_tile_pipeline(self, _cmd, copy, options, &reflection, &e);
+			h(state, reflection, e);
 			[state release];
 		}
 		[copy release];
@@ -434,7 +442,7 @@ static NSUInteger pso_memory_length(id self, SEL _cmd, MTLSize s)
 // ---------------------------------------------------------------------------------------------------------------
 // The render encoder's tile stage
 
-static ptrdiff_t off_stream;  // MTLSerializerCommandEncoder.stream (MTLSimCommandBuffer)
+static ptrdiff_t off_stream;  // MTLSerializerCommandEncoder.stream (MTLSimCommandBuffer); 0: no command can be written
 static SEL s_bytes, s_bytes_retry, s_splits, s_add_resource, s_add_state, s_buffer_ref, s_texture_ref, s_sampler_ref;
 static int refusals;
 
@@ -579,19 +587,7 @@ static void enc_samplers_lod(id self, SEL _cmd, const id* ss, const float* mn, c
 	for (NSUInteger k = 0; k < r.length; k++) xt_sampler(self, _cmd, ss[k], 1, mn[k], mx[k], r.location + k);
 }
 
-// setThreadgroupMemoryLength:offset:atIndex:: the tile function's threadgroup memory
-static void enc_tgmem(id self, SEL _cmd, NSUInteger length, NSUInteger offset, NSUInteger index)
-{
-	if (!xt_fits(length, offset, index)) {
-		xt_refuse(self, "%s %lu offset %lu at index %lu: past 32 bits", sel_getName(_cmd), (unsigned long)length,
-		          (unsigned long)offset, (unsigned long)index);
-		return;
-	}
-	struct xt_tgmem* c = xt_cmd(self, XT_TGMEM, sizeof *c);
-	if (c) *c = (struct xt_tgmem){ (uint32_t)index, (uint32_t)length, (uint32_t)offset };
-}
-
-static char k_pass;  // on an encoder: the struct xt_pass its first tile dispatch sends (cb_render_encoder), as NSData
+static char k_pass;  // on an encoder: the struct xt_pass its first use of tile memory sends (cb_render_encoder), as NSData
 
 static void xt_send_pass(id enc)
 {
@@ -600,6 +596,20 @@ static void xt_send_pass(id enc)
 	struct xt_pass* c = xt_cmd(enc, XT_PASS, sizeof *c);
 	if (c) memcpy(c, [pass bytes], sizeof *c);
 	objc_setAssociatedObject(enc, &k_pass, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// setThreadgroupMemoryLength:offset:atIndex:: threadgroup memory of the tile and fragment functions. A pass may have
+// draws that use it and no tile dispatch, so what the pass reserves goes in front of it too.
+static void enc_tgmem(id self, SEL _cmd, NSUInteger length, NSUInteger offset, NSUInteger index)
+{
+	if (!xt_fits(length, offset, index)) {
+		xt_refuse(self, "%s %lu offset %lu at index %lu: past 32 bits", sel_getName(_cmd), (unsigned long)length,
+		          (unsigned long)offset, (unsigned long)index);
+		return;
+	}
+	xt_send_pass(self);
+	struct xt_tgmem* c = xt_cmd(self, XT_TGMEM, sizeof *c);
+	if (c) *c = (struct xt_tgmem){ (uint32_t)index, (uint32_t)length, (uint32_t)offset };
 }
 
 // dispatchThreadsPerTile:, written as MetalSerializer writes a draw: handleSplits (the encoder's state again after its
@@ -645,6 +655,23 @@ __attribute__((visibility("hidden"))) void shim_tile_size(MTLRenderPassDescripto
 	*height = (NSUInteger)h;
 }
 
+static char k_visibility;  // on a render pass descriptor: the type shim_pass_visibility gave it, as NSNumber
+
+// Gives `d` a visibilityResultType its class has no property for: iOS 27.3's MTLRenderPassDescriptor has none, and the
+// Metal 4 pass that `d` is made from does (simshim_mtl4.m)
+__attribute__((visibility("hidden"))) void shim_pass_visibility(MTLRenderPassDescriptor* d, NSUInteger type)
+{
+	objc_setAssociatedObject(d, &k_visibility, type ? [CLS(NSNumber) numberWithUnsignedInteger:type] : nil,
+	                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static uint32_t xt_visibility_type(MTLRenderPassDescriptor* d)
+{
+	SEL type = sel_registerName("visibilityResultType");
+	if ([d respondsToSelector:type]) return (uint32_t)((NSInteger(*)(id, SEL))objc_msgSend)(d, type);
+	return (uint32_t)[objc_getAssociatedObject(d, &k_visibility) unsignedIntegerValue];
+}
+
 static IMP cb_render_was;  // MTLSimCommandBuffer's own renderCommandEncoderWithDescriptor:
 static ptrdiff_t off_tile_width, off_tile_height;  // MTLSerializerRenderCommandEncoder's tileWidth and tileHeight
 
@@ -657,6 +684,11 @@ static id cb_render_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* d)
 	if (c.tile_width || c.tile_height || c.sample_length || c.threadgroup_length)
 		objc_setAssociatedObject(enc, &k_pass, [CLS(NSData) dataWithBytes:&c length:sizeof c],
 		                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	struct xt_pass_counts n = { (uint32_t)[d defaultRasterSampleCount], xt_visibility_type(d) };
+	if (off_stream && (n.raster_samples || n.visibility_type)) {
+		struct xt_pass_counts* p = xt_cmd(enc, XT_PASS_COUNTS, sizeof *p);
+		if (p) *p = n;
+	}
 	return enc;
 }
 
@@ -688,8 +720,8 @@ static const struct xt_hook tile_encoder_hooks[] = {
 	{ "dispatchThreadsPerTile:", (IMP)enc_dispatch, "v@:{=QQQ}" },
 };
 
-// MTLSimRenderCommandEncoder, as tile_encoder_hooks: a tile function's threadgroup memory, which mtlvk refuses by name
-// (C_RE_TGMEM: Borealis's render command has no tile threadgroup memory size, tests/metal/native/tile.md)
+// MTLSimRenderCommandEncoder, as tile_encoder_hooks: threadgroup memory of tile and fragment functions, which a plain
+// mtlvk refuses by name (C_RE_TGMEM, tests/metal/native/tile.md)
 static const struct xt_hook tile_tgmem_hooks[] = {
 	{ "setThreadgroupMemoryLength:offset:atIndex:", (IMP)enc_tgmem, "v@:QQQ" },
 };

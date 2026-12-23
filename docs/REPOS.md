@@ -14,8 +14,8 @@ comes from its upstream by HTTPS.
 | `.` (this repo) | https://github.com/aurora-silicon/isim.git | `native` |
 | `external/darling` | https://github.com/aurora-silicon/isim-darling.git | `isim-native` |
 | `external/darling/src/external/<name>` | https://github.com/aurora-silicon/isim-darling-<name>.git | `isim` (`isim-native`: dyld, darlingserver, xnu) |
-| `external/metal2vulkan` | https://github.com/aurora-silicon/isim-metal2vulkan.git (x86sim/metal2vulkan `0202d33c` with isim's changes) | `isim-native`, `911cc383` |
-| none: the driver of the native AGX build (docs/NATIVE.md) | https://github.com/aurora-silicon/mesa.git | tag `isim-native-14-pre1`, `b19870b8` |
+| `external/metal2vulkan` | https://github.com/aurora-silicon/isim-metal2vulkan.git (x86sim/metal2vulkan `0202d33c` with isim's changes) | `isim-native`, `8c351767` |
+| none: the driver of the native AGX build (docs/NATIVE.md) | https://github.com/aurora-silicon/mesa.git | tag `isim-native-15-pre1`, `f092eee8` |
 
 The native path uses each fork's `isim-native` branch: the `isim` branch plus the arm64 / 16 KiB fixes.
 `external/darling` pins isim-darling `isim-native`, which pins the others. `tools/native/build.sh fetch` is a

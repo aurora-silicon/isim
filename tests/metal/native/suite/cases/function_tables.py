@@ -18,6 +18,8 @@ the same index, and on the stage. Each case here is one of those shapes, with ex
   ftab_fragment_stack          the same in a fragment
   ftab_fragment_tables         two and three tables in a fragment
   ftab_fragment_tables_folded  two tables and one function
+  ftab_fragment_stores         two and six functions, whose results the fragment also stores to a buffer
+  ftab_fragment_discard        two functions, one of which drops every other pixel
 
 A table with two functions swapped gives the other colour or number, so an address that does not match its function cannot
 pass."""
@@ -495,10 +497,10 @@ class Draws:
         return self.c.pipeline(self.vs, fs, [FMT], fragment_linked=linked), tables
 
     def draw(self, pipeline, entries, colour, buffers=()):
-        """entries: the functions of each table; colour(x, y); buffers: [(index, bytes)]."""
+        """entries: the functions of each table; colour(x, y); buffers: [(index, bytes or the buffer)]."""
         pid, slots = pipeline
         bound = [wire.re_vft(b, self.c.function_table(pid, e, stage=FRAGMENT)) for b, e in zip(slots, entries)]
-        bound += [wire.buffer(FRAGMENT, i, self.c.buffer(data)) for i, data in buffers]
+        bound += [wire.buffer(FRAGMENT, i, data if isinstance(data, int) else self.c.buffer(data)) for i, data in buffers]
         self.draws.append((pid, bound, colour))
 
     def done(self):
@@ -628,5 +630,53 @@ def fragment_tables_folded():
     return d.done()
 
 
+def fragment_stores():
+    d = Draws("ftab_fragment_stores", "a fragment stores what its linked functions return to a buffer, a word a pixel, and draws it: "
+              "two functions by the pixel's index, six by the pixel's and by a buffer's")
+    f, order, out = d.functions(bytes_of(6)), (4, 2, 0, 5, 1, 3), d.c.buffer(bytes(4 * 64 * 64))
+    store = "o[p.y * 64u + p.x] = v + 256u; return float4(float(v), 0.0f, 255.0f, 255.0f) / 255.0f;"
+    extra = ", device uint *o [[buffer(3)]], constant uint &k [[buffer(0)]]"
+    two = d.pipeline(ON_PIXEL + "uint v = t0[(p.x + p.y) & 1u](p.x); " + store, f[:2], "uint", "uint", extra=extra)
+    six = d.pipeline(ON_PIXEL + "uint v = t0[(p.x + p.y * 2u) % 6u](p.y); " + store, f, "uint", "uint", extra=extra)
+    word = d.pipeline(ON_PIXEL + "uint v = t0[k](p.x + p.y); " + store, f, "uint", "uint", extra=extra)
+    entries, words = [[f[j] for j in order]], [0] * 4096
+    for pipe, tables, value in ((two, [f[1::-1]], lambda x, y: byte(1 - (x + y & 1))(x)),
+                                (six, entries, lambda x, y: byte(order[(x + y * 2) % 6])(y)),
+                                (word, entries, lambda x, y: byte(order[3])(x + y))):
+        x0, y0, x1, y1 = Draws.RECTS[len(d.draws)]
+        for y in range(y0, y1):
+            for x in range(x0, x1):
+                words[64 * y + x] = value(x, y) + 256
+        d.draw(pipe, tables, lambda x, y, value=value: (value(x, y) / 255, 0.0, 1.0, 1.0), [(3, out), (0, u32s([3]))])
+    c = d.done()
+    check_u32(c, "stored", out, u32s(words))
+    return c
+
+
+DISCARD = ["[[visible]] float4 @FN@(uint2 p) { return float4(float(p.x * 4u), float(p.y * 3u), 0.0f, 255.0f) / 255.0f; }",
+           "[[visible]] float4 @FN@(uint2 p) { if ((p.x ^ p.y) & 1u) discard_fragment(); "
+           "return float4(0.0f, float(p.x * 4u), float(p.y * 3u), 255.0f) / 255.0f; }"]
+
+
+def fragment_discard():
+    d = Draws("ftab_fragment_discard", "a fragment with two linked functions, one of which drops every other pixel: called by the pixel's index, with "
+              "the table's entries in both orders, and by a buffer's word")
+    f = d.functions(DISCARD)
+    pixel = d.pipeline(ON_PIXEL + "return t0[(p.x >> 2) & 1u](p);", f, argument="uint2")
+    word = d.pipeline(ON_PIXEL + "return t0[k](p);", f, argument="uint2", extra=", constant uint &k [[buffer(0)]]")
+
+    def colour(drops, x, y):
+        if not drops:
+            return x * 4 / 255, y * 3 / 255, 0.0, 1.0
+        return CLEAR if (x ^ y) & 1 else (0.0, x * 4 / 255, y * 3 / 255, 1.0)
+
+    d.draw(pixel, [f], lambda x, y: colour(x >> 2 & 1, x, y))
+    d.draw(pixel, [f[::-1]], lambda x, y: colour(not x >> 2 & 1, x, y))
+    d.draw(word, [f], lambda x, y: colour(1, x, y), [(0, u32s([1]))])
+    d.draw(word, [f], lambda x, y: colour(0, x, y), [(0, u32s([0]))])
+    return d.done()
+
+
 CASES = [stitched_one, stitched_many, constant_index, constant_six, tables, tables_folded, called, stack, instructions,
-         fragment_folded, fragment_select, fragment_six, fragment_stack, fragment_tables, fragment_tables_folded]
+         fragment_folded, fragment_select, fragment_six, fragment_stack, fragment_tables, fragment_tables_folded,
+         fragment_stores, fragment_discard]

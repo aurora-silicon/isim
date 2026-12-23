@@ -91,6 +91,9 @@ ATTRIBUTE_STRIDE = 131
 # ComputeLocalArgumentOffset, also emitted for tile and object functions. The argument
 # number is not the destination: field 2 indexes the kind-0 block in dwords.
 LOCAL_ARGUMENT_OFFSET = 43
+# Of a fragment function it is the place of [[threadgroup(n)]] memory in tile memory, which no driver reserves there:
+# worker.py answers this refusal with the function rewritten to reach that memory elsewhere (tile_draw.py).
+FRAGMENT_MEMORY = "fragment function with threadgroup memory, which this path does not take"
 DRIVER_CONSTANT_DWORDS = {IMAGE_HEAP_INDEX: 1, FRAGMENT_BLEND_COLOR: 4, ATTRIBUTE_STRIDE: 2}
 NULL_TEXTURE = 0x400000
 # A post-tessellation vertex program (linker stage "post-tessellation-vertex-hw", mesh_tess.md) reads
@@ -218,6 +221,8 @@ def driver_constants(m, stage, driver=None, patch=False):
             continue
         if kind == ATTRIBUTE_STRIDE and (stage != "vertex" or value >= 31):
             raise ValueError(f"unsupported driver constant {kind}: attribute stride outside a vertex stage")
+        if kind == LOCAL_ARGUMENT_OFFSET and stage == "fragment":
+            raise ValueError(FRAGMENT_MEMORY)
         if (kind not in DRIVER_CONSTANT_DWORDS or index in constants
                 or (kind == FRAGMENT_BLEND_COLOR and (value or stage != "fragment"))):
             raise ValueError("unsupported driver constant")
@@ -512,22 +517,20 @@ def loader_mask(release):
     before the fragment runs; the fragment releases the rest itself (PIXREL). Borealis'
     loader (agx_ioto_program_core.c fragment_pixrel_descriptor) releases whole colour
     partitions (12 << 2c), bit 0 unless the program owns coverage/ordered memory, and
-    bit 1 only outside the Xgc form (0x2f0). A partition of which Apple's loader keeps
+    bit 1 unless it owns both: a fragment with calls keeps the two, and Xgc (0x2f0). A partition of which Apple's loader keeps
     any class stays wholly with the fragment: the loader then releases a subset of
     Apple's mask and relocate.pixel_protocol proves the fragment releases the rest.
     Framebuffer reads (read-only attachments keep one class of their partition) and
     raster order groups (group n uses partition n) produce such masks."""
     if release & ~PIXEL_CLASSES or not release & 0x200:
         raise ValueError("invalid pixel release mask")
-    if not release & 2 and release != 0x2f0:
+    if release & 3 == 1 or not release & 3 and release & 0xfc == 0xfc:
         raise ValueError("unsupported pixel class 1 ownership")
-    mask = release | 2
+    mask = release
     for c in range(COLOUR_PARTITIONS):
         part = 12 << (2 * c)
         if release & part != part:
             mask &= ~part
-    if release == 0x2f0:
-        mask &= ~2
     return mask
 
 

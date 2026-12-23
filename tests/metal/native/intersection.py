@@ -10,7 +10,7 @@ from struct import pack, unpack_from
 
 import ftab
 from bindings import Table
-from extract import CHIPS, check_preamble, checked
+from extract import AGX3C, CHIPS, check_preamble, checked
 from relocate import instructions, isa
 from rtmeta import _value as value
 
@@ -28,7 +28,7 @@ QUERY_FLAGS, TRIANGLE_FLAGS = 33, 17
 # forms and name, the fields of the tested register, of the "null" and the other immediate and of
 # the second form's marker, and every other field but the destination. Then all SCS stores
 # (selector, displacement) of the runtime's leaf for a box and for a static pair in an instance. A
-# box behind an instance stores what the pair does. The three GEN1 chips share a row: Apple's
+# box behind an instance stores what the pair does. The targets of an encoding share a row: Apple's
 # compiler gives them the same leaves (rt_layout.md, "Linked intersection functions").
 Target = namedtuple("Target", "arch forms name test null other marker fields boxes triangles")
 TARGETS = {
@@ -45,7 +45,7 @@ TARGETS = {
         {(0, 24), (0, 2112), (0, 2116), (2, 0), (2, 896), (2, 1600), (3, 0), (3, 256), (3, 260), (3, 512),
          (3, 1024), (3, 1028)}),
 }
-TARGETS["g16g"] = TARGETS["g17p"] = TARGETS["g15s"]
+TARGETS = {chip: TARGETS["g17s" if chip in AGX3C else "g15s"] for chip in CHIPS}
 
 # A G17S box behind an instance writes the instance pointer through selector 1 or 0, whichever the compiler
 # picks, as kernels read it through either. M5 has run such boxes with 1, and the triangle filter with 0.
@@ -121,7 +121,7 @@ def leaf(obj, chip, name, variant, decoder, triangle=False, instancing=False):
             stores.add((f[70], f[71]))
         if op in ("cndcall", "bl", "stdev", "intersect_ray", "continue_ray"):
             raise ValueError(f"unsupported intersection leaf instruction {op}")
-    if chip == "g17s" and instancing and not triangle and stores & INSTANCE_POINTER[0] == INSTANCE_POINTER[0]:
+    if chip in AGX3C and instancing and not triangle and stores & INSTANCE_POINTER[0] == INSTANCE_POINTER[0]:
         stores = stores - INSTANCE_POINTER[0] | INSTANCE_POINTER[1]
     if stores != (TARGETS[chip].triangles if triangle or instancing else TARGETS[chip].boxes) or op != "end":
         raise ValueError(f"unsupported intersection leaf result on {chip}")
@@ -287,21 +287,21 @@ def layout(data, chip, stage, plan, mesa):
     decoder = isa(Path(mesa), TARGETS[chip].arch)
     ops = list(instructions(code[entry:], *decoder))
     traces = [f for _, _, op, _, f in ops if op == "intersect_ray"]
-    waits = Counter(f[71] for _, _, op, _, f in ops if op == "ldscs" and f[67 if chip == "g17s" else 65])
-    pointer = {2112, 2114, 2116} if chip == "g17s" else {2560, 2562, 2564}
+    waits = Counter(f[71] for _, _, op, _, f in ops if op == "ldscs" and f[67 if chip in AGX3C else 65])
+    pointer = {2112, 2114, 2116} if chip in AGX3C else {2560, 2562, 2564}
     parts = {f[71] for _, _, op, _, f in ops
              if op == "ldscs" and f[10] == 1 and f[68] == 1 and f[70] in (0, 1)}
     if (len(traces) != (2 if triangle else 1) or instancing and not pointer <= parts
-            or waits[51 if chip == "g17s" and not instancing else 263] != len(traces)):
+            or waits[51 if chip in AGX3C and not instancing else 263] != len(traces)):
         raise ValueError(f"unsupported intersector completion on {chip}")
-    if chip == "g17s":
+    if chip in AGX3C:
         if triangle and [f[28] for f in traces] != [0, 1]:
             raise ValueError("unsupported RIA3 triangle filter launch")
         code = bind_default_pool(code, entry, decoder)
     else:
         check_request(code, entry, plan, mesa, decoder)
     # RIA3 already runs the default leaf for every opacity of a launch on its default pool.
-    if chip != "g17s" or not triangle:
+    if chip not in AGX3C or not triangle:
         code = set_launch_flags(code, entry, decoder, chip, triangle)
     offsets = []
     # The launch entry is last and never a public function handle.

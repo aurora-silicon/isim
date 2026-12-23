@@ -8,10 +8,16 @@
 // position of it, with the time the app got it.
 //
 // touchlat -pipelines N: instead, three rounds of N new render pipelines (a new constant each, so none is cached):
-// one after the other, all at once through the completion handler, and from N threads; each with its times.
+// one after the other, all at once through the completion handler, and from N threads; each with its times. A thread of
+// its own draws meanwhile, and its longest pause is printed: a compile must not stop an app's drawing. The last line
+// says how many times faster the N pipelines were ready when asked for at once.
+//
+// touchlat -stress CASE [N]: stress.m.
 #import <UIKit/UIKit.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
+
+int stress(const char* self, NSString* what, unsigned n);
 
 enum { COLUMNS = 16, ROWS = 4, KEEP = 65536 };
 
@@ -133,8 +139,42 @@ static NSString* const SHADER =
 	 "  float4 c = float4(p.xy / 1000, 0, 1);\n"
 	 "  for (uint i = 0; i < 4; i++) c = fract(c * 1.7 + sin(c.yzwx + float(k) * 1e-6));\n  return c;\n}\n";
 
+static struct { _Atomic unsigned frames; _Atomic double longest, since; _Atomic int stop; } drawn;
+// From now on only pauses from now on count, also of the frame that is under way.
+static void drawn_anew(double now) { drawn.since = now; drawn.frames = 0; drawn.longest = 0; }
+
+// Clears a small texture every 4 ms, on a command queue of its own, and waits for each frame.
+static void draw_on(id<MTLDevice> dev) {
+	id<MTLCommandQueue> queue = [dev newCommandQueue];
+	MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:64 height:64 mipmapped:NO];
+	d.usage = MTLTextureUsageRenderTarget;
+	d.storageMode = MTLStorageModePrivate;
+	id<MTLTexture> target = [dev newTextureWithDescriptor:d];
+	double last = CACurrentMediaTime();
+	while (!drawn.stop) {
+		@autoreleasepool {
+			MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+			pass.colorAttachments[0].texture = target;
+			pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+			pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+			id<MTLCommandBuffer> b = [queue commandBuffer];
+			[[b renderCommandEncoderWithDescriptor:pass] endEncoding];
+			[b commit];
+			[b waitUntilCompleted];
+		}
+		double now = CACurrentMediaTime();
+		double from = MAX(last, drawn.since);
+		if (now - from > drawn.longest) drawn.longest = now - from;
+		last = now;
+		drawn.frames++;
+		usleep(4000);
+	}
+}
+
 static void pipelines(unsigned n) {
 	id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+	double walls[4];
+	[NSThread detachNewThreadWithBlock:^{ draw_on(dev); }];
 	NSError* e = nil;
 	id<MTLLibrary> lib = [dev newLibraryWithSource:SHADER options:nil error:&e];
 	if (!lib) { printf("pipelines: no library: %s\npipelines done\n", e.localizedDescription.UTF8String); return; }
@@ -142,6 +182,7 @@ static void pipelines(unsigned n) {
 	const char* names[] = { "warm-up", "one after the other", "completion handlers", "threads" };
 	uint32_t key = arc4random();
 	for (int round = 0; round < 4; round++) {
+		drawn_anew(CACurrentMediaTime());
 		NSMutableArray* descriptors = [NSMutableArray array];
 		for (unsigned i = 0; i < n; i++) {
 			MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
@@ -157,7 +198,8 @@ static void pipelines(unsigned n) {
 		}
 		double* t = calloc(2 * n, sizeof *t);
 		__block _Atomic int failed = 0;
-		double begun = CACurrentMediaTime(), issued = 0;
+		double functions = drawn.longest, begun = CACurrentMediaTime(), issued = 0;
+		drawn_anew(begun);
 		if (round == 2) {
 			dispatch_group_t g = dispatch_group_create();
 			for (unsigned i = 0; i < n; i++) {
@@ -193,10 +235,14 @@ static void pipelines(unsigned n) {
 		if (issued) printf(", the calls returned after %.1f ms", (issued - begun) * 1e3);
 		printf("; ended at");
 		for (unsigned i = 0; i < n; i++) printf(" %.0f", (t[2 * i + 1] - begun) * 1e3);
-		printf("\n");
+		printf("\npipelines drawing: %s: %u frames meanwhile, longest pause %.0f ms (%.0f ms while their functions were made)\n", names[round],
+			drawn.frames, drawn.longest * 1e3, functions * 1e3);
 		fflush(stdout);
 		free(t);
+		walls[round] = wall;
 	}
+	drawn.stop = 1;
+	printf("pipelines at once: %.1f times faster through completion handlers, %.1f times from threads\n", walls[1] / walls[2], walls[1] / walls[3]);
 	printf("pipelines done\n");
 	fflush(stdout);
 }
@@ -231,5 +277,6 @@ static void pipelines(unsigned n) {
 
 int main(int argc, char** argv) {
 	setvbuf(stdout, NULL, _IOLBF, 0);
+	if (argc > 2 && !strcmp(argv[1], "-stress")) return stress(argv[0], @(argv[2]), argc > 3 ? (unsigned)atoi(argv[3]) : 0);
 	@autoreleasepool { return UIApplicationMain(argc, argv, nil, NSStringFromClass(App.class)); }
 }

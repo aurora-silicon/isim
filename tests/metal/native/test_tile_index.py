@@ -149,6 +149,25 @@ class TileIndexTests(unittest.TestCase):
                 self.assertEqual(position_index(code, 4, chip, MESA), (code, 4))
         self.assertEqual(position_index(END, 4, "g15s", MESA), (END, 4))
 
+    def test_the_layer(self):
+        # Special register 12, a half, for a driver that draws the function in every layer.
+        for chip in CHIPS:
+            code = self.code(chip, (sr_read, 2, 12, 1))
+            self.assertEqual(position_index(code, 4, chip, MESA, layered=True), (code, 4))
+            with self.assertRaisesRegex(ValueError, r"reads render_target_array_index \(special register 12\)"):
+                position_index(code, 4, chip, MESA)
+
+    def test_covered_samples(self):
+        # Apple's compiler reads them with several samples a pixel only.
+        for chip in CHIPS:
+            code = self.code(chip, (sr_read, 2, 39, 1))
+            for samples in (2, 4, 8):
+                self.assertEqual(position_index(code, 4, chip, MESA, samples), (code, 4))
+            with self.subTest(chip=chip), self.assertRaisesRegex(ValueError, "special register 39"):
+                position_index(code, 4, chip, MESA)
+            with self.subTest(chip=chip), self.assertRaisesRegex(ValueError, "special register 17"):
+                position_index(self.code(chip, (sr_read, 2, 17, 1)), 4, chip, MESA, 4)
+
     def test_the_cache_hint_and_waits_of_a_read_are_kept(self):
         decoder, _ = self.isa("g17s")
         name, fields = sr_read(True, 3, 6, 2)

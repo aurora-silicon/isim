@@ -31,10 +31,10 @@
 #                   login (and starts it now when nothing runs), --no-login removes it for good. A device asked for
 #                   meanwhile (isim boot, view, resume) is left up
 #   status [--cpu]  up or down, processes, PSS, CPU (--cpu: a 1 s sample too), frames, boot times
-#   doctor [--fix] [--du]   what this host has and lacks: Darling install and holder, user namespaces, runtime, golden,
-#                   Vulkan (ICD and device), whether the native build supports this GPU and its firmware, mtlvk,
-#                   isim-view and Wayland, audio (every sink 0 % and muted; --fix mutes them), free disk (--du: the work
-#                   dir's size too), page size, systemd user manager, toolchain
+#   doctor [--du]   what this host has and lacks: Darling install and holder, user namespaces, runtime, golden, Vulkan
+#                   (ICD and device), whether the native build supports this GPU and its firmware, mtlvk, isim-view and
+#                   Wayland, free disk (--du: the work dir's size too), page size, systemd user manager, toolchain.
+#                   --lab: a rule of our test lab too, every sound output at 0 % and muted; --lab --fix mutes them all
 #   help
 #
 # DEVICE: a name under $ISIM_WORK/devices (default iphone, or $ISIM_DEVICE) or a path. An x86sim device
@@ -52,6 +52,7 @@ N=$(cd "$N" && pwd)
 W=${ISIM_WORK:-$HOME/isim-native}
 export ISIM_WORK=$W
 TREE=${ISIM_DARLING_TREE:-$W/dinst/opt}
+PREFIX=${DPREFIX:-$W/dprefix}
 
 die() { echo "isim: $*" >&2; exit 1; }
 . "$N/native-env.sh"
@@ -153,7 +154,7 @@ find_ds() { # DS: the device's darlingserver (its mount namespace holds every pr
 	local d c a
 	if [ -z "$XDEV" ]; then
 		for d in /proc/[0-9]*; do
-			[ "$d/exe" -ef "$TREE/isim/darling/bin/darlingserver" ] && { DS=${d#/proc/}; return 0; }
+			is_server "${d#/proc/}" "$PREFIX" && { DS=${d#/proc/}; return 0; }
 		done
 	else
 		for d in /proc/[0-9]*; do
@@ -205,7 +206,7 @@ wanted_since() { # wanted_since NS: asked for after NS, or a window shows it
 	[ "$NS" -gt "$1" ]
 }
 # settle NS: wait until the device is quiet before it is parked. After Home it still works for 20-60 s (widget and
-# poster extensions, icon caches: 1.3-1.6 cores on Neo), and a device parked in the middle of that finishes it after
+# poster extensions, icon caches: 1.3-1.6 cores on an A18 Pro), and a device parked in the middle of that finishes it after
 # the thaw, under the first swipe. At least ISIM_PREWARM_SETTLE s (default 5), then until the slice used under
 # ISIM_PREWARM_QUIET % of one core (default 10) over 3 s, at most ISIM_PREWARM_SETTLE_MAX s (default 180).
 # Sets SETTLED (a line for the log); returns 1 when the device was asked for since NS.
@@ -747,11 +748,44 @@ FAILS=0
 ok() { echo "ok    $*"; }
 warn() { echo "warn  $*"; }
 fail() { echo "FAIL  $*"; FAILS=$((FAILS + 1)); }
+# lab_sound [FIX]: doctor --lab. In our test lab nothing may play sound: every output at 0 % and muted. With FIX it sets
+# them so. Not for anybody else's computer: without --lab the doctor neither looks at the sound nor changes it.
+lab_sound() {
+	local fix=$1 s v mute
+	if command -v pactl > /dev/null && pactl info > /dev/null 2>&1; then
+		local bad=0 n=0
+		for s in $(pactl list short sinks | cut -f2); do
+			n=$((n + 1))
+			v=$(pactl get-sink-volume "$s" | sed -n '1s/.* \([0-9]*\)%.*/\1/p')
+			case "$(pactl get-sink-mute "$s")" in *yes) mute=yes ;; *) mute=no ;; esac
+			if [ "$mute" = yes ] && [ "${v:-1}" = 0 ]; then continue; fi
+			case $s in raop_sink*|tunnel*) # another machine's speakers (AirPlay, a network sink): never set from here
+				fail "audio: $s is at ${v}% (mute $mute) and belongs to another machine: unload it"; bad=1; continue ;; esac
+			if [ -n "$fix" ]; then
+				pactl set-sink-volume "$s" 0% && pactl set-sink-mute "$s" 1 && warn "audio: muted $s (was ${v}%, mute $mute)" && continue
+			fi
+			fail "audio: $s is at ${v}% (mute $mute): isim doctor --lab --fix sets it to 0 % and muted"
+			bad=1
+		done
+		[ "$bad" = 1 ] || ok "audio: $n sink(s), all 0 % and muted"
+	elif command -v wpctl > /dev/null; then
+		v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)
+		case $v in
+		"") ok "audio: no sink" ;;
+		*"0.00 [MUTED]"*) ok "audio: default sink $v" ;;
+		*) if [ -n "$fix" ]; then wpctl set-volume @DEFAULT_AUDIO_SINK@ 0 && wpctl set-mute @DEFAULT_AUDIO_SINK@ 1 && warn "audio: muted the default sink (was $v)"
+			else fail "audio: default sink $v: isim doctor --lab --fix sets it to 0 and muted"; fi ;;
+		esac
+	else
+		ok "audio: no audio server"
+	fi
+}
 cmd_doctor() {
-	local fix= du= a m p s v f icds= free mute rc=0
+	local fix= du= lab= a m p s v f icds= free rc=0
 	for a in "$@"; do
-		case $a in --fix) fix=1 ;; --du) du=1 ;; *) die "usage: isim doctor [--fix] [--du]" ;; esac
+		case $a in --fix) fix=1 ;; --du) du=1 ;; --lab) lab=1 ;; *) die "usage: isim doctor [--du] [--lab [--fix]]" ;; esac
 	done
+	[ -z "$fix" ] || [ -n "$lab" ] || echo "isim: doctor --fix changes nothing without --lab" >&2
 	m=$(uname -m) p=$(getconf PAGESIZE)
 	case $m in
 	aarch64 | arm64) [ "$p" = 16384 ] && ok "host: $m, 16 KiB pages" || warn "host: $m, $p-byte pages (isim is tested on 16 KiB kernels)" ;;
@@ -838,34 +872,7 @@ cmd_doctor() {
 	[ -x "$f" ] || f=$(command -v isim-view || echo "$W/bin/isim-view")
 	[ -x "$f" ] && ok "isim-view: $f" || warn "isim-view: not built (tools/native/build.sh viewer)"
 	[ -n "${WAYLAND_DISPLAY:-}" ] && ok "wayland: $WAYLAND_DISPLAY" || warn "wayland: no WAYLAND_DISPLAY here (isim view needs a session)"
-	# audio: every sink at 0 % and muted (a lab rule: nothing may play sound)
-	if command -v pactl > /dev/null && pactl info > /dev/null 2>&1; then
-		local bad=0 n=0
-		for s in $(pactl list short sinks | cut -f2); do
-			n=$((n + 1))
-			v=$(pactl get-sink-volume "$s" | sed -n '1s/.* \([0-9]*\)%.*/\1/p')
-			case "$(pactl get-sink-mute "$s")" in *yes) mute=yes ;; *) mute=no ;; esac
-			if [ "$mute" = yes ] && [ "${v:-1}" = 0 ]; then continue; fi
-			case $s in raop_sink*|tunnel*) # another machine's speakers (AirPlay, a network sink): never set from here
-				fail "audio: $s is at ${v}% (mute $mute) and belongs to another machine: unload it"; bad=1; continue ;; esac
-			if [ -n "$fix" ]; then
-				pactl set-sink-volume "$s" 0% && pactl set-sink-mute "$s" 1 && warn "audio: muted $s (was ${v}%, mute $mute)" && continue
-			fi
-			fail "audio: $s is at ${v}% (mute $mute): isim doctor --fix sets it to 0 % and muted"
-			bad=1
-		done
-		[ "$bad" = 1 ] || ok "audio: $n sink(s), all 0 % and muted"
-	elif command -v wpctl > /dev/null; then
-		v=$(wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)
-		case $v in
-		"") ok "audio: no sink" ;;
-		*"0.00 [MUTED]"*) ok "audio: default sink $v" ;;
-		*) if [ -n "$fix" ]; then wpctl set-volume @DEFAULT_AUDIO_SINK@ 0 && wpctl set-mute @DEFAULT_AUDIO_SINK@ 1 && warn "audio: muted the default sink (was $v)"
-			else fail "audio: default sink $v: isim doctor --fix sets it to 0 and muted"; fi ;;
-		esac
-	else
-		ok "audio: no audio server"
-	fi
+	[ -z "$lab" ] || lab_sound "$fix"
 	# disk
 	f=$W
 	while [ ! -e "$f" ]; do f=${f%/*}; f=${f:-/}; done

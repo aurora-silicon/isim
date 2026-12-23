@@ -20,7 +20,7 @@
 #   resume       thaw it (prints the thaw time and memory); scope: its state and memory
 # A new device is seeded from $ISIM_WORK/golden/<key> when that exists (ISIM_GOLDEN=0: from scratch).
 # Environment: as tools/native/build.sh (ISIM_WORK, ISIM_DEVICE, ISIM_JOBSET, ISIM_METAL, ISIM_PARK, ...).
-# (This replaces m3's runboot.sh / bootshots.sh / measure.sh; docs/native/RESUME.md for suspend/resume.)
+# docs/native/RESUME.md has more on suspend and resume.
 set -euo pipefail
 N=$(cd "$(dirname "$0")" && pwd)
 W=${ISIM_WORK:-$HOME/isim-native}

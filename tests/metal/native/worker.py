@@ -21,6 +21,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+from bindings import FRAGMENT_MEMORY
 import compute
 import dylib
 from extract import CHIPS
@@ -40,7 +41,8 @@ REFUSED, TEMPORARY = 1, 75
 COMPILE_TIMEOUT = 300
 # Optional fifth record: the recipe forms the requesting driver takes
 # (isim_recipe_accept). A request without it comes from a driver that takes ISR1.
-ACCEPT_LIMIT = 256
+# The runtime leaves out a longer one (ACCEPT_LIMIT in metal2vulkan's agx_compiler.rs).
+ACCEPT_LIMIT = 1024
 
 
 def receive(stream, capture):
@@ -60,8 +62,10 @@ def receive(stream, capture):
     header = stream.read(4)
     if header:
         length = int.from_bytes(header, "little")
-        if len(header) != 4 or not 0 < length <= ACCEPT_LIMIT:
+        if len(header) != 4 or not length:
             raise ValueError("invalid accept record")
+        if length > ACCEPT_LIMIT:
+            raise ValueError(f"the driver's accept record has {length} bytes, and this worker takes {ACCEPT_LIMIT}")
         data = stream.read(length)
         if len(data) != length:
             raise ValueError("truncated accept record")
@@ -94,7 +98,13 @@ def compile_pair(chip, capture, mesa, digest, batch=None):
         if bundle.exists():
             raise ValueError("a mesh request carries no dynamic libraries")
         import mesh
-        return mesh.reply(chip, capture, mesa, digest)
+        try:
+            return mesh.reply(chip, capture, mesa, digest)
+        except ValueError as exc:
+            if str(exc) != FRAGMENT_MEMORY:
+                raise
+        import tile_draw
+        return tile_draw.reply(capture, lambda own: mesh.reply(chip, own, mesa, digest))
     # A tile request (tile.py) compiles as a render pair in its render form; its reply names the
     # request as received.
     tiled = head.startswith(b"tile ")
@@ -139,6 +149,10 @@ def compile_pair(chip, capture, mesa, digest, batch=None):
         report = root / "report.json"
         if report.exists():
             reason = json.loads(report.read_text())["pipelines"][0].get("error")
+            if reason == FRAGMENT_MEMORY and not tiled:
+                import tile_draw
+                data = tile_draw.reply(capture, lambda own: compile_pair(chip, own, mesa, digest, batch=batch))
+                return b"AGX1" + digest + data[36:]
             if reason:
                 raise ValueError(reason)
         if batch is None:

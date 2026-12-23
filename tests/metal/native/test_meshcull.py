@@ -114,11 +114,87 @@ def bitcode(triple=TRIPLE, abbreviated=False, wrapper=True):
     return struct.pack("<IIIII", 0x0B17C0DE, 0, 20, len(code), 0xFFFFFFFF) + code
 
 
-# A mesh function as Apple's front end writes one (typed pointers, numbered values): 16 vertices, 8 triangles, each
-# triangle's flag from a buffer word, primitive count 6. Compiler output is not in the tree: without the file, skipped.
-CULLED = Path(__file__).resolve().parent / "airtext/mesh/culled.ll"
-MODULE = CULLED.read_text() if CULLED.is_file() else ""
-needs_text = unittest.skipUnless(MODULE, "no airtext/mesh/culled.ll (Apple's compiler output, not published)")
+# Written for these tests, no compiler output: a fan of 5 triangles around vertex 0, a thread for each of its 7 vertices;
+# the first five threads write a triangle too, culled when its bit in the buffer's word is set. meshcull.py finds its way by
+# the line of the target, attribute groups (the function's, and one behind each index call) and numbered metadata, so
+# those have the form AIR text gives them; the names are the test's own. numbered() makes the form without names.
+MODULE = """\
+source_filename = "ms"
+%fan = type opaque
+target triple = "air64_v28-apple-ios26.0.0-simulator"
+
+!air.mesh = !{!30}
+!30 = !{void (%fan addrspace(7)*, i32, i32 addrspace(2)*)* @ms, !31, !32}
+!31 = !{}
+!32 = !{!33, !34, !35}
+!33 = !{i32 0, !"air.mesh", !36, !"air.arg_name", !"out"}
+!34 = !{i32 1, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"who"}
+!35 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 2, !"air.arg_name", !"hidden"}
+!36 = !{!"air.mesh_type_info", !37, !38, i32 7, i32 5, !"air.triangle"}
+!37 = !{!39}
+!38 = !{!40, !41}
+!39 = !{!"air.position", !"air.arg_name", !"corner"}
+!40 = !{!"air.primitive_culled", !"air.arg_name", !"gone"}
+!41 = !{!"air.mesh_primitive_data", i32 0, !"shade", !"air.arg_name", !"shade"}
+
+attributes #4 = { nounwind "written-for"="test_meshcull" }
+attributes #5 = { nounwind }
+
+declare void @air.set_index_mesh(%fan addrspace(7)*, i32, i8)
+declare void @air.set_primitive_culled_mesh(%fan addrspace(7)*, i32, i1)
+declare void @air.set_primitive_data_mesh.f32(%fan addrspace(7)*, i32, i32, float)
+declare void @air.set_primitive_count_mesh(%fan addrspace(7)*, i32)
+declare void @air.set_position_mesh(%fan addrspace(7)*, i32, <4 x float>)
+
+define void @ms(%fan addrspace(7)* %out, i32 %who, i32 addrspace(2)* "air-buffer-no-alias" %hidden) #4 {
+begin:
+  %x = uitofp i32 %who to float
+  %corner = insertelement <4 x float> zeroinitializer, float %x, i32 0
+  call void @air.set_position_mesh(%fan addrspace(7)* %out, i32 %who, <4 x float> %corner)
+  %has_triangle = icmp ult i32 %who, 5
+  br i1 %has_triangle, label %triangle, label %idle
+
+idle:
+  ret void
+
+triangle:
+  %word = load i32, i32 addrspace(2)* %hidden, align 4
+  %bit = shl i32 1, %who
+  %set = and i32 %word, %bit
+  %gone = icmp ne i32 %set, 0
+  call void @air.set_primitive_culled_mesh(%fan addrspace(7)* %out, i32 %who, i1 %gone)
+  call void @air.set_primitive_data_mesh.f32(%fan addrspace(7)* %out, i32 0, i32 %who, float %x)
+  %first = mul i32 %who, 3
+  %second = add i32 %first, 1
+  %third = add i32 %first, 2
+  %rim = trunc i32 %second to i8
+  %near = trunc i32 %who to i8
+  %far = add i8 %near, 2
+  call void @air.set_index_mesh(%fan addrspace(7)* %out, i32 %third, i8 %far) #5
+  tail call void @air.set_index_mesh(%fan addrspace(7)* %out, i32 %second, i8 %near) #5
+  call void @air.set_index_mesh(%fan addrspace(7)* %out, i32 %first, i8 0) #5
+  call void @air.set_primitive_count_mesh(%fan addrspace(7)* %out, i32 5)
+  ret void
+}
+"""
+
+
+def numbered(text, keep=()):
+    """(the module with its function's parameters, blocks and values called by number, as in AIR text where nothing has a
+    name: counted in their order, the first block without its label; the name of each number). `keep`: parameters that
+    keep their names and take no number."""
+    fn = function(text)
+    names = [n for n in re.findall(r"%([\w.]+)[,)]", fn[0]) if n not in keep]
+    for line in fn[1:]:
+        m = re.match(r"  %([\w.]+) = |([\w.]+):$", line)
+        if m:
+            names.append(m[1] or m[2])
+
+    def number(m):
+        return f"{m[1]}{names.index(m[2])}" if m[2] in names else m[0]
+    plain = [re.sub(r"^()([\w.]+)(?=:$)", number, re.sub(r"(%)([\w.]+)", number, line)) for line in fn]
+    del plain[1]
+    return text.replace("\n".join(fn), "\n".join(plain)), names
 
 
 def function(text, name="ms"):
@@ -144,7 +220,7 @@ def check_ssa(lines):
     used = set()
     for line in lines[1:]:
         code = line.split(";")[0]
-        used |= set(re.findall(r"%[-\w.$]+", code.split(" = ", 1)[-1])) - {"%struct._mesh_t"}
+        used |= set(re.findall(r"%[-\w.$]+", code.split(" = ", 1)[-1])) - {"%fan"}
     targets = {t for line in lines for t in re.findall(r"label %([-\w.$]+)", line)}
     assert not re.search(r"%\d", "\n".join(lines)), "numbered value left"
     return used - params - defined - {f"%{l}" for l in labels}, targets - labels
@@ -169,7 +245,6 @@ class Triple(unittest.TestCase):
             meshcull.triple(bitcode()[:40])
 
 
-@needs_text
 class Rewrite(unittest.TestCase):
     def test_markers(self):
         self.assertTrue(meshcull.culls(MODULE.encode()))
@@ -185,18 +260,20 @@ class Rewrite(unittest.TestCase):
         text = "\n".join(fn)
         # No cull is left for the compiler: no intrinsic, no declaration, no member.
         self.assertNotIn(meshcull.CULLED, out)
-        self.assertIn("\n!7 = !{!8}\n", out)
+        self.assertIn("\n!38 = !{!41}\n", out)
         # The flag goes to the flag array, clamped to its spare slot.
-        self.assertIn("%cull.0.in = icmp ult i32 %cull.v1, 8", text)
-        self.assertIn("%cull.0.at = select i1 %cull.0.in, i32 %cull.v1, i32 8", text)
-        self.assertIn("%cull.0.val = zext i1 %cull.v10 to i8", text)
-        self.assertIn("@__mesh_culled_flags = internal unnamed_addr addrspace(3) global [9 x i8] undef", out)
-        self.assertIn("@__mesh_written_indices = internal unnamed_addr addrspace(3) global [25 x i8] undef", out)
+        self.assertIn("%cull.0.in = icmp ult i32 %who, 5", text)
+        self.assertIn("%cull.0.at = select i1 %cull.0.in, i32 %who, i32 5", text)
+        self.assertIn("%cull.0.val = zext i1 %gone to i8", text)
+        self.assertIn("@__mesh_culled_flags = internal unnamed_addr addrspace(3) global [6 x i8] undef", out)
+        self.assertIn("@__mesh_written_indices = internal unnamed_addr addrspace(3) global [16 x i8] undef", out)
         # Every index write is kept and also stored to the index array.
-        self.assertEqual(text.count("store i8 %cull.v12, i8 addrspace(3)*"), 2)
-        self.assertEqual(text.count("store i8 %cull.v15, i8 addrspace(3)*"), 1)
+        for n, (at, value) in enumerate([("%third", "%far"), ("%second", "%near"), ("%first", "0")], 1):
+            self.assertIn(f"%cull.{n}.at = select i1 %cull.{n}.in, i32 {at}, i32 15", text)
+            self.assertEqual(text.count(f"store i8 {value}, i8 addrspace(3)* %cull.{n}.ptr, align 1"), 1)
         writes = [l for l in fn if "call void @air.set_index_mesh(" in l]
         self.assertEqual(len(writes), 6)
+        self.assertEqual(writes[:3], [l for l in MODULE.split("\n") if "call void @air.set_index_mesh(" in l])
         # All three indices of a culled triangle become the first one written for it (0 when none was: the clear
         # loop zeroes the index array too), after a barrier at the one exit.
         self.assertEqual(text.count("call void @air.wg.barrier(i32 2, i32 1)"), 2)
@@ -204,96 +281,110 @@ class Rewrite(unittest.TestCase):
         self.assertEqual(text.count("br label %cull.exit"), 2)
         self.assertIn("%cull.i0 = mul nuw nsw i32 %cull.p, 3", text)
         self.assertEqual([w.strip() for w in writes[3:]], [
-            "tail call void @air.set_index_mesh(%struct._mesh_t addrspace(7)* nocapture %cull.v0, "
-            f"i32 %cull.i{k}, i8 %cull.v) #2" for k in range(3)])
+            f"tail call void @air.set_index_mesh(%fan addrspace(7)* nocapture %out, i32 %cull.i{k}, i8 %cull.v) #5"
+            for k in range(3)])
         self.assertIn("%cull.c.i0 = mul nuw nsw i32 %cull.c, 3", text)
         for k in range(3):
-            self.assertIn(f"  %cull.c.w{k} = getelementptr inbounds [25 x i8], [25 x i8] addrspace(3)* "
+            self.assertIn(f"  %cull.c.w{k} = getelementptr inbounds [16 x i8], [16 x i8] addrspace(3)* "
                           f"@__mesh_written_indices, i32 0, i32 %cull.c.i{k}\n"
                           f"  store i8 0, i8 addrspace(3)* %cull.c.w{k}, align 1", text)
         # Clear loop and fix loop stride by threads_per_threadgroup, a new argument here.
-        self.assertTrue(fn[0].startswith(
-            "define void @ms(%struct._mesh_t addrspace(7)* %cull.v0, i32 noundef %cull.v1, "))
-        self.assertIn(", i32 noundef %cull.tpg) local_unnamed_addr #3 {", fn[0])
+        self.assertTrue(fn[0].startswith("define void @ms(%fan addrspace(7)* %out, i32 %who, "))
+        self.assertTrue(fn[0].endswith(", i32 noundef %cull.tpg) #6 {"))
         self.assertIn("%cull.c.next = add i32 %cull.c, %cull.tpg", text)
         self.assertIn("%cull.p.next = add i32 %cull.p, %cull.tpg", text)
-        self.assertIn("!0 = !{void (%struct._mesh_t addrspace(7)*, i32, i32 addrspace(2)*, i32)* @ms, !1, !2}", out)
-        self.assertIn("!2 = !{!3, !10, !11, !13}", out)
-        self.assertIn('!13 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", '
+        self.assertIn("!30 = !{void (%fan addrspace(7)*, i32, i32 addrspace(2)*, i32)* @ms, !31, !32}", out)
+        self.assertIn("!32 = !{!33, !34, !35, !42}", out)
+        self.assertIn('!42 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint", '
                       '!"air.arg_name", !"__tpg"}', out)
         # The function has barriers now: convergent, in a group of its own.
-        self.assertIn('attributes #3 = { convergent mustprogress nounwind willreturn "frame-pointer"="all" }', out)
-        self.assertIn("attributes #0 = { mustprogress nounwind willreturn", out)
-        self.assertIn("declare void @air.wg.barrier(i32, i32) local_unnamed_addr #5", out)
+        self.assertIn('attributes #6 = { convergent nounwind "written-for"="test_meshcull" }', out)
+        self.assertIn('attributes #4 = { nounwind "written-for"', out)
+        self.assertIn("declare void @air.wg.barrier(i32, i32) local_unnamed_addr #8", out)
         # The entry block now starts with the clear of the flags; the old one follows by its own name.
         self.assertEqual(fn[1], "cull.entry:")
-        self.assertIn("  br label %cull.v3", fn)
-        self.assertIn("cull.v3:", fn)
+        self.assertIn("  br label %begin", fn)
+        self.assertIn("begin:", fn)
+
+    # A ushort thread index (widened), a uint3 threads_per_threadgroup (its x strides) and a mesh with an attribute.
+    # The rewrite is text-level: the body's own uses of the index keep their types here.
+    BUILTINS = [(" %out, i32 %who, i32 addrspace(2)*", " noundef %out, i16 %who, i32 addrspace(2)*"),
+                (" %hidden) #4", " %hidden, <3 x i32> %size) #4"),
+                ("addrspace(7)*, i32, i32 addrspace(2)*)* @ms", "addrspace(7)*, i16, i32 addrspace(2)*, <3 x i32>)* @ms"),
+                ("!32 = !{!33, !34, !35}", "!32 = !{!33, !34, !35, !42}"), ('!"uint", !"air.arg_name", !"who"}',
+                 '!"ushort", !"air.arg_name", !"who"}\n!42 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", '
+                 '!"uint3", !"air.arg_name", !"size"}')]
+    DEBUG = [(") #4 {", ") #4 !dbg !50 {"), ("  %x = uitofp i32 %who to float\n",
+                                            "  %x = uitofp i32 %who to float\n  %room = alloca [4 x float], align 4\n")]
+
+    def changed(self, *changes):
+        module = MODULE
+        for old, new in changes:
+            self.assertEqual(module.count(old), 1, old)
+            module = module.replace(old, new)
+        return module
 
     def test_existing_builtins_are_used(self):
-        # A ushort thread index (widened) and a uint3 threads_per_threadgroup, a named parameter (its x strides).
-        # The rewrite is text-level: the body's own uses of the index keep their types here.
-        module = MODULE.replace('"air-buffer-no-alias" %2) local_unnamed_addr',
-                                '"air-buffer-no-alias" %2, <3 x i32> noundef %n) local_unnamed_addr')
-        module = module.replace("i32 noundef %1, i32 addrspace(2)*", "i16 noundef %1, i32 addrspace(2)*")
-        module = module.replace("i32 addrspace(2)*)* @ms", "i32 addrspace(2)*, <3 x i32>)* @ms")
-        module = module.replace("(%struct._mesh_t addrspace(7)*, i32, i32 addrspace(2)*",
-                                "(%struct._mesh_t addrspace(7)*, i16, i32 addrspace(2)*")
-        module = module.replace("!2 = !{!3, !10, !11}", "!2 = !{!3, !10, !11, !13}")
-        module = module.replace('!"uint", !"air.arg_name", !"t"}', '!"ushort", !"air.arg_name", !"t"}')
-        module += ('!13 = !{i32 3, !"air.threads_per_threadgroup", !"air.arg_type_name", !"uint3", '
-                   '!"air.arg_name", !"n"}\n')
-        out = meshcull.rewrite(module, "ms")
+        out = meshcull.rewrite(self.changed(*self.BUILTINS), "ms")
         fn = function(out)
         text = "\n".join(fn)
         self.assertNotIn("__tpg", out)
         self.assertNotIn("__tid", out)
-        self.assertEqual(fn[1:4], ["cull.entry:", "  %cull.tid = zext i16 %cull.v1 to i32",
-                                   "  %cull.tpg.x = extractelement <3 x i32> %n, i32 0"])
+        self.assertEqual(fn[1:4], ["cull.entry:", "  %cull.tid = zext i16 %who to i32",
+                                   "  %cull.tpg.x = extractelement <3 x i32> %size, i32 0"])
         self.assertIn("%cull.c = phi i32 [ %cull.tid, %cull.entry ], [ %cull.c.next, %cull.clear.body ]", text)
         self.assertIn("%cull.p.next = add i32 %cull.p, %cull.tpg.x", text)
-        self.assertIn("(%struct._mesh_t addrspace(7)*, i16, i32 addrspace(2)*, <3 x i32>)* @ms", out)
-        self.assertIn("cull.v3:", fn)
+        self.assertIn("(%fan addrspace(7)*, i16, i32 addrspace(2)*, <3 x i32>)* @ms", out)
+        self.assertIn("call void @air.set_index_mesh(%fan addrspace(7)* nocapture %out, i32 %cull.i0, i8 %cull.v) #5", text)
+        self.assertIn("begin:", fn)
 
     def test_debug_attachments_and_allocas(self):
-        module = MODULE.replace("local_unnamed_addr #0 {", "local_unnamed_addr #0 !dbg !20 {")
-        module = module.replace("  %4 = uitofp i32 %1 to float\n",
-                                "  %4 = uitofp i32 %1 to float\n  %buf = alloca [4 x float], align 4\n")
-        out = meshcull.rewrite(module, "ms")
-        fn = function(out)
-        self.assertTrue(fn[0].endswith("local_unnamed_addr #3 !dbg !20 {"))
+        fn = function(meshcull.rewrite(self.changed(*self.DEBUG), "ms"))
+        self.assertTrue(fn[0].endswith(") #6 !dbg !50 {"))
         # The alloca moves to the new entry block; the old entry block keeps the rest.
-        self.assertEqual(fn[1:3], ["cull.entry:", "  %buf = alloca [4 x float], align 4"])
-        self.assertEqual(fn[fn.index("cull.v3:") + 1], "  %cull.v4 = uitofp i32 %cull.v1 to float")
+        self.assertEqual(fn[1:3], ["cull.entry:", "  %room = alloca [4 x float], align 4"])
+        self.assertEqual(fn[fn.index("begin:") + 1:][:2], [
+            "  %x = uitofp i32 %who to float", "  %corner = insertelement <4 x float> zeroinitializer, float %x, i32 0"])
+
+    def test_a_function_without_names(self):
+        # Its numbers become names of the rewrite's own (LLVM wants numbers in order, and new blocks go before the old),
+        # the first block gets the label it lacked, and all else is as with names.
+        for module, keep in [(MODULE, ()), (self.changed(*self.BUILTINS), ("size",)), (self.changed(*self.DEBUG), ())]:
+            plain, names = numbered(module, keep)
+            self.assertRegex(plain, r"define void @ms\(%fan addrspace\(7\)\* (noundef )?%0, ")
+            self.assertNotIn("begin", plain)
+            out = meshcull.rewrite(plain, "ms")
+            undefined, missing = check_ssa(function(out))
+            self.assertEqual((undefined, missing), (set(), set()))
+            self.assertIn("cull.v3:", function(out))
+            out = re.sub(r"%cull\.v(\d+)\b", lambda m: f"%{names[int(m[1])]}", out)
+            self.assertEqual(re.sub(r"(?m)^cull\.v(\d+):", lambda m: f"{names[int(m[1])]}:", out), meshcull.rewrite(module, "ms"))
 
     def test_refusals(self):
+        def before(line):
+            return self.changed(("  %first = mul", f"  {line}\n  %first = mul"))
         cases = {
-            "line topology": MODULE.replace('!"air.triangle"', '!"air.line"'),
-            "point topology": MODULE.replace('!"air.triangle"', '!"air.point"'),
-            "reaches something other": MODULE.replace(
-                "  %11 = mul", "  call void @helper(%struct._mesh_t addrspace(7)* %0)\n  %11 = mul"),
-            "unexpected index intrinsic": MODULE.replace(
-                "  %11 = mul", "  call void @air.set_indices_mesh(%struct._mesh_t addrspace(7)* %0, i32 0)\n  %11 = mul"),
-            "without an index write": re.sub(r"  tail call void @air\.set_index_mesh\(.*\n", "", MODULE),
-            "opaque-pointer": MODULE.replace("define void @ms(%struct._mesh_t addrspace(7)* %0",
-                                             "define void @ms(ptr addrspace(7) %0"),
-            "no \\[\\[primitive_culled\\]\\] member": MODULE.replace("!7 = !{!8, !9}", "!7 = !{!8}"),
-            "not found": MODULE.replace("@ms(", "@other("),
-            "taken": MODULE.replace("%17 = icmp", "%cull.x = add i32 0, 0\n  %17 = icmp"),
+            "line topology": self.changed(('!"air.triangle"', '!"air.line"')),
+            "point topology": self.changed(('!"air.triangle"', '!"air.point"')),
+            "reaches something other": before("call void @helper(%fan addrspace(7)* %out)"),
+            "unexpected index intrinsic": before("call void @air.set_indices_mesh(%fan addrspace(7)* %out, i32 0)"),
+            "without an index write": re.sub(r"  (tail )?call void @air\.set_index_mesh\(.*\n", "", MODULE),
+            "opaque-pointer": self.changed(("define void @ms(%fan addrspace(7)*", "define void @ms(ptr addrspace(7)")),
+            "no \\[\\[primitive_culled\\]\\] member": self.changed(("!38 = !{!40, !41}", "!38 = !{!41}")),
+            "not found": self.changed(("@ms(", "@other(")),
+            "taken": before("%cull.x = add i32 0, 0"),
         }
         for reason, module in cases.items():
             with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                 meshcull.rewrite(module, "ms")
 
     def test_other_mesh_intrinsics_are_kept(self):
-        module = MODULE.replace("  %11 = mul", "  tail call void @air.set_render_target_array_index_mesh("
-                                "%struct._mesh_t addrspace(7)* nocapture %0, i32 %1, i32 0) #2\n  %11 = mul")
-        out = meshcull.rewrite(module, "ms")
-        self.assertIn("@air.set_render_target_array_index_mesh(%struct._mesh_t addrspace(7)* nocapture %cull.v0, "
-                      "i32 %cull.v1, i32 0)", out)
+        line = "  call void @air.set_render_target_array_index_mesh(%fan addrspace(7)* %out, i32 %who, i32 0)"
+        out = meshcull.rewrite(self.changed(("  %first = mul", f"{line}\n  %first = mul")), "ms")
+        for kept in (line, "  call void @air.set_primitive_data_mesh.f32(%fan addrspace(7)* %out, i32 0, i32 %who, float %x)"):
+            self.assertIn(kept, function(out))
 
 
-@needs_text
 class Degenerate(unittest.TestCase):
     def test_front_end_round_trip(self):
         calls = []

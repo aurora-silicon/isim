@@ -1,6 +1,7 @@
-# isim native: iOS simulator runtime on Darling, arm64 Linux (m3)
+# isim native: iOS simulator runtime on Darling, arm64 Linux
 
-> Bring-up log from m3. Paths are m3's `/var/tmp/isim` layout. In this repo: `work/mkdev/mkdev.py` is
+> The log of the first bring-up, on an M3 Pro. `$ISIM_WORK` is the folder everything was in, and relative paths such as
+> `work/...` are inside it, not in this repo. Here `work/mkdev/mkdev.py` is
 > tools/native/mkdev.py, `work/tools/*` are tools/native/debug/ and tools/native/run.sh, and docs/NATIVE.md is the summary.
 
 Path: Darling host dyld (`useSimulatorDyld`) → runtime `usr/lib/dyld_sim` → `dyld_sim_shared_cache_arm64{,.01}` at 0x1C0000000.
@@ -8,12 +9,12 @@ There is no JIT. The sim cache links the host's (Darling's) libsystem_{kernel,pl
 
 ## Run recipe
 ```
-cd /var/tmp/isim
-bin/darling shell /Volumes/SystemRoot/var/tmp/isim/work/simenv.sh /Volumes/SystemRoot/<path to sim binary>
+cd "$ISIM_WORK"
+bin/darling shell "/Volumes/SystemRoot$ISIM_WORK/work/simenv.sh" /Volumes/SystemRoot/<path to sim binary>
 ```
 `work/simenv.sh` sets DYLD_ROOT_PATH, DYLD_SHARED_CACHE_DIR and the CoreSimulator env: SIMULATOR_ROOT, IPHONE_SIMULATOR_ROOT, SIMULATOR_SHARED_RESOURCES_DIRECTORY, SIMULATOR_RUNTIME_VERSION/BUILD_VERSION, SIMULATOR_UDID/DEVICE_NAME/MODEL_IDENTIFIER, HOME, CFFIXED_USER_HOME and TMPDIR. The device dir is `work/simdev`.
 
-Rebuild: `cd build-base && nice -n 19 ninja -j12 && DESTDIR=/var/tmp/isim/dinst nice -n 19 ninja install`, then `bin/darling shutdown`.
+Rebuild: `cd build-base && nice -n 19 ninja -j12 && DESTDIR="$ISIM_WORK/dinst" nice -n 19 ninja install`, then `bin/darling shutdown`.
 
 ## Problems and fixes (in order)
 1. **"Library not loaded: /usr/lib/libSystem.B.dylib … incompatible platform"**
@@ -33,7 +34,7 @@ Rebuild: `cd build-base && nice -n 19 ninja -j12 && DESTDIR=/var/tmp/isim/dinst 
    - dyld_sim masks with `and x8, x8, #0xfffffffffff8` (imms=44), not `#~7`.
    - Fix: dyld `2ff1ed2`, which accepts N=1/immr=61/imms 44..60.
 
-## Measurements (m3, warm container, bash `time`)
+## Measurements (M3 Pro, warm container, bash `time`)
 | binary | before | after |
 |---|---|---|
 | C hello | 0.51 s | 0.030 s |
@@ -59,8 +60,8 @@ Before the fix, the whole 2.1 GB cache was resident in each process (as Private_
    - libdispatch: "BUG IN LIBDISPATCH: QoS Maintenance support required". Upstream `sys_bsdthread_register` reports 0
      workqueue features; Darling's own libdispatch is built with that check removed, Apple's sim libdispatch is not.
    - x86sim's xnu fork already handles this (features + XNU-style async kevent workq for "foreign libSystem"
-     processes, `darling_foreign_libsystem()`), plus ~180 other runtime fixes. Decision (approved by lead): move to the
-     forks' `isim` branches: tree `/var/tmp/isim/darling-isim` (reflink copy of darling-base + fetched isim refs),
+     processes, `darling_foreign_libsystem()`), plus ~180 other runtime fixes. So the work moved to the
+     forks' `isim` branches: tree `$ISIM_WORK/darling-isim` (reflink copy of darling-base + fetched isim refs),
      build `build-isim`, DESTDIR `dinst-isim`, prefix `dprefix-isim`, wrapper `bin/darling-isim`
      (bin/darling now honours ISIM_RUN for a separate namespace holder).
    - Native patches re-applied there on `isim-native`: dyld 5a19fd7/67b222b/7d37250 (= 8e040a2/d76f5ff/2ff1ed2).
@@ -82,15 +83,15 @@ Before the fix, the whole 2.1 GB cache was resident in each process (as Private_
     +initialize -> `_AXSInvertColorsSetEnabled` -> `__copyValuePreferenceApp` -> `[AXBackBoardServer
     accessibilityPreferenceAsMobile:domain:]` -> `AXIPCSendData` (timeout). It sent to its own AX server, which was
     blocked on that same thread. The trigger is libAccessibility's `geteuid() == 0` check, and Darling returns euid 0
-    for every process. Fix: x86sim be2fc96f (simshim, pc `isim-work/wt-native/isim`, branch isim-native): a dyld
+    for every process. Fix: x86sim be2fc96f (simshim): a dyld
     interpose of geteuid that returns 501 only for callers inside libAccessibility's __TEXT (range found on first call
     via dladdr) and for fileproviderd. This replaces the JIT's `h_geteuid` hook. After it: Accessibility 0.15 s,
     backboardd startup 1.15 s, home 6.7 s.
 
-### Per-boot numbers (m3, dev2 = mkdev "min" job set, software CA, warm container and page cache)
+### Per-boot numbers (M3 Pro, dev2 = mkdev "min" job set, software CA, warm container and page cache)
 | run | boot -> first frame | boot -> home (backboardd "Dismissing boot logo") | procs | PSS total | private dirty | idle CPU |
 |---|---|---|---|---|---|---|
-| x86 ref (pc, JIT, 127 jobs) | - | 52 s | 79 | 1.7 GB | - | 12% |
+| x86_64 reference (a desktop PC, JIT, 127 jobs) | - | 52 s | 79 | 1.7 GB | - | 12% |
 | dev2-5 (before geteuid fix, cold) | 2.5 s | 157 s | 48 | 1496 MB | - | 5.3% of one core (0.4% of 12) |
 | dev2-7 (geteuid fix, warm) | 2.0 s | **6.7 s** | 49 | 1495 MB | ~0.5 GB | 3.1% of one core (0.3% of 12) |
 | dev2-8 (Darling rebuilt with the 16K graphics patches; new binaries not yet page-cached) | 2.0 s | 9.8 s | 49 | 1471 MB | - | 3.7% of one core |
@@ -112,12 +113,11 @@ symbolize with `tools/cachesym.py` or with llvm-nm on Darling's libsystem_kernel
 entry points, so gdb can call `objc_getClass`/`class_getInstanceMethod` in a live process.
 
 ### GPU mode (Metal -> metalhostd -> mtlvk -> Asahi Vulkan)
-11. Integrated the graphics engineer's patches into darling-isim on isim-native (git am): darlingserver ca43a6f (16K
-    memfd/frozen-copy rounding) and xnu 2f095ad5 (hw.pagesize = host page). Refreshed the host shims from
-    stage/graphics sim-arm64/host. The one exception is simshim, which is built locally with the be2fc96f geteuid
-    interpose (work/shimbuild).
+11. Added the graphics patches to darling-isim on isim-native: darlingserver ca43a6f (16K
+    memfd/frozen-copy rounding) and xnu 2f095ad5 (hw.pagesize = host page). Refreshed the host shims,
+    except simshim, which is built locally with the be2fc96f geteuid interpose (work/shimbuild).
 12. Recipe:
-    1. On the host (outside Darling), start `stage/graphics/linux-aarch64/mtlvk <dev>/mtlvk.sock`.
+    1. On the host (outside Darling), start `mtlvk <dev>/mtlvk.sock`.
     2. Run `ISIM_METAL=all python3 mkdev/mkdev.py <dev> sbp`. mkdev adds a com.x86sim.metalhostd job (MachServices
        com.apple.metal.simulator, X86SIM_MTLVK_SOCKET=<dev>/mtlvk.sock).
 

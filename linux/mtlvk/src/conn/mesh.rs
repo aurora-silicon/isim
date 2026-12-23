@@ -7,6 +7,8 @@
 //! `threadsPerObjectThreadgroup` and `threadsPerMeshThreadgroup` pair and each draw binds the one
 //! it names; threadgroup memory of an object function's arguments (C_RE_TGMEM with the object
 //! stage) is baked in as well, and a draw with more than the pair's states hold makes another.
+//! A mesh function that chooses layers has further states for passes of one layer, where nothing
+//! may draw past it (`one_layer`).
 //! A plain build makes the translated mesh state once. The compiler request of an
 //! object pipeline names the object function and its limits after the fragment function, and its
 //! third record holds the mesh library then the object library (tests/metal/native/mesh.py).
@@ -23,17 +25,23 @@
 use super::*;
 use metal2vulkan::pipeline::MeshPipelineDescriptor;
 use metal2vulkan_runtime::NativeObjects;
+#[cfg(feature = "native-agx")]
+use std::borrow::Cow;
 
 pub(super) struct MeshPso {
     desc: MeshPipelineDescriptor,
     request: Vec<u8>,
     name: String,
+    /// Whether the mesh function writes `[[render_target_array_index]]`.
+    #[cfg_attr(not(feature = "native-agx"), allow(dead_code))]
+    layer: bool,
     /// The plain build's translated state, made at MESH_RPS_NEW.
     plain: Option<RenderPipelineState>,
-    /// The native states by object (zeros without an object function) and mesh threadgroup size,
+    /// The native states by whether they are for a pass of one layer (`one_layer`), where the mesh
+    /// function chooses one, and by object (zeros without an object function) and mesh threadgroup size,
     /// made at their first draw: one, or more where the object function takes threadgroup memory
     /// and a draw had more of it than those before.
-    sizes: RefCell<HashMap<[[u32; 3]; 2], Vec<RenderPipelineState>>>,
+    sizes: RefCell<HashMap<(bool, [[u32; 3]; 2]), Vec<RenderPipelineState>>>,
 }
 
 thread_local! {
@@ -41,6 +49,26 @@ thread_local! {
     /// object and mesh threadgroup sizes of the native state set for it, zeros where the next draw
     /// has to choose one.
     static BOUND: Cell<(u64, [[u32; 3]; 2])> = const { Cell::new((0, [[0; 3]; 2])) };
+    /// Whether the render encoder's pass has more than one layer.
+    static LAYERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A render encoder begins, on a pass of more than one layer or not.
+pub(super) fn begin(layered: bool) {
+    LAYERED.with(|l| l.set(layered));
+}
+
+/// The compiler request of a pipeline for passes of one layer: the descriptor's line says so, and the program the
+/// worker makes leaves the layer out (tests/metal/native/meshlayer.py), as Apple's vertex programs do there.
+#[cfg_attr(not(feature = "native-agx"), allow(dead_code))]
+fn one_layer(request: &[u8]) -> Vec<u8> {
+    const SUFFIX: &[u8] = b" layered 0";
+    let (length, rest) = request.split_at(4);
+    let text = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) + SUFFIX.len() as u32;
+    let line = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+    let mut one = Wr::default();
+    one.u32(text).bytes(&rest[..line]).bytes(SUFFIX).bytes(&rest[line..]);
+    one.0
 }
 
 fn attachment(v: &[u32]) -> Res<ColorAttachmentDescriptor> {
@@ -134,26 +162,31 @@ impl State {
             if raster == 0 {
                 return Err(format!("{name}: a mesh pipeline without rasterization is not imported"));
             }
-            if ff == 0 {
-                return Err(format!("{name}: a mesh pipeline without a fragment function is not imported"));
-            }
             if of != 0 {
                 if let Some(why) = object_refusal(self.device.native_object_functions(), payload) {
                     return Err(format!("{}/{name}: native mesh state: {why}", fname(of)));
                 }
             }
             let (ml, mn) = self.func_src.get(&mf).ok_or("missing mesh function")?;
-            let (fl, fnm) = self.func_src.get(&ff).ok_or("missing fragment function")?;
+            // Without a fragment function (a depth-only pass) the request has no frag: line and an empty library.
+            let fragment = match ff {
+                0 => None,
+                _ => Some(self.func_src.get(&ff).ok_or("missing fragment function")?),
+            };
+            let frag = fragment.map_or(String::new(), |(_, n)| format!("frag: {n}\n"));
             let alpha = if a2c != 0 || a2o != 0 { format!(" a2c {} a2o {}", u32::from(a2c != 0), u32::from(a2o != 0)) } else { String::new() };
-            let mut text = format!("mesh colors {formats:?} depth {df} stencil {sf} samples {samples}{alpha}\nmesh: {mn}\nfrag: {fnm}\n");
+            let mut text = format!("mesh colors {formats:?} depth {df} stencil {sf} samples {samples}{alpha}\nmesh: {mn}\n{frag}");
             let mut state = format!(
                 "{:?}\n{:?}\n{:?}\n",
                 desc.color_attachments,
                 self.func(mf)?.constants,
-                Some(&self.func(ff)?.constants)
+                self.func(ff).ok().map(|f| &f.constants)
             );
             let mesh_lib = self.lib_bytes.get(ml).ok_or("missing library")?;
-            let frag_lib = self.lib_bytes.get(fl).ok_or("missing library")?;
+            let frag_lib = match fragment {
+                None => &[][..],
+                Some((fl, _)) => self.lib_bytes.get(fl).ok_or("missing library")?,
+            };
             if of != 0 {
                 let (ol, on) = self.func_src.get(&of).ok_or("missing object function")?;
                 text += &format!("obj: {on}\nobject threads {max_object} payload {payload} grid {max_grid}\n");
@@ -188,7 +221,8 @@ impl State {
         if uses.refused {
             self.amp.uses.insert(id, uses);
         }
-        let pso = MeshPso { desc, request: request.0, name, plain, sizes: RefCell::new(HashMap::new()) };
+        let layer = contains(self.func(mf)?.function.bitcode(), b"air.set_render_target_array_index_mesh");
+        let pso = MeshPso { desc, request: request.0, name, layer, plain, sizes: RefCell::new(HashMap::new()) };
         self.objs.insert(id, Obj::MeshRps(Box::new(pso)));
         Ok(())
     }
@@ -220,19 +254,21 @@ impl State {
         #[cfg(feature = "native-agx")]
         {
             let memory = enc.object_threadgroup_memory();
+            let one = p.layer && !LAYERED.with(Cell::get);
             let mut sizes = p.sizes.borrow_mut();
-            let made = sizes.entry(key).or_default();
+            let made = sizes.entry((one, key)).or_default();
             let at = match made
                 .iter()
                 .position(|state| state.holds_object_threadgroup_memory(memory))
             {
                 Some(at) => at,
                 None => {
+                    let request = if one { Cow::Owned(one_layer(&p.request)) } else { Cow::Borrowed(&p.request) };
                     let state = self
                         .device
                         .native_mesh_render_pipeline_state(
                             &p.desc,
-                            &p.request,
+                            &request,
                             mesh,
                             key[0],
                             memory,
@@ -249,7 +285,7 @@ impl State {
                 .map_err(|e| e.to_string())?;
         }
         #[cfg(not(feature = "native-agx"))]
-        let _ = (enc, &p.desc, &p.request, &p.sizes, &p.name);
+        let _ = (enc, &p.desc, &p.request, &p.sizes, &p.name, LAYERED.with(Cell::get));
         BOUND.with(|b| b.set((id, key)));
         Ok(())
     }
@@ -310,14 +346,11 @@ impl State {
                     return Ok(());
                 }
                 self.mesh_size(enc, object, mesh)?;
-                self.counted(enc, |enc| {
-                    if kind == C_RE_DRAW_MESH_THREADGROUPS {
-                        enc.draw_mesh_threadgroups(grid, object, mesh)
-                    } else {
-                        enc.draw_mesh_threads(grid, object, mesh)
-                    }
-                })
-                .map_err(e)
+                if kind == C_RE_DRAW_MESH_THREADGROUPS {
+                    enc.draw_mesh_threadgroups(grid, object, mesh).map_err(e)
+                } else {
+                    enc.draw_mesh_threads(grid, object, mesh).map_err(e)
+                }
             }
             C_RE_DRAW_MESH_INDIRECT => {
                 let (b, off, object, mesh) = (c.u64(), c.u64(), three(c), three(c));
@@ -329,7 +362,7 @@ impl State {
                 }
                 self.mesh_size(enc, object, mesh)?;
                 let args = self.buf(b)?;
-                self.counted(enc, |enc| enc.draw_mesh_threadgroups_indirect(args, off, object, mesh)).map_err(e)
+                enc.draw_mesh_threadgroups_indirect(args, off, object, mesh).map_err(e)
             }
             C_RE_TESS_FACTOR_BUFFER..=C_RE_TESS_FACTOR_SCALE => self.tess_command(enc, kind, c),
             _ => Err(format!("unknown mesh command {kind}")),
@@ -340,6 +373,17 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pass_of_one_layer_has_a_request_of_its_own() {
+        let request = |head: &str| {
+            let mut r = Wr::default();
+            r.text(&format!("{head}\nmesh: layered\nfrag: f\n")).text("state\n").u32(3).bytes(b"lib").u32(0);
+            r.0
+        };
+        let head = "mesh colors [] depth 252 stencil 0 samples 4 a2c 1 a2o 0";
+        assert_eq!(one_layer(&request(head)), request(&format!("{head} layered 0")));
+    }
 
     #[test]
     fn an_object_pipeline_is_refused_by_what_the_kernel_offers() {

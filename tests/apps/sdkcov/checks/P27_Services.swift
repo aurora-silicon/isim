@@ -1,4 +1,4 @@
-// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (~/scratch/r30/apisurf.py),
+// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (apisurf.py),
 // area: Services. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
 // Families of plain value classes (Intents intents / responses / resolution results / data classes, ClockKit
 // templates, CarPlay templates, SensorKit samples...) are table-driven: each class is looked up by name (the tables run

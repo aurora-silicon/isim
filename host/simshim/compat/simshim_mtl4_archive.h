@@ -87,8 +87,8 @@ m4v* m4set_air(const m4set* s, const char* kind, const m4v* desc, char* err, siz
 // with metallib bytes); returns how many (at most max).
 int m4set_stage_hashes(const m4set* s, const char* kind, const m4v* desc, uint8_t (*out)[32], int max);
 
-// An AIR-NT archive of the set's pipelines for one GPU (cpusubtype: applegpu_g15s 419, g16g 403, g17p 323,
-// g17s 355; 0 when unknown): descriptors and modules, no GPU code. 0 and *out malloc'd, or -1 and err.
+// An AIR-NT archive of the set's pipelines for one GPU (cpusubtype: applegpu_g15g 275, g15s 419, g16g 403,
+// g17p 323, g17g 339, g17s 355; 0 when unknown): descriptors and modules, no GPU code. 0 and *out malloc'd, or -1 and err.
 int m4set_archive(const m4set* s, uint32_t cpusubtype, uint32_t platform, uint32_t minos, uint8_t** out, size_t* len,
                   char* err, size_t errlen);
 

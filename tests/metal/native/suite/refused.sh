@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # ./refused.sh <chip>     the scenes of refused/, each of which must be refused by name, in run.sh's environment.
-# A scene passes if mtlvk took its kernel or tile function, the log then holds the line of refused/<name>.txt, and no answer was accepted.
+# A scene passes if mtlvk took its kernel or tile function, or the runtime did not import a tile pipeline that the compiler answered, the
+# log holds the line of refused/<name>.txt, and no answer was accepted.
 # Writes out-refused/. Exit 0 only if every scene passes; 1 if one does not, 2 if the kit or the compiler is not there.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -21,7 +22,7 @@ for scene in "${scenes[@]}"; do
   n=$(basename "$scene" .s3d); log=$out/$n.log; line=$(cat "refused/$n.txt")
   [ -n "$line" ] || { echo "refused.sh: refused/$n.txt names no line"; exit 2; }
   timeout -k 5 60 env MTLVK_TEST_SUITE="$PWD/$scene" ./mtlvk selftest > "$log" 2>&1; rc=$?
-  named=$(grep -cF -- "$line" "$log"); kernels=$(grep -cE '^mtlvk: direct AGX (kernel |.* \(tile\)$)' "$log"); passed=$(grep -c 'mtlvk selftest: PASS' "$log")
+  named=$(grep -cF -- "$line" "$log"); kernels=$(grep -cE '^mtlvk: (direct AGX (kernel |.* \(tile\)$)|NATIVE REFUSAL: native AGX required, TILE_RPS_NEW .* failed: not imported: )' "$log"); passed=$(grep -c 'mtlvk selftest: PASS' "$log")
   if [ $rc != 0 ] && [ $rc != 124 ] && [ $rc != 137 ] && [ "$named" -ge 1 ] && [ "$kernels" -ge 1 ] && [ "$passed" = 0 ]; then
     echo "$n: refused by name: PASS"
   else

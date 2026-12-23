@@ -8,6 +8,9 @@
 //!
 //! Usage: see USAGE
 
+#[macro_use]
+mod log; // first: its eprintln! is for the modules after it
+
 mod bufstate;
 mod conn;
 mod gpus;

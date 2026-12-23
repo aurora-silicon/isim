@@ -905,8 +905,8 @@ impl App {
         }
     }
 
-    fn record_commit_stats(&mut self, seq: u64, t_ns: u64, age_us: u32, dmg: (i32, i32, i32, i32), (w, h): (u32, u32), source: &'static str) {
-        if !self.stats.on { return; }
+    fn record_commit_stats(&mut self, seq: u64, t_ns: u64, age_us: u32, dmg: (i32, i32, i32, i32), (w, h): (u32, u32), source: &'static str) -> Option<f64> {
+        if !self.stats.on { return None; }
         let commit_rt = now_ns(libc::CLOCK_REALTIME);
         self.stats.frames += 1;
         match source {
@@ -931,9 +931,27 @@ impl App {
                 eprintln!("isim-view: {what} -> frame {seq} committed after {ms:.1} ms");
             }
         }
-        if let Some(p) = &self.presentation {
-            let committed = now_ns(self.stats.clock as libc::clockid_t);
-            let _ = p.feedback(&self.screen, &self.qh, Feedback { committed, input_ms, seq, source });
+        input_ms
+    }
+
+    /// Asks the compositor when the frame about to be committed is shown: for simfb, which is told of its FRAMEs
+    /// (`sid`; the ring has no way back), and for the statistics.
+    fn ask_when_shown(&self, sid: Option<u32>, seq: u64, t_ns: u64, input_ms: Option<f64>, source: &'static str) {
+        let Some(p) = &self.presentation else { return };
+        if sid.is_none() && !self.stats.on { return; }
+        let committed = now_ns(self.stats.clock as libc::clockid_t);
+        let after = now_ns(libc::CLOCK_REALTIME).checked_sub(t_ns);
+        let _ = p.feedback(&self.screen, &self.qh, Feedback { committed, after, sid, input_ms, seq, source });
+    }
+
+    /// The refresh at `t`, one every `refresh` ns, was the first to show the frame.
+    fn tell_shown(&mut self, f: &Feedback, t: u64, refresh: u32) {
+        let (Some(sid), Some(after), Some(shown)) = (f.sid, f.after, t.checked_sub(f.committed)) else { return };
+        let Ok(commit) = u32::try_from(after) else { return };
+        // (a frame of the connection before counts for nothing)
+        if refresh == 0 || f.seq > self.dmabuf_shown_seq { return; }
+        if let Some(c) = &mut self.dmabuf_client {
+            let _ = c.send_msg(&dmabuf::shown(sid, f.seq, after + shown, commit, refresh)); // a dead socket shows at the next readable
         }
     }
 
@@ -963,7 +981,8 @@ impl App {
             self.screen.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
             self.screen.frame(&self.qh, Cb::Screen);
             let source = if self.linux_dmabuf.is_some() { DMABUF } else { MEMFD };
-            self.record_commit_stats(fm.seq, fm.time_ns, fm.age_us, dmg, (fm.w, fm.h), source);
+            let input_ms = self.record_commit_stats(fm.seq, fm.time_ns, fm.age_us, dmg, (fm.w, fm.h), source);
+            self.ask_when_shown(Some(fm.sid), fm.seq, fm.time_ns, input_ms, source);
             self.screen.commit();
             self.frame_pending = true;
             self.dmabuf_shown_seq = fm.seq;
@@ -1004,7 +1023,8 @@ impl App {
         self.screen.attach(Some(&buf), 0, 0);
         self.screen.damage_buffer(dmg.0, dmg.1, dmg.2, dmg.3);
         self.screen.frame(&self.qh, Cb::Screen);
-        self.record_commit_stats(s.seq, s.t_ns, s.age_us, dmg, (s.w, s.h), RING);
+        let input_ms = self.record_commit_stats(s.seq, s.t_ns, s.age_us, dmg, (s.w, s.h), RING);
+        self.ask_when_shown(None, s.seq, s.t_ns, input_ms, RING);
         self.screen.commit();
         self.frame_pending = true;
         self.shown = Some((s.idx, s.seq));
@@ -1505,6 +1525,9 @@ impl Dispatch<WpPresentation, ()> for App {
 
 struct Feedback {
     committed: u64,
+    /// ns the commit came after the frame left simfb; none if the clock was set back
+    after: Option<u64>,
+    sid: Option<u32>,
     input_ms: Option<f64>,
     seq: u64,
     source: &'static str,
@@ -1515,6 +1538,8 @@ impl Dispatch<WpPresentationFeedback, Feedback> for App {
         if let wp_presentation_feedback::Event::Presented { tv_sec_hi, tv_sec_lo, tv_nsec, refresh, seq_hi, seq_lo, flags } = ev {
             let t = ((tv_sec_hi as u64) << 32 | tv_sec_lo as u64) * 1_000_000_000 + tv_nsec as u64;
             // A variable-refresh compositor may report no fixed output period.
+            app.tell_shown(timing, t, refresh);
+            if !app.stats.on { return; }
             if app.args.trace_present {
                 let source = timing.source;
                 eprintln!("isim-view: presented {source} {} {} {} {t}", timing.seq, app.stats.clock, timing.committed);
@@ -1952,7 +1977,7 @@ fn main() {
     let viewporter: WpViewporter = need("wp_viewporter", globals.bind(&qh, 1..=1, ()));
     let fracmgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let decomgr: Option<ZxdgDecorationManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
-    let presentation: Option<WpPresentation> = if args.stats { globals.bind(&qh, 1..=1, ()).ok() } else { None };
+    let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
     let cursor_mgr: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let ddm: Option<WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
     let seat: Option<WlSeat> = globals.bind(&qh, 1..=8, ()).ok();

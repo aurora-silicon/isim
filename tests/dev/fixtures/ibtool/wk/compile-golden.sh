@@ -2,7 +2,7 @@
 # Run on a Mac with Xcode 27.2: compile-golden.sh DIR — for every DIR/NAME/Interface.storyboard, Apple's ibtool
 # compile into NAME/out (the .storyboardc's plists) and its --link into NAME/link (the merged .lproj plists).
 # Size classes and controllers come out in an order fixed per ibtoold process (see ib/wk/mod.rs): a golden with
-# device variations needs its session's order in NAME/sizes (found with the fit in ~/scratch/wkib, fit9.py).
+# device variations needs its session's order in NAME/sizes (found with a fit).
 set -e
 cd "$1"
 args=(--errors --warnings --notices --module M_Ext --target-device watch --minimum-deployment-target 9.0 --output-format human-readable-text)

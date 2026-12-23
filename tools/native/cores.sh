@@ -32,14 +32,19 @@ cores_frame() {
 	*) case ${1##*/} in darlingserver | launchd | launchd_sim | xpcproxy | backboardd | iosurfaced | indigohid | metalhostd) ;; *) return 1 ;; esac ;;
 	esac
 }
-# cores_rest DARLINGSERVER: the phone that this program runs is up. Its processes that take no part in a frame (daemons,
-# compilers) go back to 0. The native compiler's container runs the same program: which one is the phone's makes no
-# difference, that one has nothing to give back.
+# is_server PID PREFIX: whether that is the darlingserver of the container with this Darling prefix, its first argument.
+# The native compiler has a container of its own that runs the same program.
+is_server() {
+	local c
+	mapfile -d '' -t c 2> /dev/null < "/proc/$1/cmdline" && [ "${c[0]-}" = darlingserver ] && [ "${c[1]-}" -ef "$2" ]
+}
+# cores_rest PREFIX: the phone in this container is up. Its processes that take no part in a frame (daemons, compilers)
+# go back to 0.
 cores_rest() {
 	local d p a
 	[ -n "$(cores_min)" ] && command -v uclampset > /dev/null || return 0
 	for d in /proc/[0-9]*; do
-		[ "$d/exe" -ef "$1" ] || continue
+		is_server "${d#/proc/}" "$1" || continue
 		for p in /proc/[0-9]*; do
 			{ [ "$p/ns/mnt" -ef "$d/ns/mnt" ] && IFS= read -r -d '' a < "$p/cmdline"; } 2> /dev/null || continue
 			cores_frame "$a" || uclampset -a -m 0 -p "${p#/proc/}" > /dev/null 2>&1 || true

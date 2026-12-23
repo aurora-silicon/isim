@@ -37,10 +37,22 @@ class WorkerTests(unittest.TestCase):
         data = self.request + pack("<I", len(accept)) + accept
         self.assertEqual(worker.receive(BytesIO(data), self.root), sha256(data).digest())
         self.assertEqual((self.root / "1.accept").read_bytes(), accept)
-        for bad in (data + b"\x00", self.request + pack("<I", 0), self.request + pack("<I", 257) + bytes(257),
-                    data[:-1]):
+        for bad in (data + b"\x00", self.request + pack("<I", 0), data[:-1],
+                    self.request + pack("<I", worker.ACCEPT_LIMIT + 1) + bytes(worker.ACCEPT_LIMIT + 1)):
             with self.subTest(length=len(bad)), self.assertRaises(ValueError):
                 worker.receive(BytesIO(bad), self.root)
+
+    def test_an_accept_record_past_256_bytes_is_read_whole(self):
+        # A driver of December 2026 named more forms than 256 bytes hold: refused, or left out by the runtime.
+        accept = b"ISR1 ISR2 01 RC" + b" MP512" * 60 + b" CSP"
+        self.assertGreater(len(accept), 256)
+        data = self.request + pack("<I", len(accept)) + accept
+        self.assertEqual(worker.receive(BytesIO(data), self.root), sha256(data).digest())
+        self.assertEqual((self.root / "1.accept").read_bytes(), accept)
+        self.assertIn("CSP", dynamic.accepted(self.root / "1.accept")[0])
+        for length in (worker.ACCEPT_LIMIT + 1, 1 << 31):
+            with self.assertRaisesRegex(ValueError, f"accept record has {length} bytes, and this worker takes 1024"):
+                worker.receive(BytesIO(self.request + pack("<I", length) + bytes(2000)), self.root)
 
     def test_dynamic_library_record_follows_the_accept_record(self):
         accept, libraries = b"ISR1 ISR2 01 RC", b"MTLB libraries"
@@ -69,6 +81,16 @@ class WorkerTests(unittest.TestCase):
         (self.root / "1.accept").write_bytes(b"ISR1 ISR2 01 10")
         dynamic.check_accepted(isr2, dynamic.accepted(self.root / "1.accept"))
         dynamic.check_linkage(b"\x01", legacy)
+        # Z behind a varying: only for a driver that names CO. In its usual place, first or behind 1/W, for every one.
+        usual = [bytes([2, 0, 6, 4, 1, 0, 3, 0xF0, 0, 0xF1, 0, 0, 1]), bytes([2, 0, 5, 2, 1, 0, 2, 0xF1, 0, 0, 4])]
+        behind = [bytes([2, 0, 6, 4, 1, 0, 3, 0xF0, 0, 0, 1, 0xF1, 0]), bytes([2, 0, 5, 2, 1, 0, 2, 0, 4, 0xF1, 0])]
+        for blob in usual + behind:
+            dynamic.check_linkage(blob, (frozenset({"L2", "CO"}), frozenset()))
+        for blob in usual:
+            dynamic.check_linkage(blob, (frozenset({"L2"}), frozenset()))
+        for blob in behind:
+            with self.assertRaisesRegex(ValueError, r"no depth coefficient behind other bindings \(CO\)"):
+                dynamic.check_linkage(blob, (frozenset({"L2"}), frozenset()))
         with self.assertRaisesRegex(ValueError, "driver accepts linkage 1, worker emits linkage 2"):
             dynamic.check_linkage(b"\x02", dynamic.accepted(self.root / "1.accept"))
         (self.root / "1.accept").write_bytes(b"ISR1 ISR2 01 10 L2")
@@ -412,7 +434,7 @@ class WorkerTests(unittest.TestCase):
             dynamic.check_colourless(dynamic.accepted(accept))
 
     def test_fragment_writes(self):
-        from recipes import DEPTH_ANY, DEPTH_UNCHANGED, fragment_writes
+        from recipes import DEPTH_ANY, DEPTH_UNCHANGED, fragment_writes, unnamed_stores
         from test_bindings import flatbuffer
         info = lambda *flags: {"bindings": {"pointers": [{"slot": i, "flags": f} for i, f in enumerate(flags)]}}
         mode = lambda m: bytes(flatbuffer({2: {4: m}}))
@@ -422,6 +444,10 @@ class WorkerTests(unittest.TestCase):
         # field) after the stores, UNCHANGED before them.
         self.assertEqual(fragment_writes(info(0, 1), mode(DEPTH_ANY), False), W)
         self.assertEqual(fragment_writes(info(0, 1), mode(DEPTH_ANY), True), W)
+        # A store only the code shows (relocate.device_stores) counts as one through a writable pointer.
+        self.assertEqual(fragment_writes(dict(info(0, 0), stores=True), mode(DEPTH_ANY), False), W)
+        self.assertEqual(fragment_writes(dict(info(), stores=True), mode(DEPTH_UNCHANGED), False), W | E)
+        self.assertEqual(fragment_writes(dict(info(0, 0), stores=False), mode(DEPTH_ANY), False), 0)
         self.assertEqual(fragment_writes(info(1), bytes(flatbuffer({2: {0: 1}})), True), W)
         self.assertEqual(fragment_writes(info(0, 1), mode(DEPTH_UNCHANGED), False), W | E)
         # Conservative depth, and early tests over a depth write, the driver
@@ -429,6 +455,16 @@ class WorkerTests(unittest.TestCase):
         for m, depth in ((1, False), (2, False), (DEPTH_UNCHANGED, True)):
             with self.subTest(mode=m, depth=depth), self.assertRaisesRegex(ValueError, f"depth mode {m}"):
                 fragment_writes(info(1), mode(m), depth)
+        # A store no writable pointer shows refuses no fragment: the flags keep the tests it had without them.
+        only = dict(info(0), stores=True)
+        self.assertTrue(unnamed_stores(only))
+        for other in (info(0), info(1), dict(info(0, 1), stores=True)):
+            self.assertFalse(unnamed_stores(other))
+        self.assertEqual(fragment_writes(only, mode(DEPTH_ANY), False), W)
+        for m in (1, 2, DEPTH_UNCHANGED):
+            with self.subTest(mode=m):
+                self.assertEqual(fragment_writes(only, mode(m), True), W)
+                self.assertEqual(fragment_writes(only, mode(m), False), W | E)
         # FW: the draw writes memory. FD: early tests, or a depth or stencil
         # attachment to test against.
         accept = self.root / "fw.accept"
@@ -445,6 +481,102 @@ class WorkerTests(unittest.TestCase):
             dynamic.check_fragment_writes(dynamic.accepted(accept), W, False)
         self.assertEqual(dynamic.pixel(1, 1, 0x2f3, W)[4:], pack("<I", 0x100))
         self.assertEqual(dynamic.pixel(1, 1, 0x2f3, W | E)[4:], pack("<I", 0x300))
+
+    def test_writable_pointers(self):
+        import recipes
+        # Every stage may store to a buffer. Only a fragment has an image table, and none a heap-mode image.
+        for stage in ("vertex", "mesh", "object", "fragment"):
+            recipes.check_writable(stage, {"slot": 2, "flags": 0}, 0)
+            recipes.check_writable(stage, {"slot": 2, "flags": 1}, 0)
+            for entry, writes in (({"slot": 50, "flags": 1}, 0), ({"slot": 48, "flags": 1}, 1), ({"slot": 2, "flags": 2}, 0)):
+                with self.subTest(stage, entry=entry), self.assertRaisesRegex(ValueError, f"unsupported {stage} writable pointer"):
+                    recipes.check_writable(stage, entry, writes)
+        recipes.check_writable("fragment", {"slot": 50, "flags": 1}, 1)
+        with self.assertRaisesRegex(ValueError, "unsupported vertex writable pointer .slot 50 flags 0x1"):
+            recipes.check_writable("vertex", {"slot": 50, "flags": 1}, 1)
+
+    def test_vertex_writes(self):
+        import recipes
+        V, F = dynamic.VERTEX_WRITES_MEMORY, dynamic.WRITES_MEMORY
+        self.assertEqual(V, 1 << 11)
+        stage = lambda *flags, stores=False: {"stores": stores, "bindings": {"pointers": [{"slot": i, "flags": f}
+                                                                                         for i, f in enumerate(flags)]}}
+        # A writable pointer or a store in the code of any function before the rasterizer, not the fragment's own.
+        for first in ("vertex", "mesh", "object"):
+            for stores in (stage(0, 1, stores=first == "mesh"), stage(0, stores=True)):
+                self.assertEqual(recipes.vertex_writes({"stages": {first: stores, "fragment": stage(0)}}), V)
+                self.assertEqual(recipes.vertex_writes({"stages": {first: stage(0), "fragment": stores}}), 0)
+        # Apple marks the pointers of a mesh function that only reads them, so there the look at the function counts.
+        unseen = {"bindings": stage(0, 1)["bindings"]}
+        for mesh, flags in ((stage(1, 1), 0), (stage(1, 1, stores=True), V), (unseen, V)):
+            self.assertEqual(recipes.vertex_writes({"stages": {"mesh": mesh, "fragment": stage(0)}}), flags)
+        self.assertEqual(recipes.vertex_writes({"stages": {"object": stage(0, 1), "mesh": stage(1), "fragment": stage(0)}}), V)
+        # An object function that runs as a kernel has no stage of its own here.
+        for wrote, flags in (True, V), (False, 0):
+            row = {"stages": {"mesh": stage(0), "fragment": stage(0)}, "kernel": {"stores": wrote}}
+            self.assertEqual(recipes.vertex_writes(row), flags)
+        accept = self.root / "vw.accept"
+        accept.write_bytes(b"ISR1 ISR2 01 12 L2 FZ FW FD VW")
+        dynamic.check_vertex_writes(dynamic.accepted(accept))
+        accept.write_bytes(b"ISR1 ISR2 01 12 L2 FZ FW FD")
+        with self.assertRaisesRegex(ValueError, "no vertex, mesh or object memory writes .VW."):
+            dynamic.check_vertex_writes(dynamic.accepted(accept))
+        # Record PIXEL carries the flag without a fragment, and beside the fragment's own.
+        pipeline = {"raster_sample_count": 1}
+        self.assertEqual(recipes.zs_records(pipeline, None, 0, 0, V), [(dynamic.PIXEL, pack("<BBHI", 1, 0, 0, 1 << 11))])
+        self.assertEqual(recipes.zs_records(pipeline, None, 0, 0), [])
+        self.assertEqual(recipes.zs_records(pipeline, {"pixel_writes": []}, 1, 0x2f3, V | F),
+                         [(dynamic.PIXEL, dynamic.pixel(1, 1, 0x2f3, V | F))])
+
+    def test_vertex_writes_without_rasterization(self):
+        import batch
+        import recipes
+
+        def check(*flags, stores=True, stage="vertex", **state):
+            """The check on the pipeline that the worker reads from mtlvk's request (conn.rs, rps_new)."""
+            state = {"depth": 0, "stencil": 0, "raster": 0, **state}
+            path = self.root / "1.txt"
+            path.write_text("colors [] depth {depth} stencil {stencil} samples 1 topo 3 vd 0 layouts 0 attrs 0 a2c 0 a2o 0 "
+                            "raster {raster}\nvert: vs\n".format(**state))
+            path.with_suffix(".state").write_text(f"[{', '.join(['None'] * 8)}]\nNone\n{batch.EMPTY_CONSTANTS}\nNone\n")
+            _, pipeline = batch.descriptor(path)
+            pointers = [{"slot": i, "flags": f} for i, f in enumerate(flags)]
+            recipes.check_unrasterized_writes({"stages": {stage: {"stores": stores, "bindings": {"pointers": pointers}}}}, pipeline)
+
+        DEPTH, STENCIL, BOTH = 252, 253, 260  # Depth32Float, Stencil8, Depth32Float_Stencil8
+        for formats in ({"depth": DEPTH}, {"stencil": STENCIL}, {"depth": BOTH, "stencil": BOTH}):
+            with self.subTest(formats):
+                for flags in ((0, 1), (1,), (1, 0)):
+                    with self.assertRaisesRegex(ValueError, f"unsupported vertex writable pointer .slot {flags.index(1)}. without "
+                                                            "rasterization, beside a depth or stencil attachment"):
+                        check(*flags, **formats)
+                check(0, 1, raster=1, **formats)            # rasterized: Metal draws it, and so does the driver
+                check(0, 0, stores=False, **formats)        # it stores nothing
+                check(0, 0, **formats)                      # it stores through an argument buffer
+        check(0, 1)                                         # no such attachment
+        # A mesh function's writable pointers say nothing, and mtlvk refuses one without rasterization (conn/mesh.rs).
+        check(1, stage="mesh", depth=DEPTH)
+
+    def test_recipe_checks_vertex_writes_without_rasterization(self):
+        # recipe() makes that check itself, before it makes a recipe that would draw.
+        import recipes
+        stage = dict(digest='"' + "0" * 64 + '"', size=2, entry=0, pre_size=0, live="UINT64_C(0x0)",
+                     uniforms=8, textures=0, samplers=0, first=0, gprs=2, pre_gprs=0,
+                     scratch=0, pre_scratch=0, staging=0, pre_staging=0, ptr_base=0, ptr_count=0,
+                     pointers="{0}", load_count=0, loads="{{0}}", constants="{0}", constant_count=0,
+                     compare=0, one_d=0, one_d_array=0)
+        accept = frozenset({"ISR1", "ISR2", "VW"}), frozenset({dynamic.CORE, dynamic.DEPTH, dynamic.PIXEL})
+
+        def recipe(flags, stores=False, **state):
+            row = {"stages": {"vertex": {"stores": stores, "bindings": {"pointers": [{"slot": 1, "flags": flags}]}}}}
+            return recipes.recipe("g15s", accept, row, {"color_attachments": [], "raster_sample_count": 1, **state},
+                                  [stage], [], recipes.Pixels([], 0, 0, 0, 0), [], tiles=True)
+
+        depth, off = {"depth_attachment_pixel_format": "Depth32Float"}, {"rasterization_enabled": False}
+        with self.assertRaisesRegex(ValueError, "unsupported vertex writable pointer .slot 1. without rasterization"):
+            recipe(1, **depth, **off)
+        for made in (recipe(1, **off), recipe(1, **depth), recipe(0, True, **depth, **off)):
+            self.assertEqual(made[:4], b"ISR2")
 
     def test_owned_fragment(self):
         import recipes
@@ -473,14 +605,23 @@ class WorkerTests(unittest.TestCase):
             ([stage, stage], 1, 0x2f2, [depth, (dynamic.PIXEL, pack("<BBHI", 4, 1, 0x2f2, flags))]),
             ([stage], 1, 0, [depth, owned]),
             ([stage, stage], 0, 0, [depth, (dynamic.PIXEL, pack("<BBHI", 4, 0, 0, flags))]),
-            # The driver tests an owned fragment late: no early tests.
-            ([stage, stage], 1, 0, [depth, (dynamic.PIXEL, pack("<BBHI", 4, 1, 0,
-                                                                flags | dynamic.WRITES_MEMORY | dynamic.EARLY_TESTS))]),
         ]
         self.assertEqual(owned[1][4:], pack("<I", 0x424))
-        with self.assertRaisesRegex(ValueError, "early tests"):
-            recipes.zs_records(d32s8, {"pixel_writes": ["coverage"]}, 1, 0,
-                               dynamic.WRITES_MEMORY | dynamic.EARLY_TESTS)
+        # Stores behind early tests, for a driver that takes them with the flag.
+        early = dynamic.WRITES_MEMORY | dynamic.EARLY_TESTS
+        records = recipes.zs_records(d32s8, {"pixel_writes": ["coverage", "per_sample"]}, 1, 0, early)
+        self.assertEqual(records, [depth, (dynamic.PIXEL, pack("<BBHI", 4, 1, 0, flags | early))])
+        dynamic.encode([stage, stage], [dynamic.FORMATS[2]], [15], 4, 0, 1, 0, 0, records)
+        named, unnamed = ({"stores": True, "bindings": {"pointers": [{"slot": 0, "flags": f}]}} for f in (1, 0))
+        new, old = ((frozenset(forms), frozenset()) for forms in (("PO", "OE"), ("PO",)))
+        for fs in (named, unnamed):
+            self.assertEqual(recipes.owned_writes(early, 0, fs, new), early)
+            for accept in (new, old):
+                self.assertEqual(recipes.owned_writes(early, 0x2f3, fs, accept), early)
+                self.assertEqual(recipes.owned_writes(dynamic.WRITES_MEMORY, 0, fs, accept), dynamic.WRITES_MEMORY)
+        self.assertEqual(recipes.owned_writes(early, 0, unnamed, old), 0)
+        with self.assertRaisesRegex(ValueError, "OE"):
+            recipes.owned_writes(early, 0, named, old)
         for specs, classes, release, records in bad:
             with self.subTest(classes=classes, release=release), self.assertRaises(ValueError):
                 masks = [15] if classes else [0]
@@ -595,6 +736,47 @@ class WorkerTests(unittest.TestCase):
                     dynamic.check_load_data([fs, large], dynamic.accepted(accept))
                 with self.assertRaisesRegex(ValueError, r"worker emits 140 \(LD\)"):
                     dynamic.check_load_data([stage([literal(8, big[:140])], 1)], dynamic.accepted(accept))
+
+    def accept(self, *words):
+        path = self.root / "1.accept"
+        path.write_bytes(b" ".join((b"ISR1 ISR2 01 39 L2 FZ RC PO", *words)))
+        return dynamic.accepted(path)
+
+    def test_kept_classes_need_their_word(self):
+        old = self.accept()
+        for release in (0, 0x2ff, 0x2f0, 0x2f2, 0x2c3, 0x203):
+            dynamic.check_kept_classes(old, release)
+        for release in (0x2cc, 0x2c0, 0x200):
+            with self.subTest(release=hex(release)), self.assertRaisesRegex(ValueError, r"\(PC1\)"):
+                dynamic.check_kept_classes(old, release)
+            dynamic.check_kept_classes(self.accept(b"PC1"), release)
+
+    @staticmethod
+    def functions_record(bindings, live_high=0):
+        return dynamic.FUNCTIONS, b"\1\1" + bytes(2) + pack("<QB", live_high, len(bindings)) + bytes(bindings) + bytes(8)
+
+    def test_depth_ranges_beside_functions_need_their_word(self):
+        old, record = self.accept(), self.functions_record
+        # 244 counts only as a pointer code, not as any other byte of the record.
+        dynamic.check_table_inputs(old, [record([1, 255], dynamic.DEPTH_RANGE), (dynamic.PIXEL, bytes([244] * 20))])
+        with self.assertRaisesRegex(ValueError, r"\(FTZ\)"):
+            dynamic.check_table_inputs(old, [record([1, dynamic.DEPTH_RANGE])])
+        dynamic.check_table_inputs(self.accept(b"FTZ"), [record([1, dynamic.DEPTH_RANGE])])
+
+    def test_constant_spills_need_their_word(self):
+        old, record = self.accept(), self.functions_record
+        # Frames of inputs alone: none, four halves, four and four from half 64 on in either record.
+        spec = lambda frame, live=0, **more: dict(live=f"UINT64_C({live:#x})", pre_scratch=frame, **more)
+        high = [0xf] + [0] * 6
+        dynamic.check_constant_spills(old, [spec(0), spec(32, 0xf), spec(32, 0xf, live_high=high)])
+        linked = spec(48, 0xffff, record_pointers=True)
+        dynamic.check_constant_spills(old, [spec(0), dict(linked, pre_scratch=64)], [record([1], 0xff)])
+        for specs, records in (([spec(48, 0xf)], []), ([spec(0), spec(48, 0xf, live_high=high)], []),
+                               ([spec(0), dict(linked, pre_scratch=64)], []),
+                               ([spec(64, 0xffff), dict(linked, pre_scratch=48)], [record([1], 0xff)])):
+            with self.subTest(specs=specs), self.assertRaisesRegex(ValueError, r"\(CSP\)"):
+                dynamic.check_constant_spills(old, specs, records)
+            dynamic.check_constant_spills(self.accept(b"CSP"), specs, records)
 
     def test_preamble_record(self):
         stage = dict(digest='"' + "0" * 64 + '"', size=4, entry=2, pre_size=2, live="UINT64_C(0x0)",

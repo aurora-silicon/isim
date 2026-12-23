@@ -9,6 +9,8 @@
 // heap's). The device's total is the live buffers, textures and heaps, each piece of memory once: nothing for a
 // texture view, a texture over a buffer, or a resource of a heap.
 //
+// The same objects' purgeable state (setPurgeableState:) is answered here too, see below.
+//
 // User apps only (simshim_userapp.h): Apple's own client processes keep the client's answers.
 #include "simshim_real.h"
 #include "simshim_userapp.h"
@@ -119,6 +121,42 @@ static unsigned long device_allocated(id self, SEL s)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+// setPurgeableState: answers the state from before the call, and an app draws a texture's contents again when that is
+// Empty. The client answers Empty for every texture, always: an app that asks for its cached texture back is told that
+// it is lost, every time. Here the state is kept, by the rule an M3 Max follows (metal2vulkan's recordings
+// heap-purgeable-states and resource-purgeable-states, all nine pairs of states):
+// - an object starts NonVolatile, and KeepCurrent only asks;
+// - Volatile leaves an Empty object Empty (its contents are gone already), every other state is taken as given;
+// - a heap's resource is NonVolatile whatever is asked (only the whole heap can be purged), and so is a small buffer of
+//   the device's. 4096 bytes is the one length measured: where the device begins to purge buffers is not known.
+// A view and its texture, or a texture over a buffer and that buffer, are one piece of memory and have one state.
+// Nothing is ever purged, which Metal allows: Volatile says that the system may, and after Empty the contents are
+// undefined.
+enum { KEEP_CURRENT = 1, NON_VOLATILE = 2, VOLATILE = 3, EMPTY = 4, SMALL_BUFFER = 4096 };
+static ptrdiff_t resource_state, heap_state;  // where the client's own state is in the object
+
+static unsigned long purgeable_next(unsigned long* state, unsigned long to)
+{
+	unsigned long was = __atomic_load_n(state, __ATOMIC_ACQUIRE), next;
+	do next = to == KEEP_CURRENT || (to == VOLATILE && was == EMPTY) ? was : to;
+	while (!__atomic_compare_exchange_n(state, &was, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+	return was;
+}
+static unsigned long heap_purgeable(id self, SEL s, unsigned long to)
+{
+	(void) s;
+	return purgeable_next((unsigned long*) ((char*) self + heap_state), to);
+}
+static unsigned long resource_purgeable(id self, SEL s, unsigned long to)
+{
+	(void) s;
+	id o = self, up;
+	while (kind_of(o, c_texture) && ((up = MSG(id, id, SEL)(o, s_parent)) || (up = MSG(id, id, SEL)(o, s_buffer)))) o = up;
+	if (MSG(id, id, SEL)(o, s_heap) || (kind_of(o, c_buffer) && ul(o, s_length) <= SMALL_BUFFER)) return NON_VOLATILE;
+	return purgeable_next((unsigned long*) ((char*) o + resource_state), to);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 // Installation (when MTLSimDriver is loaded)
 
 typedef id (*resource_init_fn)(id, SEL, uint32_t, unsigned long, id, id);
@@ -204,6 +242,18 @@ static void sz_added(const struct mach_header* mh, intptr_t slide)
 	put(tex, "allocatedSize", (IMP) texture_allocated, "Q16@0:8");
 	put(heap, "allocatedSize", (IMP) heap_allocated, "Q16@0:8");
 	put(dev, "currentAllocatedSize", (IMP) device_allocated, "Q16@0:8");
+
+	Ivar rs = class_getInstanceVariable(res, "_purgeableState"), hs = class_getInstanceVariable(heap, "_purgeableState");
+	const char *set = "setPurgeableState:", *types = "Q24@0:8Q16";
+	if (!rs || !hs || strcmp(ivar_getTypeEncoding(rs), "Q") || strcmp(ivar_getTypeEncoding(hs), "Q") || !own(res, set, types) ||
+	    !own(tex, set, types) || !own(heap, set, types)) {
+		fprintf(stderr, "simshim: purgeable states: this runtime's client is not the one known: a texture's stays Empty\n");
+		return;
+	}
+	resource_state = ivar_getOffset(rs), heap_state = ivar_getOffset(hs);
+	put(res, "setPurgeableState:", (IMP) resource_purgeable, types);
+	put(tex, "setPurgeableState:", (IMP) resource_purgeable, types);
+	put(heap, "setPurgeableState:", (IMP) heap_purgeable, types);
 }
 
 __attribute__((constructor)) static void shim_sizes_setup(void)

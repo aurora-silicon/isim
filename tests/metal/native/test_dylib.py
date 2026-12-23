@@ -182,6 +182,70 @@ class RenderStageTests(unittest.TestCase):
                     self.assertRaisesRegex(ValueError, "exactly the imported"):
                 batch.render_module(bytes(lib), {b"_f"})
 
+    @staticmethod
+    def stage_library(name, stage, linked):
+        data = bytearray(mtlb([(name, stage, MODULE + name.encode())]) + (b"NAME\x05\0libd\0DYNL" if linked else b""))
+        pack_into("<Q", data, 16, len(data))
+        return bytes(data)
+
+    def test_both_stages_name_the_libraries(self):
+        # Apple's compiler takes the same libraries for both stages: one that calls nothing is linked against them too.
+        stages = dict(vertex=dict(function="vs"), fragment=dict(function="fs"))
+        for calling, plain in ((("vertex",), "fragment"), (("fragment",), "vertex"), (("vertex", "fragment"), None), ((), None)):
+            with self.subTest(calling=calling), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                for i, (stage, info) in enumerate(stages.items()):
+                    data = self.stage_library(info["function"], i, stage in calling)
+                    self.assertEqual(batch.names_libraries(data), stage in calling)
+                    (out / f"{stage}.metallib").write_bytes(data)
+                before = {f.name: f.read_bytes() for f in out.iterdir()}
+                (out / "7-dylib.metallibs").write_bytes(pack("<I", 88) + metallib() + pack("<I", 96) + metallib(96))
+                tool = Mock()
+                with patch.object(batch, "tool", tool):
+                    batch.name_libraries(out / "7.txt", out, stages)
+                if plain is None:
+                    tool.assert_not_called()
+                    self.assertEqual({k: (out / k).read_bytes() for k in before}, before)
+                    continue
+                tool.assert_called_once_with(out, "metal", f"{plain}.air", "dylib0.metallib", "dylib1.metallib",
+                                             "-o", f"{plain}.metallib")
+                self.assertEqual((out / f"{plain}.air").read_bytes(), MODULE + stages[plain]["function"].encode())
+                self.assertEqual((out / "dylib1.metallib").read_bytes(), metallib(96))
+                # The tool writes the library anew; the calling stage's stays.
+                self.assertFalse((out / f"{plain}.metallib").exists())
+                self.assertEqual((out / f"{calling[0]}.metallib").read_bytes(), before[f"{calling[0]}.metallib"])
+
+    def test_a_stage_without_calls_is_linked_alone(self):
+        stages = dict(vertex=dict(function="vs"), fragment=dict(function="fs"))
+        lib = library({b"_f": (0, 8), b"_g": (8, 16)}, bytes(16))
+        module = bytearray(mtlb([("f", 3, MODULE + b"dynamic")]))
+        module[10] = 2
+        def run(calls):
+            with tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp)
+                (out / "pipeline.metallib").write_bytes(self.stage_library("vs", 0, True))
+                (out / "fragment.metallib").write_bytes(self.stage_library("fs", 1, True))
+                (out / "dylib0.metallib").write_bytes(bytes(module))
+                (out / "pipeline.gpubin").write_bytes(b"result")
+                tool, reach = Mock(), Mock()
+                with patch.object(batch, "tool", tool), patch.object(dylib, "reach", reach), \
+                        patch.object(dylib, "imports", side_effect=lambda data, chip, stage, sole_library: calls[stage]), \
+                        patch.object(dylib, "check_inlined") as inlined, \
+                        patch.object(batch, "defined_symbols", return_value={"f"}):
+                    batch.inline_render(out, "g15s", stages, lib, b"", ["agx"], MESA)
+                self.assertEqual(inlined.call_count, 2)
+                self.assertEqual((out / "vertex.air").read_bytes(), MODULE + b"vs")
+                self.assertEqual((out / "fragment.air").read_bytes(), MODULE + b"fs")
+                return [c.args[1:] for c in tool.call_args_list], [c.args[2] for c in reach.call_args_list]
+        alone, both = ("metallib", "vertex.air", "-o", "pipeline.metallib"), ("metallib", "vertex.air", "dynamic.air", "-o", "pipeline.metallib")
+        fragment = ("metallib", "fragment.air", "dynamic.air", "-o", "fragment.metallib")
+        self.assertEqual(run(dict(vertex=[], fragment=[(0, b"_f")])), ([alone, fragment, ("agx",)], [{b"_f"}]))
+        self.assertEqual(run(dict(vertex=[(4, b"_f")], fragment=[(0, b"_f")])), ([both, fragment, ("agx",)], [{b"_f"}] * 2))
+        with self.assertRaisesRegex(ValueError, "unresolved dynamic render imports in vertex"):
+            run(dict(vertex=[(0, b"_h")], fragment=[(0, b"_f")]))
+        with self.assertRaisesRegex(ValueError, "library or imports"):  # neither calls: no module to link
+            run(dict(vertex=[], fragment=[]))
+
     @patch("extract.section", return_value=(b"obj",))
     def test_install_name(self, section):
         for loads in ([], [b"other"], [b"lib", b"other"], [b"lib", b"lib"]):

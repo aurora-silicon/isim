@@ -1,5 +1,5 @@
 // SDK coverage, round 30 wave 2 (P28): public API of the SDK still not referenced by any check after P27
-// (~/scratch/r30/apisurf.py), area: Intents. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
+// (apisurf.py), area: Intents. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
 // AppIntents: most of what is left is protocols an app adopts (system intents, entity kinds, queries), result builders
 // (parameter summaries, predictions, query properties, resolvers, shortcut options) and their result types: the checks
 // adopt the protocols the way an app does (no macros: the Linux toolchain has no AppIntents macro plugin), build with the

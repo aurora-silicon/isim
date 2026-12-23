@@ -44,9 +44,9 @@ It then freezes, reclaims and thaws a test slice running `sleep`, and stops it a
 | host | systemd | freeze | thaw | memory.reclaim | swap |
 |---|---|---|---|---|---|
 | x86_64 mini PC | 262 | 5-7 ms | 5-6 ms | yes (200 MB anon test: 0.36 s, all of it to swap) | swapfile + zram |
-| Neo (J700, 7.3.0-neo-stack+) | 259 | 10 ms | 4 ms | yes | zram 7.3 GB |
+| MacBook Neo (kernel 7.3.0) | 259 | 10 ms | 4 ms | yes | zram 7.3 GB |
 
-Measured on a booted GPU device on Neo (J700, A18 Pro, `ISIM_METAL=all`, `ISIM_SCOPE=1`, 2026-12-15):
+Measured on a booted GPU device on a MacBook Neo (A18 Pro, `ISIM_METAL=all`, `ISIM_SCOPE=1`, 2026-12-15):
 
 - **Freeze (no reclaim):** 5–11 ms; slice `memory.current` holds steady at ~1871 MB (anon 565 MB, file 1099 MB, shmem 659 MB).
 - **Freeze + full `memory.reclaim`:** reclaim takes 0.48 s; slice `memory.current` drops from 1868 MB to **902 MB** (anon 563 → 59 MB, file 1099 → 642 MB, 520 MB swapped to zram; settles around 836–841 MB resident / 702–709 MB in zram across repeated cycles).
@@ -68,7 +68,7 @@ Suspend is the default lifecycle of the `isim` command, so a device boots once a
   `isim launch` started on this device, kept in `<device>/.isim-recent-apps`; `--apps ""` for none) in the background
   (FrontBoard `ActivateSuspended`, as `isim launch BUNDLEID --keep` brings them up later without a cold start) and
   parks it once it is quiet. After Home a device still works for 20-60 s (widget and poster extensions, icon caches:
-  1.35-1.64 cores and 14-15k wakeups/s on Neo), and a device parked in the middle of that finishes it after the
+  1.35-1.64 cores and 14-15k wakeups/s on a MacBook Neo), and a device parked in the middle of that finishes it after the
   thaw, under the first swipe. So prewarm waits at least `ISIM_PREWARM_SETTLE` s (default 5), then until the
   slice's `cpu.stat` shows under `ISIM_PREWARM_QUIET` % of one core (default 10) over 3 s, at most
   `ISIM_PREWARM_SETTLE_MAX` s (default 180), and logs "prewarm: quiet after N s". `--at-login` writes and enables
@@ -110,15 +110,15 @@ restore start a fresh mtlvk and have metalhostd re-create every live Metal objec
    and CRIU can only give the same pids back inside a pid namespace it owns. Today the holder is `unshare -r -m`; it
    would become `unshare -r -m -p --fork`.
 2. **CRIU that runs rootless.** `criu --unprivileged` needs `CAP_CHECKPOINT_RESTORE` and `CAP_SYS_PTRACE` as file
-   capabilities on the criu binary. That is a root install, so it is the owner's decision. The lean kits record
-   `criu check --unprivileged` per Mac (Neo has /usr/bin/criu).
+   capabilities on the criu binary. That is a root install, so it is the owner's decision.
+   `criu check --unprivileged` says what a Mac allows.
 3. **Quiesce, then dump.** The park freeze is CRIU's `--freeze-cgroup` on the device slice. Before it, every
    metalhostd queue must be drained (below).
 4. **External endpoints, reconnected at restore:** the metalhostd ↔ mtlvk socket (`--ext-unix-sk`), simfb's
    dma-buf socket and the viewer, and the tmpfs ring in `/run/user` (recreated). The simhid listening socket,
    darlingserver's socket, memfds (IOSurfaces from darlingserver's `iosurface.cpp`, Darling memory entries),
    eventfds, timerfds and inotify are all things CRIU restores.
-5. **Size and time.** The image is the slice's anonymous and shmem pages, about 1.2 GB on Neo at Home (565 MB
+5. **Size and time.** The image is the slice's anonymous and shmem pages, about 1.2 GB on a MacBook Neo at Home (565 MB
    anon, 659 MB shmem). Reading that from NVMe takes about 0.3–1 s; lazy pages through userfaultfd make it less.
 
 **mtlvk / metalhostd side (render and thin owners): a Metal-object replay.** Today metalhostd exits when the mtlvk
@@ -142,7 +142,7 @@ connection drops (`vkmtl.m`, "connection to mtlvk lost"), and its clients fall b
    compile from the warm cache: `ISIM_MTLVK_CACHE`, which goldens carry, and the native AGX AOT cache.
 
 Estimate: CRIU restore 0.3–1 s, plus a mtlvk start (Vulkan device 0.2–0.5 s), plus the replay (pipelines from the
-cache) is about 1–2 s, against 19–66 s for a strict-native cold boot on Neo. That is still slower than a thaw
+cache) is about 1–2 s, against 19–66 s for a strict-native cold boot on a MacBook Neo. That is still slower than a thaw
 (tens of ms), so park stays the default, and this would only cover the first boot after a host reboot that
 `prewarm --at-login` has not reached yet.
 

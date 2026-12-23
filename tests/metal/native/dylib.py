@@ -33,7 +33,7 @@ from pathlib import Path
 from struct import unpack_from
 
 from bindings import Table
-from extract import CHIPS
+from extract import CHIPS, isa_of
 
 MAGIC, GPU = 0xFEEDFACF, 0x1000013
 OBJECT, DYLIB = 1, 14
@@ -219,7 +219,7 @@ def resolve_sampler_heap(image, sites, words, chip, mesa, start):
     if mesa is None:
         raise ValueError("sampler heap index past 0 needs the ISA tables (--mesa)")
     from relocate import instructions, isa
-    decoder, buckets = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(mesa, isa_of(chip))
     before = {start + pc: (form, name, size, fields)
               for pc, form, name, size, fields in instructions(image[start:], decoder, buckets)}
     body = bytearray(image)
@@ -325,7 +325,7 @@ def bundle(data):
 def reach(chip, lib, entries, mesa):
     """The functions `entries` can reach, checked; returns their names."""
     from relocate import branches, isa
-    decoder, buckets = isa(Path(mesa), "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(Path(mesa), isa_of(chip))
     starts = {at: name for name, (at, _) in lib["functions"].items()}
     seen, todo = set(), list(entries)
     while todo:
@@ -361,7 +361,7 @@ def check_inlined(data, chip, stage, mesa):
                                           for _, kind, _, _ in symbols):
         raise ValueError(f"unresolved symbol or relocation in relinked {stage}")
     code = _text(sections)[2]
-    decoder, walker = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, walker = isa(mesa, isa_of(chip))
     for _, _, name, _, _ in instructions(code, decoder, walker):
         if name in CONTEXT or name == "bl":
             raise ValueError(f"relinked {stage} still uses {name}")
@@ -376,7 +376,7 @@ def prologue(chip, image, program, entry, flag, end, mesa):
     first branch after it, a forward `bn`, and that branch's target.
     """
     from relocate import BRANCHES, instructions, isa
-    decoder, buckets = isa(Path(mesa), "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(Path(mesa), isa_of(chip))
     ops = [(program + pc, name, fields)
            for pc, _, name, _, fields in instructions(image[program:end], decoder, buckets)]
     check = [fields for pc, name, fields in ops if pc == entry and name == "icmp"]
@@ -404,7 +404,7 @@ def link(chip, text, program, calls, libraries, mesa):
     if mesa is None:
         raise ValueError("dylib calls need the instruction tables")
     from relocate import isa, retarget
-    decoder, buckets = isa(Path(mesa), "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(Path(mesa), isa_of(chip))
     exported = {}
     for i, lib in enumerate(libraries):
         for name in lib["functions"]:

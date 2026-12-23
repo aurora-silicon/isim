@@ -19,7 +19,7 @@ from air_run import CONSTANT, DEVICE, IMAGEBLOCK, THREADGROUP, Memory, Module, T
 import tile
 import tile_air
 import tiles
-from tile_air import EDGES, MATCHES, NO_SLOT, READS, RESTORES
+from tile_air import EDGES, LAYERED, MATCHES, NO_SLOT, READS, RESTORES
 
 TEXT = Path(__file__).resolve().with_name("airtext")
 needs_text = unittest.skipUnless((TEXT / "plain.ll").is_file(), "no airtext/*.ll: run airtext/make_airtext.py")
@@ -71,26 +71,30 @@ def keep(name, kind, v, nearest=False):
 
 class Pass:
     """A render pass's tile memory: the colours and the explicit struct (kinds[None], its AIR type or its bytes) of
-    whole tiles. Past the edge of the pass they hold `clear` ({colour: its four channels}) or zero, whatever is
-    stored there."""
+    whole tiles, `side` pixels wide and high or (width, height), with `samples` a pixel. Past the edge of the pass they
+    hold `clear` ({colour: its four channels}) or zero, whatever is stored there."""
 
-    def __init__(self, width, height, side, kinds, value=None, formats=None, clear=None):
-        self.clear = clear or {}
-        self.width, self.height, self.side, self.kinds, self.formats = width, height, side, kinds, formats or {}
-        self.tiles = -(-width // side), -(-height // side)
-        self.memory = {(rt, tx, ty): Memory(bytes(side * side * self.size(rt)), IMAGEBLOCK, f"colour {rt}")
+    def __init__(self, width, height, side, kinds, value=None, formats=None, clear=None, samples=1):
+        self.clear, self.samples = clear or {}, samples
+        self.width, self.height, self.kinds, self.formats = width, height, kinds, formats or {}
+        self.tile = side if isinstance(side, tuple) else (side, side)
+        self.tiles = -(-width // self.tile[0]), -(-height // self.tile[1])
+        self.memory = {(rt, tx, ty): Memory(bytes(self.tile[0] * self.tile[1] * samples * self.size(rt)), IMAGEBLOCK,
+                                            f"colour {rt}")
                        for rt, kind in kinds.items() for tx in range(self.tiles[0]) for ty in range(self.tiles[1])}
         for y in range(height):
-            for x in range(width):
+            for x in range(width * samples):
+                x, s_ = divmod(x, samples)
                 for rt, kind in kinds.items():
                     if rt is None and isinstance(kind, int):
                         memory, at = self.place(rt, x, y)
                         memory.data[at:at + kind] = value(rt, x, y, kind)
                         continue
                     n, s = air_run.lanes(kind)
-                    v = [value(rt, x, y, i) for i in range(n or 1)]
+                    # Every sample has its own colour: that of a pixel further on.
+                    v = [value(rt, x + 5 * s_, y + 3 * s_, i) for i in range(n or 1)]
                     v = tuple(air_run.fit(s, i) for i in v)
-                    self.set(rt, x, y, self.kept(rt, v if n else v[0]))
+                    self.set(rt, x, y, self.kept(rt, v if n else v[0]), s_)
 
         self.past_the_edge()
 
@@ -98,7 +102,7 @@ class Pass:
         return x >= self.width or y >= self.height
 
     def past_the_edge(self):
-        for x, y in grid((self.tiles[0] * self.side, self.tiles[1] * self.side)):
+        for x, y in grid((self.tiles[0] * self.tile[0], self.tiles[1] * self.tile[1])):
             for rt, kind in self.kinds.items():
                 if self.outside(x, y):
                     memory, at = self.place(rt, x, y)
@@ -109,7 +113,7 @@ class Pass:
                         v = keep(self.formats[rt], f"<4 x {'float' if s in ('half', 'float') else s}>", v, nearest=True)
                         v = tuple(air_run.fit(s, c) for c in v[:n or 1])
                         data = encode(kind, v if n else v[0])
-                    memory.data[at:at + len(data)] = data
+                    memory.data[at:at + len(data) * self.samples] = data * self.samples
 
     def kept(self, rt, v):
         return keep(self.formats[rt], self.kinds[rt], v) if rt in self.formats else v
@@ -118,12 +122,12 @@ class Pass:
         kind = self.kinds[rt]
         return kind if isinstance(kind, int) else air_run.size_of(kind)
 
-    def place(self, rt, x, y):
-        s = self.side
-        return self.memory[rt, x // s, y // s], (y % s * s + x % s) * self.size(rt)
+    def place(self, rt, x, y, sample=0):
+        w, h = self.tile
+        return self.memory[rt, x // w, y // h], ((y % h * w + x % w) * self.samples + sample) * self.size(rt)
 
-    def set(self, rt, x, y, v):
-        memory, at = self.place(rt, x, y)
+    def set(self, rt, x, y, v, sample=0):
+        memory, at = self.place(rt, x, y, sample)
         data = encode(self.kinds[rt], v)
         memory.data[at:at + len(data)] = data
 
@@ -133,15 +137,15 @@ class Pass:
             for y in range(self.height):
                 for x in range(self.width):
                     memory, at = self.place(rt, x, y)
-                    out[rt, x, y] = bytes(memory.data[at:at + self.size(rt)])
+                    out[rt, x, y] = bytes(memory.data[at:at + self.size(rt) * self.samples])
         return out
 
     def special(self, tx, ty):
         """The imageblock functions of a thread of tile (tx, ty)."""
-        def at(rt, coord):
-            if not all(0 <= c < self.side for c in coord):
-                raise AssertionError(f"imageblock access at {coord}")
-            return self.memory[rt, tx, ty], (coord[1] * self.side + coord[0]) * self.size(rt)
+        def at(rt, coord, sample=0):
+            if not all(0 <= c < size for c, size in zip(coord, self.tile)) or not 0 <= sample < self.samples:
+                raise AssertionError(f"imageblock access at {coord}, sample {sample}")
+            return self.memory[rt, tx, ty], ((coord[1] * self.tile[0] + coord[0]) * self.samples + sample) * self.size(rt)
 
         def part(kind, rt, coord):
             # A private attachment of the struct's, behind the one colour (helpers only).
@@ -151,28 +155,36 @@ class Pass:
             assert width == tiles.block_slots(self.size(None))[rt - 1], (kind, rt)
             return memory, start + offset
 
-        def load(thread, kind, rt, coord, *_):
+        def load(thread, kind, rt, coord, rate, index):
+            # At the pixel's rate, 0, sample 0.
+            assert rate in (0, 2) and (rate or not index), (rate, index)
             if None in self.kinds and rt:
                 return decode(kind, thread.load(part(kind, rt, coord), air_run.size_of(kind)))
             assert kind == self.kinds[rt], (kind, self.kinds[rt])
-            return decode(kind, thread.load(at(rt, coord), air_run.size_of(kind)))
+            return decode(kind, thread.load(at(rt, coord, index), air_run.size_of(kind)))
 
         def store(thread, kinds, v, rt, coord, *__):
             if None in self.kinds and rt:
                 kind = {1: "i32"}.get(1 if isinstance(v, int) else 0) or f"<{len(v)} x i32>"
                 return thread.store(part(kind, rt, coord), encode(kind, v))
-            if not self.outside(tx * self.side + coord[0], ty * self.side + coord[1]):
+            if not self.outside(tx * self.tile[0] + coord[0], ty * self.tile[1] + coord[1]):
                 thread.store(at(rt, coord), encode(self.kinds[rt], self.kept(rt, v)))
 
+        def store_mask(thread, kinds, v, rt, coord, mask):
+            for s in range(self.samples):
+                if mask >> s & 1 and not self.outside(tx * self.tile[0] + coord[0], ty * self.tile[1] + coord[1]):
+                    thread.store(at(rt, coord, s), encode(self.kinds[rt], self.kept(rt, v)))
+
         def data(thread, _, coord, *__):
-            if self.outside(tx * self.side + coord[0], ty * self.side + coord[1]):
+            if self.outside(tx * self.tile[0] + coord[0], ty * self.tile[1] + coord[1]):
                 return Memory(bytes(self.size(None)), IMAGEBLOCK, "past the edge", drops=True), 0
             return at(None, coord)
         return {"air.load.implicit_imageblock": load, "air.store.implicit_imageblock": store, "air.imageblock_data": data,
-                "air.get_imageblock_width": lambda *_: self.side, "air.get_imageblock_height": lambda *_: self.side}
+                "air.store.implicit_imageblock.mask": store_mask, "air.get_imageblock_samples": lambda *_: self.samples,
+                "air.get_imageblock_width": lambda *_: self.tile[0], "air.get_imageblock_height": lambda *_: self.tile[1]}
 
 
-def values(module, slots, lid, tile, tiles, group, side):
+def values(module, slots, lid, tile, tiles, group, side, layer=0):
     """A thread's arguments. `slots`: (address space, slot) -> Memory."""
     out = []
     for kind, (name, slot, space) in zip(module.main.kinds, module.arguments):
@@ -185,12 +197,13 @@ def values(module, slots, lid, tile, tiles, group, side):
             out.append(shape(kind, *{
                 "thread_position_in_threadgroup": lambda: lid,
                 "thread_index_in_threadgroup": lambda: (lid[1] * group[0] + lid[0],),
-                "threadgroup_position_in_grid": lambda: tile,
+                "threadgroup_position_in_grid": lambda: (*tile, layer),
+                "render_target_array_index": lambda: (layer,),
                 "threadgroups_per_grid": lambda: (*tiles, 1),
                 "threads_per_threadgroup": lambda: (*group, 1),
                 # A kernel must not ask for these two: its grid is one of threadgroups, not of pixels.
-                "thread_position_in_grid": lambda: (tile[0] * side + lid[0], tile[1] * side + lid[1]),
-                "threads_per_grid": lambda: (tiles[0] * side, tiles[1] * side, 1)}[name]()))
+                "thread_position_in_grid": lambda: (tile[0] * side[0] + lid[0], tile[1] * side[1] + lid[1]),
+                "threads_per_grid": lambda: (tiles[0] * side[0], tiles[1] * side[1], 1)}[name]()))
     return out
 
 
@@ -199,60 +212,64 @@ def grid(size):
 
 
 class Run:
-    """The dispatches of one pass, with its threadgroup memory: `arguments` maps a slot to (bytes, offset)."""
+    """The dispatches of one pass, with its threadgroup memory: `arguments` maps a slot to (bytes, offset). `targets`: of
+    each layer. `layered`: the driver draws in every layer."""
 
-    def __init__(self, target, buffers, memory=0, seed=1):
-        self.target, self.buffers, self.seed = target, buffers, random.Random(seed)
-        self.per_tile = memory
-        n = target.tiles[0] * target.tiles[1]
+    def __init__(self, targets, buffers, memory=0, seed=1, layered=False):
+        self.targets, self.target, self.layered = targets, targets[0], layered
+        self.buffers, self.seed = buffers, random.Random(seed)
+        self.per_tile, self.per_layer = memory, self.target.tiles[0] * self.target.tiles[1]
+        n = self.per_layer * len(targets)
         self.kept = [bytearray(memory) for _ in range(n)]           # threadgroup memory starts as zero
         self.saved = Memory(bytes([OLD]) * (memory * n), DEVICE, "threadgroup memory's buffer")
         self.dispatches = 0
 
     def order(self):
-        tiles = grid(self.target.tiles)
+        """(layer, its tile memory, tile), of every one."""
+        tiles = [(i, t, at) for i, t in enumerate(self.targets) for at in grid(t.tiles)]
         self.seed.shuffle(tiles)
         return tiles
 
     def original(self, text, group, arguments):
-        module, t = Module(text), self.target
-        for tx, ty in self.order():
-            kept = self.kept[ty * t.tiles[0] + tx]
+        module = Module(text)
+        for layer, t, (tx, ty) in self.order():
+            kept = self.kept[layer * self.per_layer + ty * t.tiles[0] + tx]
             slots = {(0, k): m for k, m in self.buffers.items()}
             slots |= {(THREADGROUP, k): Memory(kept[at:at + size], THREADGROUP, f"threadgroup argument {k}")
                       for k, (size, at) in arguments.items()}
-            threads = [(Thread(i, t.special(tx, ty)), values(module, slots, lid, (tx, ty), t.tiles, group, t.side))
+            threads = [(Thread(i, t.special(tx, ty)), values(module, slots, lid, (tx, ty), t.tiles, group, t.tile, layer))
                        for i, lid in enumerate(grid(group))]
             module.threadgroup(threads, self.seed.random())
             for k, (size, at) in arguments.items():
                 kept[at:at + size] = slots[THREADGROUP, k].data
-        t.past_the_edge()
+        for t in self.targets:
+            t.past_the_edge()
 
     def helper(self, text, words, frame, outside):
-        module, t = Module(text), self.target
-        slots = {(0, 0): words, (0, 1): frame}
-        for tx, ty in self.order():
+        module, slots = Module(text), {(0, 0): words, (0, 1): frame}
+        for layer, t, (tx, ty) in self.order():
             threads = []
-            for lid in grid((t.side, t.side)):
+            for lid in grid(t.tile):
                 # Threads past the pass, as at the edges of a quad, must change nothing.
-                if outside or (tx * t.side + lid[0] < t.width and ty * t.side + lid[1] < t.height):
+                if outside or (tx * t.tile[0] + lid[0] < t.width and ty * t.tile[1] + lid[1] < t.height):
                     threads.append((Thread(len(threads), t.special(tx, ty)),
-                                    values(module, slots, lid, (tx, ty), t.tiles, (t.side, t.side), t.side)))
+                                    values(module, slots, lid, (tx, ty), t.tiles, t.tile, t.tile, layer)))
             module.threadgroup(threads, self.seed.random())
 
     def split(self, text, name, group, arguments):
         t = self.target
-        tile_, save, kernel, restore, (at_words, at_frame, at_memory) = tile_air.programs(text, name, t.formats)
+        tile_, save, kernel, restore, (at_words, at_frame, at_memory) = tile_air.programs(
+            text, name, t.formats, samples=t.samples, layered=self.layered)
         used = [k for k in tile_.memory]
-        words = [t.side, t.side, *t.tiles, t.width, t.height, *group, self.per_tile, int(self.dispatches > 0)]
+        words = [*t.tile, *t.tiles, t.width, t.height, *group, self.per_tile, int(self.dispatches > 0)]
         for k in used:
             words += arguments[k]
         for rt in range(8) if tile_.edges else ():
             v = t.clear.get(rt, (0, 0, 0, 0))
             words += [unpack_from("<I", pack("<f" if isinstance(x, float) else "<i", x))[0] for x in v]
         words = Memory(pack(f"<{len(words)}I", *words), CONSTANT, "words")
-        pixels = t.tiles[0] * t.tiles[1] * t.side ** 2
-        frame = Memory(bytes([OLD]) * (pixels * tile_.pixel_bytes), DEVICE, "frame")
+        pixels = t.tiles[0] * t.tiles[1] * t.tile[0] * t.tile[1]
+        frame = Memory(bytes([OLD]) * (pixels * tile_.pixel_bytes * len(self.targets)), DEVICE, "frame")
         self.helper(save, words, frame, outside=True)
         module = Module(kernel)
         own = {(0, at_words): words, (0, at_frame): frame}
@@ -260,12 +277,12 @@ class Run:
             own[0, at_memory] = self.saved
         theirs = {(0, slot) for _, slot, space in Module(text).arguments if slot is not None and space != 3}
         assert not set(own) & theirs, "a slot of the function's own"
-        for tx, ty in self.order():
+        for layer, t, (tx, ty) in self.order():
             slots = own | {k: self.buffers[k[1]] for k in theirs}
             # A kernel's threadgroup memory starts as anything.
             slots |= {(THREADGROUP, k): Memory(b"\xcc" * size, THREADGROUP, f"threadgroup argument {k}")
                       for k, (size, _) in arguments.items()}
-            threads = [(Thread(i), values(module, slots, lid, (tx, ty), t.tiles, group, None))
+            threads = [(Thread(i), values(module, slots, lid, (tx, ty), t.tiles, group, None, layer))
                        for i, lid in enumerate(grid(group))]
             module.threadgroup(threads, self.seed.random())
         if restore:
@@ -296,13 +313,17 @@ class SplitTests(unittest.TestCase):
     """Each function gives the same result split as it does whole."""
 
     def both(self, steps, kinds, size=(32, 32), side=16, group=None, buffers=(), memory=0, formats=None,
-             edit=lambda text: text, data=None, value=None, clear=None):
-        """`steps`: [(name, {threadgroup slot: (bytes, offset)})]. Returns the split run."""
-        group = group or (side, side)
+             edit=lambda text: text, data=None, value=None, clear=None, samples=1, layers=None):
+        """`steps`: [(name, {threadgroup slot: (bytes, offset)})]. `layers`: of a pass whose driver draws in every one.
+        Returns the split run."""
+        value = value or colour
+        group = group or (side if isinstance(side, tuple) else (side, side))
         runs = []
         for way in ("original", "split"):
-            target = Pass(*size, side, kinds, value or colour, formats, clear)
-            run = Run(target, {k: Memory(b"\x5a" * n, DEVICE, f"buffer {k}") for k, n in buffers}, memory)
+            targets = [Pass(*size, side, kinds, lambda rt, x, y, i, z=z: value(rt, x + 11 * z, y + 2 * z, i), formats, clear,
+                            samples) for z in range(layers or 1)]
+            run = Run(targets, {k: Memory(b"\x5a" * n, DEVICE, f"buffer {k}") for k, n in buffers}, memory,
+                      layered=bool(layers))
             for k, d in (data or {}).items():
                 run.buffers[k] = Memory(d, CONSTANT, f"buffer {k}")
             for name, arguments in steps:
@@ -312,9 +333,10 @@ class SplitTests(unittest.TestCase):
                     run.split(edit(source(name)), f"tile_{name}", group, arguments)
             runs.append(run)
         whole, parts = runs
-        want, got = whole.target.pixels(), parts.target.pixels()
-        wrong = [k for k in want if want[k] != got[k]]
-        self.assertFalse(wrong, f"{len(wrong)} of {len(want)} pixels, (colour, x, y) {wrong[:4]}")
+        for layer, (one, other) in enumerate(zip(whole.targets, parts.targets)):
+            want, got = one.pixels(), other.pixels()
+            wrong = [k for k in want if want[k] != got[k]]
+            self.assertFalse(wrong, f"layer {layer}: {len(wrong)} of {len(want)} pixels, (colour, x, y) {wrong[:4]}")
         for k, _ in buffers:
             self.assertEqual(whole.buffers[k].data, parts.buffers[k].data, f"buffer {k}")
         for i, kept in enumerate(whole.kept):
@@ -355,6 +377,53 @@ class SplitTests(unittest.TestCase):
         run = self.both([("leave", leave), ("leave", leave), ("find", {1: (1024, 1024)})],
                         {0: "<4 x half>"}, buffers=[(30, 4 * 4096)], memory=2048)
         self.assertEqual(unpack_from("<3I", run.buffers[30].data), (12, 10, 16))
+
+    def test_every_sample_by_itself(self):
+        # The tiles that passes with 2, 4 and 8 samples have, whole ones and cut ones.
+        clear = {0: (0.25, 0.5, 0.75, 1.0)}
+        for samples, tile_, group in ((2, (32, 32), None), (4, (32, 16), None), (8, (16, 16), None), (4, (16, 16), (8, 8))):
+            for size in ((64, 32), (39, 21)):
+                with self.subTest(samples=samples, tile=tile_, size=size):
+                    self.both([("samples_swap", {})] * 2, {0: "<4 x half>"}, size, tile_, group, samples=samples, clear=clear,
+                              formats={0: "RGBA8Unorm"}, buffers=[(2, 8 * 8 * 64 * 32)])
+        self.both([("samples_swap", {})], {0: "<4 x half>"}, samples=1, buffers=[(2, 8 * 8 * 64 * 32)])
+
+    def test_a_tile_of_samples_in_threadgroup_memory(self):
+        kinds = {0: "<4 x float>", 1: "<2 x i32>"}
+        formats = {0: "RGBA32Float", 1: "RG32Uint"}
+        for samples, tile_ in ((2, (32, 32)), (4, (32, 16))):
+            memory = 4 * tile_[0] * tile_[1]
+            self.both([("samples_sum", {0: (memory, 0)})], kinds, (64, 32), tile_, buffers=[(1, 4 * 64 * 32)], memory=memory,
+                      samples=samples, formats=formats)
+
+    def test_the_pixels_rate(self):
+        for samples in (1, 2, 4):
+            edit = (lambda text: text) if samples > 1 else lambda text: text.replace("i32 2, i16 1)", "i32 2, i16 0)")
+            self.both([("samples_pixel", {})], {0: "<4 x half>"}, (32, 16), (32, 16), samples=samples, edit=edit)
+            self.both([("swap", {})], {0: "<4 x half>"}, (32, 16), (32, 16), samples=samples)
+
+    def test_samples_read_after_they_are_written(self):
+        for samples in (1, 2, 4):
+            self.both([("samples_back", {})], {0: "<4 x half>"}, (32, 32), (32, 16), samples=samples, formats={0: "RGBA8Unorm"})
+
+    def test_every_layer_by_itself(self):
+        clear, half = {0: (0.25, 0.5, 0.75, 1.0)}, {0: "<4 x half>"}
+        for layers in (1, 3):
+            for size in ((32, 32), (19, 21)):
+                with self.subTest(layers=layers, size=size):
+                    run = self.both([("layers_turn", {0: (2048, 512)})] * 2, half, size, buffers=[(2, 8 * 64 * 64 * layers)],
+                                    memory=2560, clear=clear, formats={0: "RGBA16Float"}, layers=layers)
+                    self.assertEqual(len({bytes(t.pixels()[0, 3, 4]) for t in run.targets}), layers)
+                    for samples, tile_ in ((1, 16), (4, (32, 16))):
+                        self.both([("layers_samples", {})], half, size, tile_, clear=clear, formats={0: "RGBA16Float"},
+                                  samples=samples, layers=layers)
+        # Any other function takes such a driver too, one with an explicit imageblock among them.
+        self.both([("average", {0: (4096, 0)})], {0: "<4 x float>"}, memory=4096, layers=2)
+        self.both([("sum", {0: (1024, 0)})], {None: "i32"}, buffers=[(0, 64)], memory=1024, layers=1)
+
+    def test_a_layer_for_another_driver(self):
+        with self.assertRaisesRegex(ValueError, "argument air.render_target_array_index"):
+            tile_air.programs(source("layers_turn"), "tile_layers_turn")
 
     def test_the_word_is_kept_where_it_is_not_written(self):
         for name in ("word_if", "word_read"):
@@ -567,7 +636,9 @@ class ProgramTests(unittest.TestCase):
             return edit
         cases += [
             ("swap", replaced("@air.wg.barrier(i32 8, i32 1)", "@air.wg.barrier(i32 %3, i32 1)"), "flags are not constant"),
-            ("swap", replaced("i32 0, i16 0)", "i32 1, i16 0)"), "imageblock access air.load.implicit_imageblock.v4f16"),
+            ("swap", replaced("i32 0, i16 0)", "i32 3, i16 0)"), "imageblock access air.load.implicit_imageblock.v4f16"),
+            ("samples_rate", None, "a load by the colours of a pixel"),
+            ("samples_colours", None, "the colours of a pixel .get_num_colors, get_color_coverage_mask."),
             ("colours", replaced("store.implicit_imageblock.v4f16", "store.implicit_imageblock.v4f32"), "colour 0 accessed as"),
             ("colours", replaced("air.thread_position_in_grid", "air.render_target_array_index"),
              "argument air.render_target_array_index"),
@@ -584,7 +655,37 @@ class ProgramTests(unittest.TestCase):
         for name, edit, why in cases:
             with self.subTest(name=name, why=why), self.assertRaisesRegex(ValueError, why):
                 self.programs(name, edit or (lambda text: text))
+        with self.assertRaisesRegex(ValueError, "an explicit imageblock with 4 samples a pixel"):
+            tile_air.programs(source("sum"), "tile_sum", samples=4)
 
+    def test_the_frame_of_several_samples(self):
+        for samples in (1, 2, 4, 8):
+            t, save, kernel, restore, at = tile_air.programs(source("samples_sum"), "tile_samples_sum", samples=samples)
+            # Two members read and written, and their marks.
+            self.assertEqual(unpack_from("<H", tile_air.part(t, at, True), 10)[0], (16 + 8 + 2) * samples)
+            # Each helper names every sample once for each member, by its number or by its mask.
+            rate = 2 if samples > 1 else 0
+            self.assertEqual(re.findall(r"call [^\n]*@air\.load\.implicit_imageblock\.v2i32\(.*?, i32 (\d), i16 (\d)\)", save),
+                             [(str(rate), str(s)) for s in range(samples)])
+            masks = re.findall(r"call [^\n]*@air\.store\.implicit_imageblock\.mask\.v2i32\(.*?, i16 (\d+)\)", restore)
+            self.assertEqual(masks, [str(1 << s) for s in range(samples)] if samples > 1 else [])
+            self.assertIn(f"= add i16 0, {samples}\n", kernel)
+        # A function that names no sample has the programs it had.
+        self.assertNotIn("%sample", tile_air.programs(source("swap"), "tile_swap")[2])
+
+    def test_the_frames_of_several_layers(self):
+        for name in ("average", "samples_sum"):
+            t, save, kernel, restore, at = tile_air.programs(source(name), f"tile_{name}", layered=True)
+            one = tile_air.programs(source(name), f"tile_{name}")
+            # The layer says where a program's frame starts, and nothing else of the part changes.
+            self.assertEqual((at, tile_air.part(t, at, True)[5] ^ LAYERED), (one[4], tile_air.part(one[0], at, True)[5]))
+            self.assertIn('!"air.threadgroup_position_in_grid", !"air.arg_type_name", !"uint3"', kernel)
+            for text, layer in ((save, "i16 %layer)"), (kernel, "<3 x i32> %spot"), (restore, "i16 %layer)")):
+                self.assertIn(layer, text)
+                self.assertEqual(len(re.findall(r"^  %frame = ", text, re.M)), 1)
+            self.assertEqual(len(re.findall(r"^  %memory = ", kernel, re.M)), 1)
+            for text in one[1:4]:
+                self.assertFalse(re.search(r"%layer|%spot|%frames|%memories", text))
 
     def test_formats_of_a_colour_read_back(self):
         # Of these it is not known what a store keeps.
@@ -653,6 +754,20 @@ class ReplyTests(unittest.TestCase):
             self.assertTrue(t.edges)
             first = tile_air.part(t, slots, bool(matches))
             self.assertEqual(data, b"<1>" + b"".join(pack("<I", len(p)) + p for p in (first, b"<2>", b"<3>")))
+
+    def test_several_samples(self):
+        for chip in ("g15s", "g16g", "g17p", "g17s"):
+            for samples in (2, 4, 8):
+                head = self.HEAD.replace("samples 1", f"samples {samples}")
+                data, (save, kernel, restore) = self.reply("samples_sum", ACCEPT + " TC TR TMS", head, chip)
+                for made, label in ((save, "save"), (restore, "restore")):
+                    self.assertEqual((made["1.txt"], made["1.helper"]), (f"{head}tile: isim_tile_{label}\n", ""))
+                self.assertEqual(kernel["1.txt"], "compute 1024 multiple false stage_input None\ncompute: tile_samples_sum\n")
+                self.assertEqual(unpack_from("<4sBB3sBH", data, 3 + 4)[-1], 26 * samples)
+        for accept, samples in ((" TC TR", 4), (" TC TMS", 4), (" TC TR TMS", 3), (" TC TR TMS", 16)):
+            with self.subTest(accept=accept, samples=samples):
+                self.assertEqual(self.reply("average", ACCEPT + accept, self.HEAD.replace("samples 1", f"samples {samples}")),
+                                 (None, []))
 
     def test_without_a_restore_program(self):
         state = "[Some(ColorAttachmentDescriptor { pixel_format: BGRA8Unorm })" + ", None" * 7 + "]\n"
@@ -731,17 +846,17 @@ class ReplyTests(unittest.TestCase):
 class HelperTests(unittest.TestCase):
     """The marker of the save and restore programs, which no request can set."""
 
-    def capture(self, helper, accept):
+    def capture(self, helper, accept, samples=1):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         capture = Path(tmp.name) / "capture"
         capture.mkdir()
-        (capture / "1.txt").write_text(ReplyTests.HEAD + "tile: f\n")
+        (capture / "1.txt").write_text(ReplyTests.HEAD.replace("samples 1", f"samples {samples}") + "tile: f\n")
         (capture / "1.accept").write_text(accept)
         (capture / "1-vert.metallib").write_bytes(b"TILE")
         if helper:
             (capture / "1.helper").touch()
-        tile.capture(capture, vertex=lambda work, text="TRIANGLE": text.encode(), chip="g17s")
+        tile.capture(capture, vertex=lambda work, text: text.encode(), chip="g17s")
         return tile.options(capture / "1.tile"), sorted(p.name for p in capture.iterdir())
 
     def test_marker(self):
@@ -751,9 +866,21 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(tile.dispatch_record(opts), b"\x02\x03")
             # Any other function has the options and files it has without TC.
             self.assertEqual(self.capture(False, accept), self.capture(False, accept.replace(" TC", "")))
+        # With several samples a pixel the triangle: the pixels of a strip's diagonal would run twice.
+        for samples in (2, 4, 8):
+            opts, _ = self.capture(True, ACCEPT + " TC TR TMS", samples)
+            self.assertEqual(opts, {"matches": True, "helper": True})
+            self.assertEqual(tile.dispatch_record(opts), b"\x01\x03")
+            opts, _ = self.capture(False, ACCEPT + " TC TR TMS", samples)
+            self.assertEqual((opts, tile.dispatch_record(opts)), ({"matches": True, "plain": True}, b"\x01\x01"))
+        # And in every layer.
+        for samples, record in ((1, b"\x02\x07"), (4, b"\x01\x07")):
+            opts, _ = self.capture(True, ACCEPT + " TC TR TMS TLA", samples)
+            self.assertEqual((opts["helper"], opts["layered"], tile.dispatch_record(opts)), (True, True, record))
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "1.tile"
-            for bad in ('{"matches": false, "strip": true, "helper": true}', '{"matches": true, "helper": true}',
+            for bad in ('{"matches": false, "strip": true, "helper": true}', '{"matches": true, "helper": true, "block": 4}',
+                        '{"matches": false, "helper": true}',
                         '{"matches": true, "strip": true, "helper": false}',
                         '{"matches": true, "strip": true, "local": 1, "helper": true}'):
                 path.write_text(bad)

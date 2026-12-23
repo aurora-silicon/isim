@@ -1,5 +1,5 @@
 // SDK coverage, round 30 wave 2 (P28): public API of the SDK still not referenced by any check after P27
-// (~/scratch/r30/apisurf.py), area: SwiftUI. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
+// (apisurf.py), area: SwiftUI. Each check asserts what Apple's simulator answers (ref-mac.sh --only).
 // SwiftUI: control / navigation / table / text editor styles and their configurations, navigation + zoom transitions,
 // presentation sizing and dialogs, UIKit gesture representables, focused values, scroll target behaviors and
 // transitions, tabs (sections, customization) and toolbars, search, Core Data fetch requests, tables / outlines /

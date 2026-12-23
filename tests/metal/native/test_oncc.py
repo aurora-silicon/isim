@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import plistlib
+import queue
 import shutil
 from struct import pack
 import subprocess
@@ -143,11 +144,18 @@ class OnccTests(unittest.TestCase):
         pool = oncc.Darling([sys.executable, "-c", ""], tc, 1, 5)
         self.addCleanup(pool.close)
         for said, kind in (("Cannot detect flavor -- invoke air-lld or metallib instead", oncc.Temporary),
-                           ("error: undefined symbol", ValueError)):
-            (self.root / ".metallib.err").write_text(said)
-            with (unittest.mock.patch.object(pool, "shell", unittest.mock.MagicMock()),
+                           ("error: unable to open output file 'a.air': 'No space left on device'", oncc.Temporary),
+                           ("error: undefined symbol", ValueError),
+                           # its words go to a file beside its output: a folder without any room takes neither
+                           ("", oncc.Temporary), (None, oncc.Temporary)):
+            words = self.root / ".metallib.err"
+            words.unlink(missing_ok=True)
+            if said is not None:
+                words.write_text(said)
+            with (self.subTest(said=said),
+                  unittest.mock.patch.object(pool, "shell", unittest.mock.MagicMock()),
                   unittest.mock.patch.object(pool.backend, "run", return_value=1),
-                  self.assertRaisesRegex(kind, said)):
+                  self.assertRaisesRegex(kind, said or r"metallib failed \(1\) and did not say why")):
                 pool.run_tool(self.root, "metallib", "-o", "x")
 
     def test_metal_front_end_runs_where_the_toolchain_has_it(self):
@@ -454,9 +462,13 @@ if "ONCC_ZYGOTE_PARK=" in cmd:
         print("rc 0", flush=True)
 else:
     for line in sys.stdin:
-        log.write("version\n" if line.rstrip().endswith("--version") else "spawn\n")
-        log.flush()
-        print("rc 0", flush=True)
+        rc = 0
+        if line.startswith("[ -f /Volumes/SystemRoot/"):
+            rc = int(not os.path.isfile(shlex.split(line)[2].replace("/Volumes/SystemRoot", "", 1)))
+        else:
+            log.write("version\n" if line.rstrip().endswith("--version") else "spawn\n")
+            log.flush()
+        print(f"rc {rc}", flush=True)
 """)
         return tc, fake, log
 
@@ -791,6 +803,26 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         (self.root / "p" / "LIVE").write_text("not a live id\n")
         self.assertIsNone(oncc.payload_live(here))
 
+    def test_two_threads_stop_the_parked_tools(self):
+        # A server at rest stops them (rest), and so does a compile that finds the folder in memory full (move).
+        class Slow(queue.LifoQueue):
+            def get(self, *args):
+                time.sleep(0.02)  # the other thread's turn: each would have one slot of the two
+                return super().get(*args)
+
+        tc, fake, log = self.fake_darling()
+        pool = oncc.Darling([sys.executable, str(fake), str(log)], tc, 2, 10, self.root, park=True)
+        pool.pools["tool"] = slots = Slow()
+        for _ in range(2):
+            slots.put(None)
+        threads = [threading.Thread(target=stop, daemon=True) for stop in (pool.rest, lambda: pool.move(self.root))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        self.assertEqual([t.is_alive() for t in threads], [False, False])
+        self.assertEqual(slots.qsize(), 2)
+
     def test_common_tools_are_the_runs_batch_makes(self):
         """A parked tool serves only its own argument list: these must stay batch.py's, word for word."""
         source = (Path(oncc.__file__).parent / "batch.py").read_text()
@@ -798,11 +830,12 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         flat = squeeze(source)
         self.assertIn(squeeze('"-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "pipeline.gpubin"'), flat)
         self.assertIn(squeeze('"-platform_version", "macos", "27.3", "27.3"'), flat)
-        self.assertIn('tool(out, "metallib", "fragment.air", "-o", "fragment.metallib")', source)
-        self.assertIn('tool(out, "metallib", "compute.air", "-o", "pipeline.metallib")', source)
+        self.assertIn('tool(out, "metallib", *args)', source)
+        self.assertIn('link("fragment.air", "-o", "fragment.metallib")', source)
+        self.assertIn('link("compute.air", "-o", "pipeline.metallib")', source)
         tools = oncc.common_tools("g16g", 3)
         self.assertEqual(tools[0][1][:2], ("-arch", "applegpu_g16g"))
-        self.assertEqual([t[3] for t in tools], [3, 3, 1, 1, 1])
+        self.assertEqual([t[3] for t in tools], [3, 1, 1, 1, 1])
         for name, args, inputs, _ in tools:
             outputs = {b for a, b in zip(args, args[1:]) if a == "-o"}
             self.assertEqual(set(inputs), {a for a in args if a.endswith((".air", ".metallib", ".mtlp-json"))} - outputs)
@@ -844,6 +877,302 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         self.addCleanup(stop)
         return str(path), compiler
 
+    def test_memory_is_the_users_alone(self):
+        top = self.root / "runtime"
+        with unittest.mock.patch.dict(os.environ, XDG_RUNTIME_DIR=str(top)):
+            self.assertIsNone(oncc.memory_top())  # not there
+            top.mkdir(mode=0o700)
+            self.assertEqual(oncc.memory_top(), top)
+            top.chmod(0o750)
+            self.assertIsNone(oncc.memory_top())
+        with unittest.mock.patch.dict(os.environ, XDG_RUNTIME_DIR="."):
+            self.assertIsNone(oncc.memory_top())
+
+    def serve(self, name):
+        """A server process on the socket NAME with its folder in memory in self.root/"runtime", and no compiler."""
+        code = """if True:
+            import argparse, os, sys, threading
+            from pathlib import Path
+            from unittest.mock import Mock
+            sys.path.insert(0, sys.argv[1])
+            import oncc
+
+            class Compiler(oncc.Compiler):
+                cache = pool = None
+
+                def __init__(self, args):
+                    self.work, self.moving, self.stats = args.work, threading.Lock(), {}
+                    self.darling, self.generators = Mock(), Mock(retired=0)
+                    self.darling.backend.summary.return_value = {}
+
+            oncc.Compiler = Compiler
+            root = Path(sys.argv[2]).parent
+            oncc.serve(argparse.Namespace(socket=Path(sys.argv[2]), work=root / "work", memory=oncc.memory_top(), jobs=1,
+                                          chip="g17s", timeout=5, pidfile=None, idle=0, rest=0))
+        """
+        process = subprocess.Popen(
+            [sys.executable, "-B", "-c", code, str(Path(oncc.__file__).resolve().parent), str(self.root / name)],
+            env=dict(os.environ, XDG_RUNTIME_DIR=str(self.root / "runtime")), stderr=subprocess.PIPE, text=True)
+        self.addCleanup(process.stderr.close)
+        self.addCleanup(process.wait)
+        self.addCleanup(process.kill)
+        for line in process.stderr:
+            if "oncc: ready on" in line:
+                return process
+        self.fail("the server ended before it was ready")
+
+    def test_servers_leave_nothing_in_memory(self):
+        top = self.root / "runtime"
+        top.mkdir(mode=0o700)
+        (top / "isim-oncc-link").symlink_to(self.root)  # not a server's: neither it nor what it names is touched
+        (top / "other").mkdir()
+
+        def folders():
+            return {p.name for p in top.iterdir()} - {"isim-oncc-link", "other"}
+
+        killed = self.serve("a")
+        left = folders()
+        self.assertEqual(len(left), 1)
+        self.assertRegex(*left, "^isim-oncc-")
+        running = self.serve("b")  # the first one still runs: its folder stays
+        both = folders()
+        self.assertTrue(left < both)
+        killed.kill()
+        killed.wait()
+        self.assertEqual(folders(), both)
+        last = self.serve("c")  # on another socket
+        self.assertFalse(left & folders())
+        self.assertTrue(both - left < folders())
+        self.assertEqual(len(folders()), 2)
+        for process in (running, last):
+            process.terminate()
+            self.assertEqual(process.wait(10), 0)
+        self.assertEqual(folders(), set())
+        self.assertTrue((self.root / "work").is_dir())
+
+    def test_a_folder_in_memory_that_nobody_locks(self):
+        # A server that ended or still is between making its folder and locking it, or one that takes no lock at all.
+        top = self.root / "runtime"
+        top.mkdir(mode=0o700)
+        young, old, older, used = (top / f"isim-oncc-{name}" for name in ("young", "old", "older", "used"))
+        for folder in (young, old, older, used):
+            folder.mkdir()
+            (folder / "file").touch()
+        for folder in (old, older, used):
+            os.utime(folder, (time.time() - oncc.DAY - 60,) * 2)
+        lock = oncc.hold(used)
+        self.addCleanup(os.close, lock)
+        new, hold = [], oncc.hold
+
+        def locked(folder):
+            if folder in (old, older) and not new:  # another server removes the other one first
+                shutil.rmtree(older if folder == old else old, ignore_errors=True)
+            if not (folder / oncc.HELD).exists() and folder not in (young, old, older, used):  # its own, just made
+                new.append(folder)
+                other = oncc.memory_folder(top) if len(new) == 1 else None  # another server starts at this moment
+                self.assertNotEqual(other, folder)
+            self.assertNotEqual(folder, young)
+            return hold(folder)
+
+        with unittest.mock.patch.object(oncc, "hold", locked):
+            made = oncc.memory_folder(top)
+        self.assertEqual({p.name for p in top.iterdir()}, {young.name, used.name, *(p.name for p in new)})
+        self.assertEqual((len(new), made), (2, new[0]))
+        self.assertTrue((young / "file").exists() and (used / "file").exists())
+        for folder in new:
+            self.assertTrue((folder / oncc.HELD).exists())
+            self.assertIsNone(hold(folder))
+
+    def in_memory(self, compile_pair):
+        """server() with a fake Darling, and its folder in memory: (compiler, folder, socket path, the tools' log)."""
+        tc, fake, log = self.fake_darling()
+        path, compiler = self.server(compile_pair)
+        compiler.moving = threading.Lock()
+        compiler.darling = oncc.Darling([sys.executable, str(fake), str(log)], tc, 1, 10, compiler.work, park=True)
+        self.addCleanup(compiler.darling.close)
+        top = self.root / "runtime"
+        top.mkdir(mode=0o700)
+        compiler.use_memory(top)
+        self.addCleanup(compiler.remove_memory)
+        return compiler, compiler.memory, path, log
+
+    def test_compiles_keep_their_files_in_memory(self):
+        seen = []
+
+        def compile_pair(capture, digest):
+            seen.append(capture.parents[1])
+            return b"AGX1" + digest + b"reply"
+
+        compiler, folder, path, _ = self.in_memory(compile_pair)
+        self.assertEqual(folder.parent, self.root / "runtime")
+        self.assertEqual([p.name for p in folder.iterdir()], [oncc.HELD])
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(compiler.darling.zdir, folder / "parked")
+        ask(path, self.request)
+        self.assertEqual(seen, [folder])
+        self.assertEqual([p.name for p in folder.iterdir()], [oncc.HELD])
+
+    def test_memory_that_darling_does_not_see_or_that_is_full_is_not_used(self):
+        compiler, folder, *_ = self.in_memory(None)
+        compiler.leave_memory()
+        compiler.remove_memory()
+        for target, name, answer in ((oncc.Darling, "sees", False), (oncc, "roomy", False), (oncc, "hold", None)):
+            with unittest.mock.patch.object(target, name, return_value=answer):
+                compiler.use_memory(folder.parent)
+            self.assertIsNone(compiler.memory)
+            self.assertEqual([*folder.parent.iterdir()], [])
+            self.assertEqual(compiler.darling.zdir, compiler.work / "parked")
+            self.assertEqual(compiler.folder(1), compiler.work)
+        # Darling's own answer: a file that is there, and one the container has no such mount for.
+        self.assertTrue(compiler.darling.sees(self.root))
+        with unittest.mock.patch.object(oncc, "dview", return_value="/Volumes/SystemRoot/elsewhere"):
+            self.assertFalse(compiler.darling.sees(self.root))
+
+    def test_memory_that_goes_away_refuses_no_pipeline(self):
+        # The runtime directory ends with the user's last session. The tool then fails as for a bad pipeline.
+        args = ("-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
+        seen = []
+
+        def compile_pair(capture, digest):
+            seen.append(capture.parents[1])
+            d = capture.parent / "1"
+            d.mkdir()
+            for name in args[1:3]:
+                (d / name).write_bytes(b"x")
+            compiler.darling.tool(d, "applegpu-nt", *args)
+            if len(seen) == 2:
+                shutil.rmtree(folder)
+                raise ValueError("cannot write its file")
+            return b"AGX1" + digest + b"reply"
+
+        compiler, folder, path, log = self.in_memory(compile_pair)
+        with unittest.mock.patch.object(oncc, "BACKOFF", (0, 0)):
+            for i in range(3):
+                request = b"".join(pack("<I", len(v)) + v for v in (b"%d" % i, b"state", b"vs", b"fs"))
+                self.assertTrue(ask(path, request).endswith(b"reply"))
+        self.assertEqual(seen, [folder, folder, compiler.work, compiler.work])
+        self.assertEqual(compiler.stats["refused"], 0)
+        self.assertEqual(compiler.darling.zdir, compiler.work / "parked")
+        # Darling starts (version) to say whether it sees the folder. One tool parks in memory, later one on disk.
+        self.assertEqual([l.split()[0] for l in log.read_text().splitlines()],
+                         ["version", "park", "fork", "fork", "park", "fork", "fork"])
+
+    def test_room_for_a_compile(self):
+        def statvfs(folder):
+            return types.SimpleNamespace(f_bavail=free // 4096, f_frsize=4096)
+
+        with unittest.mock.patch.object(os, "statvfs", statvfs):
+            for free, size, answer in ((oncc.ROOM, 0, True), (oncc.ROOM - 4096, 0, False), (0, 0, False),
+                                       (oncc.ROOM, 4096, False), (oncc.ROOM + (8 << 12), 4096, True)):
+                with self.subTest(free=free, size=size):
+                    self.assertIs(oncc.roomy(self.root, size), answer)
+        self.assertFalse(oncc.roomy(self.root / "gone"))
+        self.assertIs(oncc.roomy(self.root), shutil.disk_usage(self.root).free >= oncc.ROOM)
+
+    def full_while(self, name):
+        """oncc.roomy for a folder in memory that is full as long as a compile there has a file NAME."""
+        return unittest.mock.patch.object(oncc, "roomy", lambda folder, size=0: not [*folder.glob(f"oncc-*/{name}")])
+
+    def test_memory_that_a_compile_fills_refuses_no_pipeline(self):
+        # The tool fails as for a bad pipeline, and the room is back as soon as the compile's files are deleted.
+        seen = []
+
+        def compile_pair(capture, digest):
+            seen.append(capture.parents[1])
+            if seen[-1] != compiler.work:
+                (capture.parent / "big").write_bytes(b"x")
+                raise ValueError("cannot write its file")
+            return b"AGX1" + digest + b"reply"
+
+        compiler, folder, path, _ = self.in_memory(compile_pair)
+        with unittest.mock.patch.object(oncc, "BACKOFF", (0, 0)), self.full_while("big"):
+            for _ in range(2):
+                self.assertTrue(ask(path, self.request).endswith(b"reply"))
+        self.assertEqual(seen, [folder, compiler.work])
+        self.assertEqual((compiler.stats["refused"], compiler.refusals), (0, {}))
+
+    def test_memory_that_has_room_again_refuses_no_pipeline(self):
+        # The generator deletes the tool's files, and with them what filled the folder, before the server looks.
+        seen, bad = [], set()
+
+        def compile_pair(capture, digest):
+            text, folder = (capture / "1.txt").read_bytes(), capture.parents[1]
+            seen.append((text, folder))
+            if text == b"bad" or folder in bad:
+                raise ValueError(f"cannot take {text.decode()}")
+            return b"AGX1" + digest + b"reply"
+
+        def send(text):
+            return ask(path, b"".join(pack("<I", len(v)) + v for v in (text, b"state", b"vs", b"fs")))
+
+        compiler, folder, path, _ = self.in_memory(compile_pair)
+        with unittest.mock.patch.object(oncc, "roomy", lambda folder, size=0: True):
+            # a pipeline that both folders refuse is refused, at once, and memory stays in use
+            self.assertIn(b"cannot take bad", send(b"bad"))
+            self.assertEqual((seen, compiler.memory), ([(b"bad", folder), (b"bad", compiler.work)], folder))
+            self.assertIn(b"cannot take bad", send(b"bad"))  # remembered
+            bad.add(folder)
+            logged = []
+            with unittest.mock.patch.object(oncc, "log", logged.append):
+                for text in (b"one", b"two"):
+                    self.assertTrue(send(text).endswith(b"reply"))
+        # what the tool said is on record: the server leaves memory for it
+        self.assertEqual([line.split(" ", 1)[1] for line in logged if "refused" in line],
+                         ["compiled on disk, but was refused in memory: cannot take one"])
+        self.assertEqual(seen[2:], [(b"one", folder), (b"one", compiler.work), (b"two", compiler.work)])
+        self.assertEqual((len(compiler.refusals), compiler.memory), (1, None))
+
+    def test_a_tool_that_crashed_in_memory_is_asked_again_on_disk(self):
+        # The room is back before the server looks, and would be gone again at every new try in memory.
+        seen = []
+
+        def compile_pair(capture, digest):
+            seen.append(capture.parents[1])
+            if seen[-1] == folder:
+                raise oncc.Temporary("applegpu-nt crashed (134)")
+            return b"AGX1" + digest + b"reply"
+
+        compiler, folder, path, _ = self.in_memory(compile_pair)
+        with (unittest.mock.patch.object(oncc, "BACKOFF", (0,)),
+              unittest.mock.patch.object(oncc, "roomy", lambda folder, size=0: True)):
+            for text in (b"one", b"two"):
+                request = b"".join(pack("<I", len(v)) + v for v in (text, b"state", b"vs", b"fs"))
+                self.assertTrue(ask(path, request).endswith(b"reply"))
+        self.assertEqual((seen, compiler.memory), ([folder, compiler.work] * 2, folder))
+        self.assertEqual((compiler.stats["retried"], compiler.stats["refused"]), (2, 0))
+
+    def test_memory_that_another_compile_filled_refuses_no_pipeline(self):
+        # One compile fills the folder. The other fails for it, and only ends when the first one's files are deleted.
+        seen, both, first = [], threading.Barrier(2, timeout=10), threading.Event()
+
+        def compile_pair(capture, digest):
+            seen.append((capture / "1.txt").read_bytes() + (b" disk" if capture.parents[1] == compiler.work else b""))
+            if seen[-1] == b"fills":
+                both.wait()
+                (capture.parent / "big").write_bytes(b"x")
+            elif seen[-1] == b"fails":
+                both.wait()
+                first.wait(10)
+                raise ValueError("cannot write its file")
+            return b"AGX1" + digest + b"reply"
+
+        def send(text, done=None):
+            request = b"".join(pack("<I", len(v)) + v for v in (text, b"state", b"vs", b"fs"))
+            replies[text] = ask(path, request)
+            if done:
+                done.set()
+
+        compiler, folder, path, _ = self.in_memory(compile_pair)
+        replies = {}
+        with unittest.mock.patch.object(oncc, "BACKOFF", (0, 0)), self.full_while("big"):
+            threads = [threading.Thread(target=send, args=a) for a in ((b"fills", first), (b"fails",))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual([replies[t][-5:] for t in (b"fills", b"fails")], [b"reply"] * 2)
+        self.assertEqual((sorted(seen), compiler.refusals), ([b"fails", b"fails disk", b"fills"], {}))
+
     def test_fragments_made_for_two_runs_are_counted(self):
         from test_bindings import flatbuffer
 
@@ -868,19 +1197,21 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
 
         def compile_pair(capture, digest):
             calls.append((capture / "1-vert.metallib").read_bytes())
-            release.wait(10)
+            release.wait(60)
             return b"AGX1" + sha256(self.request).digest() + b"payload"
 
         path, compiler = self.server(compile_pair)
-        replies = []
-        threads = [threading.Thread(target=lambda: replies.append(ask(path, self.request))) for _ in range(3)]
-        for t in threads:
-            t.start()
-        while compiler.stats["requests"] < 3:
-            threading.Event().wait(0.01)
+        replies, waiting, want = [], threading.Semaphore(0), compiler.want
+        # want() is what a request calls that has found the same one being compiled: from there on it cannot end otherwise
+        with unittest.mock.patch.object(compiler, "want", lambda job: (want(job), waiting.release())):
+            threads = [threading.Thread(target=lambda: replies.append(ask(path, self.request))) for _ in range(3)]
+            for t in threads:
+                t.start()
+            both = all([waiting.acquire(timeout=25) for _ in range(2)])
         release.set()
         for t in threads:
             t.join()
+        self.assertTrue(both, "two requests join the first one's compile")
         self.assertEqual(calls, [b"vs"])
         self.assertEqual(set(replies), {b"AGX1" + sha256(self.request).digest() + b"payload"})
         self.assertEqual(ask(path, self.request), replies[0])
@@ -1177,6 +1508,12 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         prefetch(b"ISR1 ISR3")
         caught_up(10)
         self.assertEqual(seen, names * 2)
+        # one past 256 bytes, once the limit, is a driver's like any other; one past the worker's limit is refused
+        prefetch(b"ISR1 ISR2" + b" MP512" * 60)
+        caught_up(15)
+        self.assertEqual(seen, names * 3)
+        self.assertEqual(compiler.history.accept, b"ISR1 ISR2" + b" MP512" * 60)
+        self.assertEqual(prefetch(b"ISR1" + b" MP512" * 200), b"")
 
     def test_the_users_cache_is_one_per_runtime_build(self):
         import runtimelib

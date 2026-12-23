@@ -12,7 +12,6 @@
 #        tools/native/toolchain.sh verify     also build tools/native/apps/hello for the simulator
 #        . $ISIM_TC/env.sh                    then: xtool dev build --triple arm64-apple-ios-simulator
 # Environment: XIP (default $ISIM_TC/Xcode_27.3.xip, else ~/Downloads/Xcode_27.3.xip), ISIM_TC, ISIM_WORK.
-# (Reproduces m3's /var/tmp/isim/toolchain/setup.sh, made arch-generic.)
 set -euo pipefail
 
 N=$(cd "$(dirname "$0")" && pwd)

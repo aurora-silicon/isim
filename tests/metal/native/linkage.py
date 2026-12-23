@@ -3,10 +3,21 @@ from pathlib import Path
 from struct import unpack_from
 
 from bindings import Table
-from extract import CONSTANT_PROGRAMS
+from extract import CONSTANT_PROGRAMS, isa_of
 
 
-def launch(info):
+# Bytes a constant program's frame may have in a driver that accepts CSP: Mesa's
+# AGX3_CPROG_{FS_,MESH_,}STATIC_SPILL_MAX_B. An object stage has none: its
+# frame holds the inputs and nothing else.
+CONSTANT_FRAME, VERTEX_CONSTANT_FRAME, OBJECT_CONSTANT_FRAME = 4096, 360, 0
+
+
+def input_frame(live):
+    """Bytes of a constant program's frame that LIVE input halves take."""
+    return (16 + 2 * live + 15) & ~15 if live else 0
+
+
+def launch(info, frame_limit=CONSTANT_FRAME):
     program, = info.tables(26)
     if program.blob(0) not in CONSTANT_PROGRAMS:
         raise ValueError("unexpected constant program")
@@ -14,12 +25,15 @@ def launch(info):
     sizes = dict(gprs=2 * info.scalar(0), pre_gprs=2 * program.scalar(2),
                  staging=info.scalar(38) // 2, pre_staging=info.scalar(37) // 2,
                  scratch=info.scalar(14), pre_scratch=info.scalar(31))
-    # CProg imports are packed from TPS half 8 and padded to 16 bytes.
-    # The current launch path admits no additional constant-program spills.
-    live = len(program.vector(3))
-    frame = (16 + 2 * live + 15) & ~15 if live else 0
+    # CProg imports are packed from TPS half 8, what the program spills lies
+    # behind them, and the whole is padded to 16 bytes.
+    frame = input_frame(len(program.vector(3)))
+    most = max(frame, frame_limit if frame else 0)
+    if sizes["pre_scratch"] > most:
+        raise ValueError(f"constant program spills {sizes['pre_scratch'] - frame} bytes behind {frame} of inputs, "
+                         f"the driver takes a frame of {most}")
     if (not 0 < sizes["gprs"] <= 256 or not 0 < sizes["pre_gprs"] <= 256
-            or sizes["pre_scratch"] != frame
+            or sizes["pre_scratch"] < frame or sizes["pre_scratch"] % 16
             or any(info.scalar(i) % 2 or info.scalar(i) > 0x1fffe for i in (37, 38))
             or info.scalar(42) > info.scalar(38) or info.scalar(41) > info.scalar(14)):
         raise ValueError("invalid launch sizes")
@@ -109,13 +123,14 @@ def interface(vertex, fragment, cf, arch=None):
             raise ValueError("invalid coefficient range")
         count += width
         source = (kind, index, width)
-        # 1/W leads and Z follows it; Borealis emits them as system
-        # coefficients before every other binding.
+        # 1/W leads. Z follows it, except in a long fragment that discards or
+        # writes a sample mask: Apple makes that one for two runs, coverage
+        # and shading, and gives the first registers to what the coverage run
+        # reads. Maps' ground fragment tests a tile coordinate there and reads
+        # Z only for its fog, so Z stands behind that varying.
         if source == W and not sources:
             pass
-        elif source == Z and sources in ([], [W]):
-            pass
-        elif source in (COORD, PRIMITIVE, BARY, BARY_LINEAR) and source not in sources:
+        elif source in (Z, COORD, PRIMITIVE, BARY, BARY_LINEAR) and source not in sources:
             pass
         elif kind == 1 and index in argument and argument[index] not in widths:
             source = argument[index]
@@ -316,7 +331,7 @@ def _linkage(directory: Path, chip: str):
     if cf.scalar(0) != linked.scalar(1) or coefficients(cf) != coefficients(linked):
         raise ValueError("linked coefficient allocation changed")
     vs_init, fs_init, remap, blob = _varyings(vertex, fragment, cf, arch)
-    return dict(vs=launch(vs.table(0)), fs=launch(fs.table(0)),
+    return dict(vs=launch(vs.table(0), VERTEX_CONSTANT_FRAME), fs=launch(fs.table(0)),
                 vs_init=vs_init, fs_init=fs_init, remap=remap), blob
 
 
@@ -355,12 +370,12 @@ def stencil_vertex(directory, chip):
     else:
         blob = bytes((1, point, size, 0, 0))
     vs = section("GPU_METADATA")
-    return dict(vs=launch(vs.table(0)), remap={}), blob
+    return dict(vs=launch(vs.table(0), VERTEX_CONSTANT_FRAME), remap={}), blob
 
 
-def tile_linkage(directory: Path, chip: str):
+def tile_linkage(directory: Path, chip: str, layered=False):
     """The launch sizes and linkage blob of a tile pair (tile.py): the worker's vertex function
-    writes the position alone, and the tile program, run as the fragment stage, reads no
+    writes the position alone, or with the layer (`layered`), and the tile program, run as the fragment stage, reads no
     coefficient. Apple's tile object has no fragment interface (GPU_LD_MD table 5); a coefficient
     table, where it has one, is empty. Linkage version 2 with no coefficients and no bindings, as
     a pair whose fragment reads no varying."""
@@ -374,10 +389,10 @@ def tile_linkage(directory: Path, chip: str):
         raise ValueError("tile program reads varyings")
     arch = section("vertex", "GPU_ARCH_LD_MD").table(0)
     if (locations(vertex.tables(9)) or vertex.scalar(2, 1) or vertex.scalar(5) or arch.scalar(0, 1)
-            or arch.scalar(1, 1) or vertex.scalar(3) != 4):
+            or arch.scalar(1, 1) != layered or vertex.scalar(3) != 4 + layered):
         raise ValueError("unexpected tile vertex outputs")
-    blob = _blob(dict(point=0, layer=0, viewport=0, size=4, count=0, inputs=[], clip=0, sources=[]))
-    return dict(vs=launch(section("vertex", "GPU_METADATA").table(0)), fs=launch(fs.table(0)), remap={}), blob
+    blob = _blob(dict(point=0, layer=int(layered), viewport=0, size=4 + layered, count=0, inputs=[], clip=0, sources=[]))
+    return dict(vs=launch(section("vertex", "GPU_METADATA").table(0), VERTEX_CONSTANT_FRAME), fs=launch(fs.table(0)), remap={}), blob
 
 
 def linkage(directory: Path, chip: str):
@@ -402,7 +417,7 @@ def relocate_vertex(chip, body, locations_map, mesa):
         raise ValueError("invalid UVSW permutation")
     if mesa is None:
         raise ValueError("mixed interpolation requires --mesa for UVSW relocation")
-    decoder, buckets = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, buckets = isa(mesa, isa_of(chip))
     result = bytearray(body)
     seen = set()
     for pc, form, name, size, fields in instructions(body, decoder, buckets):

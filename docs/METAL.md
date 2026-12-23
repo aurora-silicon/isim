@@ -471,9 +471,10 @@ is the host's (1 with a Mac profile); `MTLPROBE_PROFILE=<n>`: and that the host 
 
 `MTLSamplerDescriptor.lodBias` and `reductionMode` (iOS 26) are "Sampler LOD bias" and "Sampler minimum and maximum
 reduction" in Apple's Metal Feature Set Tables, both from Apple10 on. Apple does not say what an older GPU does with
-them. Measured on macOS 27.0.1, without Metal's validation layer: an M3 Max makes the sampler and ignores any bias, an M4
-makes it and ignores a reduction (metal2vulkan 2b0b5906 and `sampler-reduction-modes`). With the validation layer the
-reduction is refused.
+them. Measured on macOS 27.0.1, without Metal's validation layer: an M3 Max makes the sampler and ignores any bias
+(metal2vulkan 2b0b5906) and a reduction (its recording `sampler-reduction-modes`), an M4 makes it and ignores a reduction
+(`vk_sampler` in metal2vulkan's metal/sampler.rs). Not measured: a bias on an M4, and both on an A18 Pro. With the
+validation layer the reduction is refused.
 
 | GPU | `lodBias` | `reductionMode` |
 |---|---|---|
@@ -484,8 +485,9 @@ reduction is refused.
 
 An ignored property is logged once per run ("sampler ... has no lodBias"). As in Metal's header, a reduction counts only
 where the min, mag and mip filters are all linear. Neither property is in the descriptor Apple's simulator client sends, so
-libsimshim carries them beside it (`VKMTL_CARRY_SAMPLER`). `suite/cases/sampler_modes.py` passes on an M5 Pro; on an M4 and an
-A18 Pro the bias passes and the reduction is ignored, and an M3 Pro ignores both, as the table says.
+libsimshim carries them beside it (`VKMTL_CARRY_SAMPLER`). `suite/cases/sampler_modes.py` checks the table: on an Apple10 GPU
+both have to work, and on an older one a property its samplers lack has to change nothing. Before it did so its pictures were
+an Apple10 GPU's only: an M5 Pro passed them, an M4 and an A18 Pro failed the reduction and an M3 Pro both.
 
 ### Compressed textures
 
@@ -605,7 +607,8 @@ queue waits, startup, cache hits and linker calls. A worker count alone cannot e
 
 On the native AGX path, a render stage that needs a shader call stack for direct calls into a
 Metal dynamic library can use Apple's linker at pipeline creation. The worker checks the bound
-library's identity and exports and verifies that the resulting stages are self-contained.
+library's identity and exports and verifies that the resulting stages are self-contained. A stage that calls
+nothing in it is linked alone.
 [ISR2](../tests/metal/native/ISR2.md) describes the accepted layout and refusal conditions.
 
 - Pipelines: the server borrows `_MTLDevice`'s `newRenderPipelineDescriptorWithSerializedData:` and calls
@@ -644,18 +647,31 @@ unimplemented.
   `-[MTLSimCommandBuffer commit]` in its own process (backboardd) to add a completed handler to every command
   buffer. A present copies the surface once every command buffer committed before its `SwapSubmit` has completed:
   the handler runs after mtlvk's `EV_CB_DONE`, and the surface's pages then hold the result. There is no fixed
-  delay. A newer present supersedes a waiting one, and a 1 s watchdog copies anyway if completions stop. When the
-  GPU then finishes that present after all (a long first draw), simfb copies it again if no newer present came
-  (GitHub #309): the watchdog's copy may hold the surface's old content, or its top rows (the GPU's copy back from
-  VRAM overtakes the CPU's top-down copy), and a screen that stands still presents nothing that would replace it.
-- **Implicit sync for other processes.** A CPU reader's `IOSurfaceLock` waits on iosurfaced's per-surface count
-  (docs/protocols/IOSURFACE.md). metalhostd counts a command buffer from its commit, before it answers "scheduled";
-  backboardd's simfb also counts the surfaces its command buffers render to (the render passes' attachments) from
-  backboardd's own commit until the completion reaches it, since backboardd answers a screenshot request
-  (`CARenderServerRenderDisplay`, which XCUIScreen's screenshots and UIKit's snapshots use) without waiting for the
-  GPU and the reader's lock could otherwise beat the commit to metalhostd.
+  delay. A newer present supersedes a waiting one, and a 1 s watchdog copies anyway if completions stop: simfb locks the
+  surface with `kIOSurfaceLockAvoidSync`, as a Lock that waits for the GPU would hold up every display's frames. When
+  the GPU then finishes that present after all (a long first draw), simfb copies it again if no newer present came
+  (GitHub #309): the watchdog's copy may hold the surface's old content, or its top rows (the GPU's copy back from VRAM
+  overtakes the CPU's top-down copy), and a screen that stands still presents nothing that would replace it.
+- **Implicit sync for other processes.** A CPU reader's `IOSurfaceLock` waits until the GPU work counted for the
+  surface before it is done, however long that takes (host/iosurfaced/surf_work.h, docs/protocols/IOSURFACE.md).
+  That is for work at the GPU. A committed command buffer can be stuck behind one that was enqueued before it and is
+  not committed yet, or wait for an event, and the thread that would go on with that may be the one in the Lock: for
+  such work a Lock waits one second at most. metalhostd knows which is which, as every signal passes through it
+  (host/metalhostd/vkmtl_runs.h); a wait whose signal is in a command buffer on its way counts as on its way too.
+  Such work also ends with its app. metalhostd serves every app and lives on when one is killed, crashes or exits; the
+  app's connection ends then, and with it the app's command buffers that have not reached the GPU
+  (host/metalhostd/vkmtl_client.h, `VKMTL_QUEUE_ABANDON`): from the wait on nothing in them runs, no signal after it
+  lands, and their counts go. What is at the GPU is finished, a command buffer's part before its wait too. An event keeps
+  the value it has, so another process's command buffer that waits for a signal of the app's stays, as before. Where
+  MTLSimImplementation is part of the shared cache (tvOS, watchOS) metalhostd cannot tell the connections apart, and
+  such a command buffer still stays for good.
+  metalhostd counts a command buffer from its commit, before it answers "scheduled"; backboardd's simfb also counts
+  the surfaces its command buffers render to (the render passes' attachments) from backboardd's own commit until the
+  completion reaches it, since backboardd answers a screenshot request (`CARenderServerRenderDisplay`, which
+  XCUIScreen's screenshots and UIKit's snapshots use) without waiting for the GPU and the reader's lock could
+  otherwise beat the commit to metalhostd.
 - **Backpressure.** `SFBSwapchainSwapBegin` waits until fewer than `SIMFB_MAX_INFLIGHT` of the display's
-  presents still wait for the GPU, at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off). On Apple's
+  presents still wait for the GPU, at most `SIMFB_BEGIN_WAIT_MS` (default 1000; 0 in either turns it off). On Apple's
   simulator the render server cannot start a frame before a swapchain surface is free; without the wait backboardd
   encoded frames as fast as the CPU went, and on a slow GPU (an AMD iGPU drawing an iPad's 1640x2360 frames) the
   queue grew to about 0.5 s of work, which was the lag. Measured there: submit-to-shown worst case 371-578 ms before,
@@ -737,7 +753,7 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
     through an input attachment, and a point, line or triangle list draw, direct or indexed, of at most 65,536
     primitives is drawn one primitive at a time with a by-region barrier between them (the same on a device without
     the attachment feedback loop, through render pass objects);
-  - coherent tile-image reads (`VK_EXT_shader_tile_image`, none of the lab's devices): ordered by the hardware.
+  - coherent tile-image reads (`VK_EXT_shader_tile_image`, none of the devices we have tested): ordered by the hardware.
 
   What stays unordered within one draw (`Metrics::unordered_fetch_draws` counts it): strips, indirect draws,
   indirect command buffers, mesh and patch draws, a pipeline that reads `[[primitive_id]]` (or the draw's base
@@ -751,7 +767,7 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   (tests/metal/native/mesh_tess.md, "The simulator client"); what it cannot carry fails the command buffer by name. A mesh
   pipeline mtlvk refuses is nil with the reason, on native AGX too: there it is compiled and imported once when it is
   made, so what Apple's compiler, our import of its code or the driver refuses is its NSError. What the driver knows
-  without the compiler comes first: an object function where the kernel's driver has no task mesh storage, and a stated
+  without the compiler comes first: on an M5 an object function where the kernel's driver has no task mesh storage, and a stated
   `payloadMemoryLength` past the device's limit. A draw still fails its command buffer for threadgroups larger than the
   functions were compiled for. A mesh pipeline for more than two views (`maxVertexAmplificationCount`) is refused when it
   is made.
@@ -765,8 +781,6 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   app reaches it.
 - Tessellation and tile pipelines run only on the native AGX build; the translation build refuses tile pipelines by name. On
   the translation build's profile Metal ends an app that makes a tessellated pipeline ("maxTessellationFactor(16) must be <= 0").
-- Not implemented:
-  `setVertexBuffer:...attributeStride:` (stride ignored), render pipeline reflection (nil).
 - Partly: heaps hand out ordinary buffers and textures (their sizes are bookkeeping; `useHeap` is only logged).
   Indirect draws, viewport and
   scissor arrays (up to 16) and `newSharedEventHandle` are implemented.
@@ -788,9 +802,7 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   "HandleUse", not a wrong result. Textures set through an argument encoder and buffer addresses the app writes itself
   (`gpuAddress`) work. mtlprobe run as an app fails "argument buffers tier 2: pipelines" for it
   (`ab_write`) and does not run the checks after it; as a system process it sees tier 1 and skips the test.
-- Compute gaps: `setStageInRegionWithIndirectBuffer` (the encoder keeps its region), pipeline
-  reflection (answered nil), binary archives, function pointers / visible function tables, private buffers live in
-  host memory. Argument encoders write the shader's struct layout (GPU addresses, resource IDs); indirect dispatch
+- Compute gaps: Metal 3's binary archives; private buffers live in host memory. Argument encoders write the shader's struct layout (GPU addresses, resource IDs); indirect dispatch
   and `setStageInRegion` work. (A texture's `gpuResourceID` is the runtime's resource ID.)
 - On the CPU renderer (lavapipe, Mesa 26.2.5 with LLVM 20.1.2) a mesh shader that culls can end mtlvk: LLVM aborts the process
   as it compiles the shader ("LLVM ERROR: Cannot emit physreg copy instruction"; suite cases modern_mesh_cull_all,
@@ -798,10 +810,11 @@ it since 2026-11-23 (`linux/mtlvk/Cargo.toml` takes the crate from `external/met
   native AGX (M5).
 - visionOS is **untested, on every build**: no visionOS runtime was at hand.
 - The translation build on a GPU without `VK_EXT_shader_stencil_export` (NVIDIA) draws a fragment function that writes
-  `[[stencil]]` once per stencil bit. The runtime refuses three cases of it:
+  `[[stencil]]` once per stencil bit. The runtime refuses two cases of it:
   1. the function writes a colour beside the stencil: the pipeline is nil with the reason;
-  2. the stencil compare is not Always or Never: the draw fails its command buffer with the reason;
-  3. the draw is inside a counting visibility query: mtlvk ends the query, answers "visible" and makes the draw (row 1 below).
+  2. the stencil compare is not Always or Never: the draw fails its command buffer, and mtlvk's log has the reason.
+
+  A visibility query counts such a draw's samples once (row 1 below).
 
   The known symptom is from November 2026: visionOS's backboardd makes such a draw in every frame, its command buffers
   failed, and the Home View's icons went black. The runtime did not draw by bits then; whether that pipeline is one of
@@ -814,26 +827,61 @@ Places where a call succeeds, or answers, without the effect or the value a devi
 
 | # | What an app sees | State |
 |---|---|---|
-| 1 | Occlusion queries (`setVisibilityResultMode:offset:`) read 65536 everywhere | Fixed: real counts, in counting and boolean mode (Metal's boolean answer is any non-zero value). **Still not a real count**: 65536 ("visible"), in both modes and with one log line for each reason in mtlvk's life, so code that tests for zero draws too much and code that uses the number gets a wrong one: an offset used twice in one pass, an offset that two encoders of one `MTLParallelRenderCommandEncoder` use (they arrive as separate passes, so any two passes in a row with the same result buffer and attachments, the second clearing none, count as such), a tile function while the query counts (native AGX; the translation build refuses tile pipelines), a draw that writes `[[stencil]]` on a GPU without `VK_EXT_shader_stencil_export` (NVIDIA, translation build), `MTLVisibilityResultTypeAccumulate`, and every query with an older mtlvk (HELLO without `FEATURE_VISIBILITY`) |
+| 1 | Occlusion queries (`setVisibilityResultMode:offset:`) read 65536 everywhere | Fixed: the number of samples in counting mode, whatever comes between the draws (a barrier, a tile function), also at an offset that is set again in the pass or by another encoder of the same pass (of one `MTLParallelRenderCommandEncoder`, or of a suspended and resumed Metal 4 pass), and `MTLVisibilityResultTypeAccumulate` adds to what the buffer holds, as an Apple M3 Max does. **Still different**: a boolean result is the number of samples where a device writes 1 (Apple promises any non-zero value). On native AGX, a draw without rasterization whose vertex function writes to a buffer can add to the count (seen on an M3 Pro) |
 | 2 | `recommendedMaxWorkingSetSize` was 0 | Fixed: mtlvk's value, through the carry handshake: the GPU's largest local memory heap, and at most three quarters of the phone's memory limit (`linux/mtlvk/src/limits.rs`) |
 | 3 | `allocatedSize` of buffers, textures and heaps and the device's `currentAllocatedSize` were 0 | Fixed for user apps: `simshim_sizes.c` |
-| 4 | A refused render or compute pipeline was a state whose draws and dispatches did nothing (translation build) | Fixed: nil with the reason; a refused draw fails its command buffer with the reason, as on native AGX. An app that draws or dispatches with nil all the same fails that command buffer; it no longer ends metalhostd, and Metal for every app (`vk_segments`, vkmtl.m) |
+| 4 | A refused render or compute pipeline was a state whose draws and dispatches did nothing (translation build) | Fixed: nil with the reason; a refused draw fails its command buffer, as on native AGX, and mtlvk's log has the reason. An app that draws or dispatches with nil all the same fails that command buffer; it no longer ends metalhostd, and Metal for every app (`vk_segments`, vkmtl.m) |
 | 5 | A sampler's `reductionMode` and `lodBias` were dropped | Fixed where the GPU has them ("Sampler LOD bias and reduction") |
 | 6 | A refused mesh pipeline quit mtlvk on native AGX, and was a state whose draws failed the command buffer on the translation build | Fixed: nil with the reason |
 | 7 | A shared event from a port metalhostd does not know was a new event nobody signals | Fixed: nil, logged |
 | 8 | A wait for an event with a timeout never timed out | Fixed: the command buffer ends with `MTLCommandBufferErrorTimeout` |
 | 9 | Vertex amplification past 2 views dropped the rest | Fixed: the command buffer fails by name |
 | 10 | A shared texture over another process's surface was always BGRA8 | Fixed: the surface's format, or refused by name |
-| 11 | `setPurgeableState:` answers NonVolatile and purges nothing | **Open**, logged |
-| 12 | A command buffer's `errorOptions` give no per-encoder status, and its `logs` are empty | **Open**, logged |
+| 11 | `setPurgeableState:` of a texture always answered Empty (its contents are lost), so an app that keeps textures it may lose drew them anew every time | Fixed for user apps: the state from before the call, by the rule of an Apple M3 Max, also for heaps and for what cannot be purged by itself (a heap's resource, a small buffer): `simshim_sizes.c`. Nothing is ever purged, which Metal allows; memory of an Empty object stays taken |
+| 12 | A failed command buffer's error had the code Internal (or Timeout) whatever happened, no reason, and with `errorOptions` never an encoder at fault | **Open on a Mac**: still so, because the reason and the encoder don't reach the app there yet ("What a failed command buffer says" below). `GPUStartTime` and `GPUEndTime` are fixed: positive and in order. Its `logs` are nil, as Metal answers them where no validation layer runs |
 | 13 | Counter sample buffers attached to a pass | The device lists no counter set, so an app has nothing to make a sample buffer of. `supportsCounterSampling:` still answers YES for the draw, dispatch and blit points: that is Apple's simulator client, nothing of ours answers it, and an app that asks only that is misled (coverage: device/counters, CLIENT). Metal 4 timestamp heaps work |
-| 14 | A function's `vertexAttributes` and `stageInputAttributes` are nil, `functionConstantsDictionary` empty | **Open**, logged |
+| 14 | Shader reflection: a tile pipeline's was nil, a Metal 4 pipeline state's `reflection` too, and `reflectionForFunctionWithName:` of a library ended the app | Fixed (`simshim_reflect.m`). **Still different**: the alignment of a buffer in the `constant` address space is at least 256, the offset alignment of Apple's simulator device, where a device gives that of the shader's type (run on an M3 Pro: 256 instead of 16 or 8). The reflection of every other pipeline, and a function's `vertexAttributes`, `stageInputAttributes` and `functionConstantsDictionary`, Metal makes in the app's process; metalhostd's own function objects still answer nil, with a log line (coverage: reflect/*) |
 | 15 | Heap sizes were a guess (no mip levels, samples or cube faces) and `usedSize` only grew | Fixed: the texels' size in whole pages, given back when a resource is freed or made aliasable. A full heap still hands out resources, each with memory of its own |
 | 16 | A Metal 4 command allocator's `allocatedSize` is 0 | **Open**, logged |
 | 17 | Viewports and scissor rectangles past 16 are dropped | **Open** (16 is Metal's limit, which its validation holds an app to) |
 | 18 | A render encoder's `tileWidth` and `tileHeight` are 0, and so is a tile pipeline's `maxTotalThreadsPerThreadgroup` | Fixed for the encoders of Metal 3 and Metal 4: the descriptor's size, or 32x32 where a pixel holds at most 32 bytes and 16x16 above that, and the pass has that tile (tests/metal/native/tile_client.md; coverage: unbound/tile_nil_after_one, render/tile_size). `maxTotalThreadsPerThreadgroup` is **open** |
-| 19 | On native AGX, a pipeline that Apple's compiler or our import of its code refuses | **Open**, refused by name, as nil or at the first draw. Known: a kernel with two or more linked functions that never calls through its table, more than three tables in a kernel, a table beside textures in a fragment (tests/metal/native/function_tables.md), a fragment that Apple's compiler makes for two runs (a long one that discards or writes a sample mask) with an instruction the driver's join does not know, and a mesh pipeline without a colour output, refused when it is made; with a fragment function that writes no colour the message names the pipeline and the driver's mesh import but not the reason. Fixed, and not yet run on an M5: render/fragment_function_table, render/fragment_add_binary_functions, compute/stitched_library, mtl4/independent_binary_function, which needs a driver that accepts `CP`, and mesh pipelines whose object threadgroup has one or two threads (mtlprobe's `feat_mesh` and `probe_ms`), which need a driver that accepts `OT1` |
+| 19 | On native AGX, a pipeline that Apple's compiler or our import of its code refuses | **Open**, refused by name, as nil or at the first draw. Known: a kernel with two or more linked functions that never calls through its table, more than three tables in a kernel, a table beside textures in a fragment (tests/metal/native/function_tables.md), and a fragment that Apple's compiler makes for two runs (a long one that discards or writes a sample mask) with an instruction the driver's join does not know. Fixed, and right on an M3 Pro and an M5 Pro: a mesh pipeline without a colour output, which needs a driver that accepts `MZ` (suite cases mesh_shadow_*), render/fragment_function_table, render/fragment_add_binary_functions, compute/stitched_library, and mtl4/independent_binary_function, which needs a driver that accepts `CP`. Fixed, and right on an M5 Pro: mesh pipelines whose object threadgroup has one or two threads (suite cases mesh_object_counts_1 and mesh_object_counts_2; mtlprobe's `feat_mesh` and `probe_ms` haven't run there), which need a driver that accepts `OT1` |
+| 20 | Shader logging: a function that calls `os_log`, compiled with `enableLogging` | **Open**. The translation build refuses the pipeline by name, so no message is lost unnoticed; without `enableLogging`, the default, Apple's compiler leaves the calls out, as for a device. Not tried on native AGX (coverage: sync/shader_log). `MTL4CommandBufferOptions.logState` is ignored with a log line |
 
 Without an effect by design, and right as they are: fences (mtlvk orders by what commands touch),
 `optimizeContentsFor...` and `synchronizeResource:` (one memory), debug groups, and the stages of `useResource:` and
 `useHeap:` (every stage).
+
+### What a failed command buffer says
+
+Apple's simulator gives an app the domain and the code of a command buffer's error and nothing else, and its code in
+metalhostd ends the process, and Metal for every app, on any code but Internal and Timeout. So the rest is to go beside it:
+
+1. mtlvk's `VKMTL_EV_CB_DONE` has Metal's code, the number of the command that failed and the reason in words
+   (`linux/mtlvk/src/conn/failed.rs`).
+2. metalhostd knows which commands came from which encoder. It writes a record to the buffer it shares with each client
+   before the command buffer completes (`VKMTL_CARRY_FAILURES`, vkmtl_proto.h).
+3. libsimshim finds the record by the command buffer's GPU times and makes the app's error of it (`simshim_carry.m`).
+
+**On a Mac step 3 finds no record yet** (run on an M3 Pro on 2026-12-23): the app's side has the times in ticks of the
+Mac's 24 MHz clock, the record has them in nanoseconds. The reason is in the logs of mtlvk and metalhostd only.
+
+| What an app reads | On a Mac today | Written, but not reaching the app yet |
+|---|---|---|
+| `error.code` | Timeout (2) for a wait that timed out, Internal (1) for everything else | OutOfMemory (8) and InvalidResource (9: a memoryless texture where Metal allows none) as on a device; Internal for everything that is refused by name |
+| `error.localizedDescription` | Foundation's general sentence with the domain and the code | the name of the code, then `(isim: ` and the reason |
+| `GPUStartTime`, `GPUEndTime` | positive and in order, also where nothing ran | |
+| `MTLCommandBufferEncoderInfoErrorKey`, with `errorOptions` EncoderExecutionStatus | Metal's own list: it follows the encoders by small blits around each and works out completed, affected or pending. No encoder is Faulted | The encoder that metalhostd knows to be at fault is Faulted. Where the two count different encoders, none is |
+
+A blit that uses a memoryless texture, which a device ends with InvalidResource, completes without an error, in Metal 3
+and in Metal 4: Apple's simulator client makes the texture an ordinary one before metalhostd sees it.
+
+A Metal 4 commit's feedback has the same error in Metal 4's own domain and codes (`MTL4CommandQueueErrorDomain`), with the
+command buffer's error under `NSUnderlyingErrorKey` (not seen on a Mac yet). The records go to every client, as metalhostd does not know whose a
+command buffer is; a client takes only the one with its command buffer's times.
+
+What ran differs from a device. A command buffer with a refused command runs nothing, so its other encoders are pending.
+Where it executes indirect commands that the GPU encoded, or changes a sparse mapping, the work before that has run by
+then and is completed; if that work failed, nothing after it runs, and the encoder after it is not the one at fault.
+One that ends with InvalidResource runs all its other commands, so its other encoders are completed; an M3 Max drops
+them back to the last event signal before the failing encoder (metal2vulkan's docs/API.md).

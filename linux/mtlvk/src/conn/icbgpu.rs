@@ -19,14 +19,12 @@
 //! The CPU encodes into the same memory, before the buffer's resource ID is taken or after (`put`): each call writes
 //! the fields the kernel's call writes and the decoder reads, so a command may have its pipeline from one side and
 //! its draw from the other, and the last writer of a field wins, as in Metal. What no kernel here writes stays in the
-//! buffer's `cmds`: render state, a stage-in region, a draw's barrier, and an indexed draw, whose Index List holds
-//! `CPU_DRAW` until a kernel's draw overwrites it.
+//! buffer's `cmds`: render state, a draw's barrier, and an indexed draw, whose Index List holds `CPU_DRAW` until a
+//! kernel's draw overwrites it.
 //!
 //! Refused: the kernel calls this decoder does not read back exactly (`ALLOWED` lists the ones it does: indexed
 //! draws, render `reset()`, render state, mesh and patch calls are refused at pipeline creation), a draw word this
-//! decoder does not know, an address that is no buffer, and a stage-in region the CPU set in a command whose barrier
-//! word a kernel wrote since: `reset`, which drops the region, `clear_barrier` and `set_barrier`, which do not, and
-//! any two of them leave one word, so which of them ran cannot be told.
+//! decoder does not know, and an address that is no buffer.
 //!
 //! The plain build runs translated kernels, which write metal2vulkan's records instead (icbm2v.rs): there a
 //! buffer's memory holds those, its resource ID is their address, and no table is kept; a buffer there is encoded by
@@ -51,7 +49,7 @@ const HEADER_BYTES: u32 = 0x200;
 const COMPUTE_FIELDS: &[(u32, u32)] = &[
     (0x18, 0x40),  // CDM chunk: barrier word, launch header, grid (threads), threadgroup size
     (0x20, 0x100), // kernel buffer addresses, 8 bytes per slot
-    (0x28, 0x140), // launch state (PSO copy, local memory offsets at +0x88..+0x110)
+    (0x28, 0x140), // launch state (PSO copy, local memory offsets at +0x88..+0x110), the stage-in region at STAGE_IN
     (0x30, 0x20),  // PSO words 0x58..0x70
     (0x38, 0x40),  // PSO bytes 0..9 at [0x10], local memory packing at +0..+8
     (0x40, 0x100), // threadgroup memory lengths, 4 bytes per index; PSO words at +0x90/+0x94
@@ -96,27 +94,24 @@ const CHUNK_SECTIONS: [(u32, u32); 5] = [(0x68, 0x50), (0x6c, 0x00), (0x70, 0x10
 const INDEX_LIST: u32 = 0x20;
 /// The scalar [0x10] of a compute header: where in the [0x38] element the PSO bytes go.
 const COMPUTE_PSO_BYTES: u32 = 0x20;
+/// A command's stage-in region in its [0x28] element: the origin's x, y and z, then the size's, all zero for none.
+/// `set_stage_in_region` writes these words, `reset` clears them, and no other call here touches them.
+const STAGE_IN: u32 = 0x30;
 /// VDM Barrier, no flags: what a GPU-side render `reset()` writes at the chunk's start.
 const VDM_BARRIER: u32 = 0x2000_0000;
 /// CDM Barrier, no flags: clear_barrier (and reset); set_barrier writes a chip's flags on top.
 const CDM_BARRIER: u32 = 0x6000_0000;
 /// The barrier word of the CPU's `setBarrier`: a CDM Barrier with a flag, as set_barrier's.
 const CPU_BARRIER: u32 = CDM_BARRIER | 1;
-/// The same in a command whose barrier word a kernel wrote before, so that this still shows (`by_kernel`).
-const LATER_CPU_BARRIER: u32 = CDM_BARRIER | 3;
 /// Whether a command with barrier word `w` waits for the ones before it.
 fn sets_barrier(w: u32) -> bool {
     w != 0 && w != CDM_BARRIER
-}
-/// Whether a kernel wrote the barrier word `w`, or the one the CPU replaced with it.
-fn by_kernel(w: u32) -> bool {
-    w != 0 && w != CPU_BARRIER
 }
 /// In place of the Index List (VDM block type 3): an indexed draw the CPU encoded, which the buffer's `cmds` hold.
 const CPU_DRAW: u32 = 0x4350_5544;
 
 /// The intrinsics whose effect the decoder reads back exactly. `air.<name>[.<overload>]`.
-const ALLOWED: [&str; 12] = [
+const ALLOWED: [&str; 13] = [
     "draw_primitives_render_command",
     "set_vertex_buffer_render_command",
     "set_fragment_buffer_render_command",
@@ -129,6 +124,7 @@ const ALLOWED: [&str; 12] = [
     "clear_barrier_compute_command",
     "reset_compute_command",
     "set_threadgroup_memory_length_compute_command",
+    "set_stage_in_region_compute_command",
 ];
 
 /// The `air.*_render_command` / `air.*_compute_command` intrinsics `bitcode` names, in order, without overloads.
@@ -324,18 +320,14 @@ fn put(
             }
             put32(mem, at(0x40, 4 * index), len);
         }
-        C_CS_BARRIER if !d.render() => {
-            let word = at(0x18, 0);
-            put32(mem, word, if by_kernel(get32(mem, word)) { LATER_CPU_BARRIER } else { CPU_BARRIER });
-        }
-        C_ICB_CLEAR_BARRIER if !d.render() => {
-            let word = at(0x18, 0);
-            put32(mem, word, if by_kernel(get32(mem, word)) { CDM_BARRIER } else { 0 });
-        }
-        // from here on a word that a kernel wrote shows that it wrote one (`command`)
+        C_CS_BARRIER if !d.render() => put32(mem, at(0x18, 0), CPU_BARRIER),
+        C_ICB_CLEAR_BARRIER if !d.render() => put32(mem, at(0x18, 0), CDM_BARRIER),
         C_CS_STAGE_IN_REGION => {
-            let word = at(0x18, 0);
-            put32(mem, word, if sets_barrier(get32(mem, word)) { CPU_BARRIER } else { 0 });
+            for k in 0..6 {
+                let v = c.u64();
+                let v = u32::try_from(v).map_err(|_| format!("a stage-in region of {v}"))?;
+                put32(mem, at(0x28, STAGE_IN + 4 * k), v);
+            }
         }
         C_CS_DISPATCH => {
             let groups = c.u32() != 0;
@@ -448,11 +440,13 @@ fn command(
     }
     let w0 = r32(0x18, 0);
     cmd.barrier = sets_barrier(w0);
-    if let Some(region) = cpu.and_then(|c| c.state.get(&C_CS_STAGE_IN_REGION)) {
-        if by_kernel(w0) {
-            return Err("a stage-in region set on the CPU, then a kernel's reset, set_barrier or clear_barrier, is not implemented".into());
-        }
-        cmd.state.insert(C_CS_STAGE_IN_REGION, region.clone());
+    let region: Vec<u32> = (0..6).map(|k| r32(0x28, STAGE_IN + 4 * k)).collect();
+    if region.iter().any(|&v| v != 0) {
+        let mut w = Wr::default();
+        region.iter().for_each(|&v| {
+            w.u64(v as u64);
+        });
+        cmd.state.insert(C_CS_STAGE_IN_REGION, w.0);
     }
     let grid = [r32(0x18, 0x14), r32(0x18, 0x18), r32(0x18, 0x1c)];
     let local = [r32(0x18, 0x20), r32(0x18, 0x24), r32(0x18, 0x28)];
@@ -844,7 +838,10 @@ impl State {
 
     /// Commits the command buffer so far, waits for it, and starts `cb` over: GPU-encoded commands are then in
     /// memory. Mirrors the commands reached go up before and come back after, as around a whole command buffer.
-    pub(super) fn icb_flush(&self, q: &CommandQueue, cb: &mut CommandBuffer) -> Res<()> {
+    /// What fails here is the work before the command `cb_commit` is at, so an error names not that one, but the one that
+    /// used a resource where Metal allows none (`invalid_at`), or none.
+    pub(super) fn icb_flush(&mut self, q: &CommandQueue, cb: &mut CommandBuffer, invalid_at: Option<u32>) -> Res<()> {
+        let at = std::mem::replace(&mut self.at_command, failed::NO_COMMAND);
         let mirrors: Vec<Mirror> = if self.mirror_all() {
             self.mirrors.values().cloned().collect()
         } else {
@@ -859,7 +856,9 @@ impl State {
         done.wait_until_completed().map_err(err("wait"))?;
         self.icb_wait_ns.set(self.icb_wait_ns.get() + t.elapsed().as_nanos() as u64);
         if !matches!(done.status(), CommandBufferStatus::Completed) {
-            return Err("the work before a GPU-encoded indirect command buffer's execution failed on the GPU".into());
+            let (code, command, why) = failed::on_gpu(done.error(), invalid_at);
+            (self.failed_code, self.at_command) = (code, command);
+            return Err(format!("the work before GPU-encoded indirect commands or a sparse mapping: {why}"));
         }
         for m in &mirrors {
             m.to_host();
@@ -867,6 +866,7 @@ impl State {
         if self.log {
             eprintln!("mtlvk: committed and waited before reading GPU-encoded commands");
         }
+        self.at_command = at;
         Ok(())
     }
 }
@@ -955,6 +955,10 @@ mod tests {
         (C_CS_DISPATCH, w.0)
     }
 
+    fn region(origin: [u64; 3], size: [u64; 3]) -> (u32, Vec<u8>) {
+        (C_CS_STAGE_IN_REGION, origin.iter().chain(&size).flat_map(|v| v.to_le_bytes()).collect())
+    }
+
     #[test]
     fn what_the_cpu_encodes_reads_back() {
         let draw = |ty: u32| {
@@ -973,7 +977,7 @@ mod tests {
             pipeline: Some(4),
             buffers: BTreeMap::from([((KERNEL, 0), (3, 4)), ((KERNEL, 3), (8, 0))]),
             tgmem: BTreeMap::from([(1, 64)]),
-            state: BTreeMap::from([(C_CS_STAGE_IN_REGION, vec![1; 48])]),
+            state: BTreeMap::from([region([1, 2, 3], [4, 5, 6])]),
             barrier: true,
             ..Cmd::default()
         };
@@ -1013,30 +1017,34 @@ mod tests {
         let mut want = Wr::default();
         want.u32(3).u32(12).u32(6).u32(1).u32(0);
         assert_eq!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap().work, Some((C_RE_DRAW, want.0)));
-        // the CPU's region, then a kernel's reset or barrier, also a reset hidden by the set_barrier after it (g15s and
-        // g17s): refused, until the CPU sets the region again, which keeps the barrier
+        // a stage-in region: a kernel's barrier words (g15s and g17s) leave it, whoever set it and whatever the CPU's
+        // barrier does, its reset clears it, and the last one set is read
         let d = desc(T_DISPATCH);
         let (_, fields, len) = layout(false, 8).unwrap();
         let mut mem = vec![0; len as usize];
-        let cpu = Cmd { state: BTreeMap::from([(C_CS_STAGE_IN_REGION, vec![1; 48])]), ..Cmd::default() };
-        for (word, barrier) in [(CDM_BARRIER, false), (0x6000_217c, true), (0x6000_1160, true)] {
-            put32(&mut mem, place(&fields, 0x18, 1, 0), word);
-            assert!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap_err().contains("stage-in region"), "{word:#x}");
-            assert_eq!(read(&mem, &fields, &d, 1, None).unwrap().barrier, barrier);
-            // a barrier of the CPU's does not hide it either
-            for (kind, on) in [(C_CS_BARRIER, true), (C_ICB_CLEAR_BARRIER, false), (C_CS_BARRIER, barrier)] {
-                if kind == C_CS_BARRIER && !on {
-                    continue;
-                }
-                put(&mut mem, &fields, &d, 1, (kind, &[]), &mut Fixed).unwrap();
-                assert!(read(&mem, &fields, &d, 1, Some(&cpu)).is_err(), "{word:#x} {kind}");
-                assert_eq!(read(&mem, &fields, &d, 1, None).unwrap().barrier, on);
+        let kernel = |mem: &mut [u8], words: [u32; 6]| {
+            for (k, v) in words.into_iter().enumerate() {
+                put32(mem, place(&fields, 0x28, 1, STAGE_IN + 4 * k as u32), v);
             }
-            put(&mut mem, &fields, &d, 1, (C_CS_STAGE_IN_REGION, &[1; 48]), &mut Fixed).unwrap();
-            assert_eq!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap(), Cmd { barrier, ..cpu.clone() });
+        };
+        let with = |r: Option<(u32, Vec<u8>)>, barrier: bool| Cmd { state: r.into_iter().collect(), barrier, ..Cmd::default() };
+        for (word, barrier) in [(CDM_BARRIER, false), (0x6000_217c, true), (0x6000_1160, true)] {
+            let (k, body) = region([1, 0, 2], [4, 1, 1]);
+            put(&mut mem, &fields, &d, 1, (k, &body), &mut Fixed).unwrap();
+            put32(&mut mem, place(&fields, 0x18, 1, 0), word);
+            assert_eq!(read(&mem, &fields, &d, 1, None).unwrap(), with(Some((k, body.clone())), barrier), "{word:#x}");
+            for (kind, on) in [(C_CS_BARRIER, true), (C_ICB_CLEAR_BARRIER, false)] {
+                put(&mut mem, &fields, &d, 1, (kind, &[]), &mut Fixed).unwrap();
+                assert_eq!(read(&mem, &fields, &d, 1, None).unwrap(), with(Some((k, body.clone())), on), "{word:#x} {kind}");
+            }
+            kernel(&mut mem, [7, 8, 9, 3, 2, 1]);
+            assert_eq!(read(&mem, &fields, &d, 1, None).unwrap(), with(Some(region([7, 8, 9], [3, 2, 1])), false));
+            // what the CPU set before does not come back
+            kernel(&mut mem, [0; 6]);
+            assert_eq!(read(&mem, &fields, &d, 1, Some(&with(Some((k, body)), false))).unwrap(), Cmd::default());
         }
-        put(&mut mem, &fields, &d, 1, (C_ICB_CLEAR_BARRIER, &[]), &mut Fixed).unwrap();
-        assert_eq!(read(&mem, &fields, &d, 1, Some(&cpu)).unwrap(), cpu);
+        let (k, body) = region([0; 3], [1 << 32, 1, 1]);
+        assert!(put(&mut mem, &fields, &d, 1, (k, &body), &mut Fixed).unwrap_err().contains("stage-in region"));
         // refused: sizes no command holds
         for (kind, body) in [dispatch(1, [1 << 20, 1, 1], [1 << 12, 1, 1]), dispatch(1, [1, 1, 1], [0, 1, 1])] {
             assert!(put(&mut mem, &fields, &d, 1, (kind, &body), &mut Fixed).is_err());
@@ -1053,6 +1061,8 @@ mod tests {
         assert!(unsupported_encoding(b"x air.reset_render_command y").is_some());
         assert!(unsupported_encoding(b"air.set_cull_mode_render_command").is_some());
         assert_eq!(unsupported_encoding(b"air.reset_compute_command air.command_buffer air.buffer"), None);
+        assert_eq!(unsupported_encoding(b"air.set_stage_in_region_compute_command"), None);
+        assert!(unsupported_encoding(b"air.set_imageblock_size_compute_command").is_some());
     }
 
     #[test]

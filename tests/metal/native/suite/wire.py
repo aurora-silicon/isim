@@ -25,6 +25,8 @@ C_AS_BEGIN, C_AS_BUILD, C_AS_REFIT, C_AS_COPY, C_AS_END, C_CS_AS, C_CS_IFT = 61,
 P_WAIT, P_CHECK_TEX, P_CHECK_BUF, P_PATCH, P_NOTE, P_REQUIRE = 0x10001, 0x10002, 0x10003, 0x10004, 0x10005, 0x10006
 # {label, u32 offset, u32 length, expected}: the last sparse request's reply holds expected at offset (suite.rs)
 P_CHECK_REPLY = 0x10007
+P_INSTEAD = 0x10076     # {u32 sampler property, u32 0, expected}: the next texture check's other picture
+LOD_BIAS, REDUCTION = 0, 1    # its sampler properties
 C_CS_BEGIN, C_CS_PIPELINE, C_CS_BUFFER, C_CS_BYTES, C_CS_TEXTURE, C_CS_SAMPLER, C_CS_TGMEM = 10, 11, 12, 13, 14, 15, 16
 C_CS_DISPATCH, C_CS_BARRIER, C_CS_USE, C_CS_END, C_CS_BUFFER_OFFSET, C_CS_DISPATCH_INDIRECT = 17, 18, 19, 20, 21, 22
 # what the command buffer reaches without a command naming it (argument buffers, used heaps); metalhostd sends it last
@@ -560,7 +562,7 @@ def cs_imageblock(width, height):
 # {u64 scope, u32 after, u32 before}). MTLBarrierScope: 1 buffers, 2 textures; MTLRenderStages: 1 vertex, 2 fragment,
 # 4 tile, 8 object, 16 mesh.
 C_RE_BARRIER = 97
-RS_VERTEX, RS_FRAGMENT = 1, 2
+RS_VERTEX, RS_FRAGMENT, RS_MESH = 1, 2, 16
 
 
 def re_barrier(after, before, scope=3):
@@ -568,15 +570,15 @@ def re_barrier(after, before, scope=3):
 
 
 # Occlusion queries (linux/mtlvk/src/conn/visibility.rs): the visibilityResultBuffer of the next render pass
-# {u64 buffer, u32 MTLVisibilityResultType, u32 pad}, and setVisibilityResultMode:offset: in it {u64 offset, u32 mode,
-# u32 pad}. VISIBLE is what a result that could not be counted answers.
+# {u64 buffer, u32 MTLVisibilityResultType, u32 goes on}, and setVisibilityResultMode:offset: in it {u64 offset, u32 mode,
+# u32 pad}.
 C_VISIBILITY_BUFFER, C_RE_VISIBILITY = 113, 114
 VIS_OFF, VIS_BOOLEAN, VIS_COUNTING = 0, 1, 2
-VISIBLE = 0x10000
 
 
-def visibility_buffer(buf, accumulate=False):
-    return cmd(C_VISIBILITY_BUFFER, u64(buf) + u32(int(accumulate), 0))
+def visibility_buffer(buf, accumulate=False, goes_on=False):
+    """Before a pass. goes_on: the pass is another encoder of the last pass's parallel encoder."""
+    return cmd(C_VISIBILITY_BUFFER, u64(buf) + u32(int(accumulate), int(goes_on)))
 
 
 def visibility(mode, offset=0):

@@ -27,6 +27,8 @@
 #define VKMTL_FEATURE_EVENT_WAIT 0x20u
 // occlusion queries: VKMTL_C_VISIBILITY_BUFFER and VKMTL_C_RE_VISIBILITY (linux/mtlvk/src/conn/visibility.rs)
 #define VKMTL_FEATURE_VISIBILITY 0x40u
+// VKMTL_QUEUE_ABANDON
+#define VKMTL_FEATURE_QUEUE_ABANDON 0x80u
 // the Metal 4 lane's bits are 0x100..0x8000. A render encoder's memory barriers (VKMTL_C_RE_BARRIER)
 #define VKMTL_FEATURE_RE_BARRIER 0x200u
 // sparse resources (requests 76-79, commands 95-96; linux/mtlvk/src/conn/sparse.rs): only send them where HELLO's
@@ -114,6 +116,16 @@ typedef struct {
 //   VKMTL_CARRY_SAMPLERS at VKMTL_CARRY_SAMPLER_AT in the handshake's buffer, and the descriptor's lodMaxClamp is the float
 //   whose bits are VKMTL_CARRY_SAMPLER_TAG | the header's id << 7 | the slot (4e37 and more). metalhostd takes all three
 //   values from the slot and frees it.
+// * VKMTL_CARRY_PARALLEL: the stream holds each render encoder of a parallel render encoder as an encoder of its own, and
+//   nothing says that they are one pass. The first call of the second one and of each later one is updateFence:afterStages:
+//   of the carrier fence with stages VKMTL_CARRY_FENCE_PARALLEL: its visibility results add to the ones of the encoders
+//   before it (VKMTL_C_VISIBILITY_BUFFER). The encoder of a resumed Metal 4 pass says the same.
+// * VKMTL_CARRY_FAILURES: of a failed command buffer's NSError only the domain and the code reach the client, and Apple's
+//   code here lets no code through but Internal and Timeout (vk_cb_error, vkmtl.m). So metalhostd writes what it knows to
+//   one of the VKMTL_CARRY_FAILURE_SLOTS vkmtl_carry_failure at VKMTL_CARRY_FAILURE_AT in every handshake's buffer, in
+//   turn, before the command buffer completes. The client finds its own by the command buffer's GPU times, which it hears
+//   as it completes: metalhostd gives no two failed ones the same. A record that is overwritten before it is read is lost,
+//   and the error is the plain one.
 #define VKMTL_CARRY_MAGIC "x86Sim carry\0\0\0\1"  // the first 16 bytes
 #define VKMTL_CARRY_VERSION 1u
 #define VKMTL_CARRY_DISPATCH_TYPE 1u
@@ -125,7 +137,9 @@ typedef struct {
 #define VKMTL_CARRY_SAMPLER 64u
 #define VKMTL_CARRY_OFFERS 128u  // the header's offers are answered
 #define VKMTL_CARRY_MAX_BUFFER 256u  // the header's maxBuffer is answered: maxBufferLength
-#define VKMTL_CARRY_BUFFER_LENGTH 4096u
+#define VKMTL_CARRY_PARALLEL 512u
+#define VKMTL_CARRY_FAILURES 1024u
+#define VKMTL_CARRY_BUFFER_LENGTH 8192u
 typedef struct {
 	char magic[16];      // VKMTL_CARRY_MAGIC (client)
 	uint32_t version;    // VKMTL_CARRY_VERSION (client)
@@ -150,6 +164,18 @@ typedef struct {
 #define VKMTL_CARRY_SAMPLER_TAG 0x7e000000u
 #define VKMTL_CARRY_SAMPLER_MASK 0xff800000u
 #define VKMTL_CARRY_IDS 4096u
+typedef struct {
+	uint64_t seq;        // 0 while metalhostd writes the record and where none is, else the number of this failure alone
+	uint64_t start, end; // the command buffer's GPU times, in ns
+	uint32_t code;       // the MTLCommandBufferError
+	uint32_t encoder;    // which of the encoders failed, by their order, or VKMTL_CARRY_NO_ENCODER where that is not known
+	uint32_t encoders;   // how many encoders it has: a parallel render encoder is one, Metal's own progress blits are none
+	uint32_t pad;
+	char text[472];      // why, UTF-8, always ended by a 0
+} vkmtl_carry_failure;
+#define VKMTL_CARRY_NO_ENCODER 0xffffffffu
+#define VKMTL_CARRY_FAILURE_AT 4096u  // past the samplers' slots
+#define VKMTL_CARRY_FAILURE_SLOTS 8u
 #define VKMTL_CARRY_SCOPE_TAG 0xc000u  // scope & 0xff00
 #define VKMTL_CARRY_TAG (1ull << 63)
 #define VKMTL_CARRY_STRIDE_SHIFT 40
@@ -169,6 +195,7 @@ typedef struct {
 #define VKMTL_CARRY_FENCE_RBAR 0xa5c00000u  // | (scope & 7) << 10 | (after & 0x1f) | (before & 0x1f) << 5
 #define VKMTL_CARRY_FENCE_AMPLIFY 0xa5d00000u  // | count | 256 with view mappings
 #define VKMTL_CARRY_FENCE_AMPMAP 0xa5e00000u  // | view << 17 | viewport offset << 12 | render target offset
+#define VKMTL_CARRY_FENCE_PARALLEL 0xa5f00000u
 // MTLStages in 10 bits: Vertex, Fragment, Tile, Object, Mesh (bits 0-4) as they are, ResourceState, Dispatch, Blit,
 // AccelerationStructure, MachineLearning (bits 26-30) at bits 5-9. A set with any other bit (MTLStageAll is
 // NSIntegerMax) is every stage, 0x3ff, which unpacks as MTLStageAll.
@@ -255,6 +282,10 @@ enum {
 	VKMTL_EVENT_WAIT = 131,
 	// {u64 wait} (no reply): the wait ends (a timeout is the client's). Its answer may already be on its way.
 	VKMTL_EVENT_WAIT_CANCEL = 132,
+	// {u64 queue} (no reply): the app the queue is of is gone. Its command buffers that wait for an event or for others
+	// before them end now, with VKMTL_EV_CB_DONE and an error, and nothing in them from the wait on runs; what is at the
+	// GPU, a part before the wait too, runs to its end. Only where HELLO offered VKMTL_FEATURE_QUEUE_ABANDON.
+	VKMTL_QUEUE_ABANDON = 133,
 	// a tile render pipeline (linux/mtlvk/src/conn/tile.rs): {u64 id, u64 tile function, 8 x u32 colour pixel formats
 	//  (0: none), u32 rasterSampleCount, u32 threadgroupSizeMatchesTileSize} -> {0, u32 pad, u32 size, u32 alignment} of
 	//  the tile function's explicit imageblock struct (0, 0: it has none), or {i32 status, u32 pad, err}
@@ -358,7 +389,8 @@ enum {
 
 	// async from mtlvk: {u64 cb, u32 status (MTLCommandBufferStatus), u32 error (MTLCommandBufferError: Internal
 	//  or Timeout, vkmtl.m vk_cb_error says why no other),
-	//  double gpuStart, double gpuEnd}
+	//  double gpuStart, double gpuEnd}, and for a failed one {u32 code (the MTLCommandBufferError a device gives), u32 command
+	//  (the one that failed, by its number in VKMTL_CB_COMMIT, or 0xffffffff), u32 len, u32 0, char why[len]}
 	VKMTL_EV_CB_DONE = 100,
 	// async from mtlvk: {u64 wait, u64 value (the event's), u32 status (1 reached, 2 the event is gone), u32 pad}: a
 	// VKMTL_EVENT_WAIT's one answer
@@ -422,7 +454,10 @@ enum {
 	// vkmtl_tile_pass: the same pass with explicit tile requirements. A separate command
 	// keeps an older server from ignoring a tail it does not understand.
 	VKMTL_C_RENDER_PASS_TILE = 112,
-	// {u64 buffer, u32 MTLVisibilityResultType, u32 pad}: the visibilityResultBuffer of the render pass that comes next
+	// {u64 buffer, u32 MTLVisibilityResultType, u32 goes on}: the visibilityResultBuffer of the render pass that comes
+	// next, sent where the pass sets a mode. "goes on" is 1 for a pass that is another encoder of the parallel render
+	// encoder of the last pass that had one, or the rest of a suspended one (VKMTL_CARRY_PARALLEL): results at an offset
+	// both set add up.
 	VKMTL_C_VISIBILITY_BUFFER = 113,
 	// {u64 offset, u32 MTLVisibilityResultMode, u32 pad}: setVisibilityResultMode:offset:, among a pass's commands
 	VKMTL_C_RE_VISIBILITY = 114,

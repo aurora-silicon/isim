@@ -5,8 +5,8 @@ worker can send it?
     python3 -B contract.py WORKER CHIP... --driver KIT/libvulkan_aurora-%s.so
     python3 -B contract.py WORKER [LABEL...] --accept 'ISR1 ISR2 01 ... ISC1 CH ...'
 
-WORKER is the worker's tests/metal/native directory, or a tree that holds one (a pinned snapshot
-~/scratch/modern/live/<key>, an isim checkout). The worker states its side in compute.CONTRACT: every accept token a
+WORKER is the worker's tests/metal/native directory, or a tree that holds one (a pinned snapshot,
+an isim checkout). The worker states its side in compute.CONTRACT: every accept token a
 recipe can need and what the worker sends a driver that does not name it. A worker from before compute.CONTRACT is
 read by its shape: ISC1, its ACCEPT_FORMS and CF, which it refuses by name, and, where it has MAX_THREADS and no
 max_threads() (cf2cd30d), T1, which it sends every driver. The driver's side is its isim_recipe_accept string, the
@@ -134,9 +134,9 @@ def main(argv=None):
         print(f"{chip}: accept {accept!r}{where}" if accept is not None
               else f"{chip}: no accept string{where}: an ISR1-only driver")
         # Keep unlabelled and unknown targets conservative.
-        target = {"RI92": ("g15s",), "RQ3": ("g17s",), "IF3": ("g15s", "g17s"),
-                  "IF3H": ("g16g", "g17p"), "IB3": ("g17s",), "IB3G": ("g15s", "g16g", "g17p")}
-        required = [row for row in contract if chip not in ("g15s", "g16g", "g17p", "g17s")
+        g15, g16, m5 = ("g15g", "g15s"), ("g16g", "g17p"), ("g17g", "g17s")
+        target = {"RI92": g15, "RQ3": m5, "IF3": g15 + m5, "IF3H": g16, "IB3": m5, "IB3G": g15 + g16}
+        required = [row for row in contract if chip not in g15 + g16 + m5
                     or chip in target.get(row[0], (chip,))]
         lacks = missing(required, accept)
         for row in lacks:

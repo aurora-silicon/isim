@@ -2,7 +2,7 @@
 
 from batch import channels as write_channels
 from bindings import COLOUR_PARTITIONS, loader_mask
-from extract import CHIPS
+from extract import CHIPS, isa_of
 from isr2_targets import VALUE, lanes_of, tile_format
 from relocate import BRANCHES, instructions, isa
 
@@ -38,7 +38,7 @@ def write_lanes(target):
 
 def tile_accesses(chip, code, mesa):
     """Yield (pc, form, name, size, fields) of every LLDCOL and LSTCOL."""
-    decoder, walker = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, walker = isa(mesa, isa_of(chip))
     yield from instructions(code, decoder, walker, TILE_OPS)
 
 
@@ -46,9 +46,10 @@ def static_offset(fields, samples):
     """Whether field 57 is an access's whole offset in the sample.
 
     applegpu-nt 27.3 on g15s and g17s: an access with a register in its offset has field 65 = 2, field 69 = 1 and a
-    value in field 58; every other one has 1, 0 and 0. Field 43 = 1 only says that no register is involved at all: a
-    multisampled access has 0 there, because a register picks its sample. With one sample there is none to pick."""
-    return (fields[65], fields[58], fields[69]) == (1, 0, 0) and (fields[43] == 1 or samples > 1)
+    value in field 58; every other one has 1, 0 and 0. Field 43 is the constant mask of the samples or colours it covers
+    (img.write(o, at, 0xf) has 15, none named 1), and 0 where a register picks them. With one sample there is none to
+    pick, and a mask with that sample covers it, whatever else it names."""
+    return (fields[65], fields[58], fields[69]) == (1, 0, 0) and (fields[43] & 1 == 1 or samples > 1)
 
 
 # An explicit imageblock's data (imageblock_layout_explicit, [[imageblock_data]]) lives in private integer
@@ -112,7 +113,12 @@ def imageblock_struct(directory, chip, pipeline, tile, accept):
     from meshcull import triple
     from dynamic import IMAGEBLOCK, tile_strip
     path = directory / ("tile.air" if tile else "fragment.air")
-    if not path.is_file() or b"air.imageblock_data_size" not in path.read_bytes():
+    if not path.is_file():
+        # Only stages with dynamic libraries have no AIR of their own here (batch.compile_one).
+        if (tile or "fragment_function" in pipeline) and not (directory / "dylib0.metallib").is_file():
+            raise ValueError(f"no {path.name} to look for an explicit imageblock in")
+        return 0, 0
+    if b"air.imageblock_data_size" not in path.read_bytes():
         return 0, 0
     targets = pipeline["color_attachments"]
     if not (chip == "g15s" or tile_strip(chip, accept)) or IMAGEBLOCK not in accept[1]:
@@ -229,7 +235,7 @@ def relocate_tiles(chip, code, pipeline, mesa):
     # subset: an attachment it only reads ([[color(n)]]), or a no-op blend.
     stored = tile_stores(chip, code, pipeline, mesa, dict(enumerate(source)))
 
-    decoder, _ = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, _ = isa(mesa, isa_of(chip))
     output = bytearray(code)
     for pc, form, name, size, fields in tile_accesses(chip, code, mesa):
         rt = source.index(fields[57])
@@ -461,8 +467,9 @@ def order_on_pair_zero(ops, tiles):
     if any(op[0] > end for op in ops if op[2] in PIXEL_OPS) or any(pc > end for pc in tiles):
         raise ValueError("unsupported MRT pixel protocol: pixel operation or tile access after the final release")
     # A branch back over the final release would run it twice; one at or after
-    # it may only leave (end of program, a discard's exit).
-    if any(op[2] in BRANCHES and op[0] >= end and not (direct_forward(op) and branch_target(op) > op[0])
+    # it may only leave (end of program, a discard's exit) or stay behind it
+    # (a loop in a library function, whose code follows main's).
+    if any(op[2] in BRANCHES and op[0] >= end and not (direct_forward(op) and branch_target(op) > end)
            for op in ops):
         raise ValueError("unsupported MRT pixel protocol: branch back over the final release")
     for op in ops:
@@ -480,7 +487,7 @@ def pixel_protocol_rewrite(chip, code, release, mesa, constant=b"", two_runs=Fal
         raise ValueError("unsupported AGX target")
     if mesa is None:
         raise ValueError("pixel protocol rewrite requires --mesa")
-    decoder, walker = isa(mesa, "agx3c" if chip == "g17s" else "agx3b")
+    decoder, walker = isa(mesa, isa_of(chip))
     if constant and any(instructions(constant, decoder, walker, PIXEL_OPS)):
         raise ValueError("pixel operation in the constant program")
     ops, tiles, marks = [], [], []

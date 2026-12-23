@@ -1,4 +1,5 @@
-"""Runs the AIR text of tile functions and kernels on the CPU, for test_tile_air.py: the few instructions those use.
+"""Runs the AIR text of tile functions, kernels and fragment functions on the CPU, for test_tile_air.py and
+test_tile_draw.py: the few instructions those use.
 
 A threadgroup's threads run one phase at a time, from barrier to barrier. What a thread writes to device or threadgroup
 memory stays its own until a barrier whose flags name that memory (or the end of its threadgroup), so a barrier with too
@@ -269,6 +270,9 @@ class Function:
                 steps.append((place(at, types)[0], kind, self.operand(kind, index)))
             return lambda r, t: (lambda p: (p[0], p[1] + fixed + sum(
                 step * signed(kind, index(r)) for step, kind, index in steps)))(base(r))
+        if op == "inttoptr":        # an address the test gave: its `special` knows the memory there
+            address = self.operand("i64", take_type(rest)[1].split(" to ")[0])
+            return lambda r, t: t.special["inttoptr"](address(r))
         if op in ("bitcast", "zext", "sext", "trunc", "fptrunc", "fpext", "sitofp", "uitofp", "fptoui", "fptosi"):
             m = re.fullmatch(r"(.*) to (.*)", rest)
             kind, value = take_type(m[1])
@@ -437,7 +441,7 @@ class Module:
         for m in re.finditer(r"^define [^@\n]*@([\w.]+)\(([^\n]*)\)[^()\n]*\{\n(.*?)^\}$", text, re.M | re.S):
             self.functions[m[1]] = Function(self, split(m[2]), m[3])
         nodes = dict(re.findall(r"^!(\d+) = (?:distinct )?!\{(.*)\}$", text, re.M))
-        root = re.search(r"^!air\.kernel = !\{!(\d+)\}$", text, re.M)[1]
+        root = re.search(r"^!air\.(?:kernel|fragment) = !\{!(\d+)\}$", text, re.M)[1]
         self.name, attributes = re.search(r"\* @([\w.]+), !\d+, !(\d+)$", nodes[root]).groups()
         self.arguments = []
         for i, n in enumerate(re.findall(r"!(\d+)", nodes[attributes])):

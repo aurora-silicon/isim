@@ -120,7 +120,8 @@ Source: applegpu-nt 27.3 (`tile_render_pipelines` scripts) for g15s, g16g, g17p 
   It renames the tile object's section to `__fragment` and changes the program's `pixwait`/`pixrel`
   `0x300` to `0x3ff`, so the program owns the gate and every pixel class (`ISIM_RECIPE_OWNS_PIXEL`). That
   orders it after every earlier fragment of its pixel and before every later one, at least as strictly as
-  Apple's class 8. The reply is a render pair with linkage version 2 (`02 00 04 00 00 00 00`) and record
+  Apple's class 8. The reply is a render pair with linkage version 2 (`02 00 04 00 00 00 00`, or `02 02 05 00 00 00 00`
+  where the vertex function writes the layer) and record
   DISPATCH (0x14, `ISR2.md`). A tile program that stores to device memory gets PIXEL flag
   `ISIM_RECIPE_WRITES_MEMORY`.
 * **The runtime** (metal2vulkan `render/agx.rs`) imports the pair. It looks up `isim_cmd_dispatch_tile` in
@@ -131,7 +132,7 @@ Source: applegpu-nt 27.3 (`tile_render_pipelines` scripts) for g15s, g16g, g17p 
   2. sets the viewport and scissor to the render area rounded up to whole tiles (as Apple's scissor; the
      hardware scissor stays clipped to the framebuffer), rasterization on, fill, no cull, no depth bias,
      1x1 fragment shading rate, sample mask all, no depth, stencil or depth-bounds test, triangle list;
-  3. draws 3 vertices, 1 instance;
+  3. draws the triangle's 3 vertices or the strip's 4, with one instance for each layer of the pass;
   4. restores the dynamic state.
 
   A tile pipeline outside `isim_cmd_dispatch_tile`, or a dispatch without one, is refused by name in
@@ -146,14 +147,15 @@ the earlier render's 3D) is unaffected.
 | What | Where | Message |
 |---|---|---|
 | driver without record 14 | worker | `driver accepts no tile dispatch (ISR2 record 14)` |
-| `rasterSampleCount` > 1 | worker | `tile render pipeline with rasterSampleCount N: multisampled tile dispatch is not imported` |
+| `rasterSampleCount` > 1, on a driver without `TMS` | worker | `tile render pipeline with rasterSampleCount N: driver accepts no tile dispatch in a pass with several samples a pixel (TMS)` |
+| `rasterSampleCount` > 1, and the function has no threadgroup barrier and no threadgroup memory | runtime | `a tile function without a threadgroup barrier or threadgroup memory in a pass with several samples a pixel: some of its threads would run twice` |
 | function constants on the tile function | worker | `tile function constants are not imported` |
 | `[[threadgroup(n)]]` arguments, on a driver without `TC` and `TG1`/`TG2` | worker | `unsupported tile threadgroup memory (...)` |
 | `threadgroup_barrier` in a tile function, on a driver without `TC` and `TG1`/`TG2` | worker | `tile function with a threadgroup barrier: ...` |
 | an explicit imageblock on a driver without record 15; one that is multisampled, has no colour attachment, is over the size limit, or needs more than eight attachments with the colours; one beside other than one opaque BGRA8 target or with 16-byte aligned members, on a driver without `IBC` | worker | `explicit imageblock ...`, `N colours and an explicit imageblock of ...` |
 | `threadsPerTile` other than the pass's tile | Borealis | `threadsPerTile is not the pass's tile size`. The pass's tile is the largest of 32x32, 32x16 and 16x16 that fits the device's tile budget (`agx_select_tile_size`); one BGRA8Unorm attachment at one sample is 32x32. The simulator client's render encoder answers 0 for both |
 | a storing tile function over a framebuffer with partial tiles | Borealis | Requires the strip (DISPATCH v2) on a full single-sample BGRA8Unorm surface, 32×32 tiles, no depth or stencil |
-| layered or multiview passes, multisampled passes | Borealis | `a layered or multiview render pass`, `a multisampled render pass` |
+| a multiview pass; a pass with more than one layer, by a driver without `TLA` or with a tile function compiled for one; a pipeline whose `rasterSampleCount` is not the pass's | Borealis | `a multiview render pass`, `a layered render pass, and the tile function was compiled for one layer`, `the tile function is compiled for another number of samples than the pass has` |
 | conditional rendering, a counted visibility result, pipeline statistics or primitives-generated queries | Borealis | named in `isim_tile_dispatch_check` |
 | `dispatchThreadsPerTile` under vertex amplification or a rasterization rate map | mtlvk | `REFUSED: dispatchThreadsPerTile under vertex amplification or a rate map` |
 | a tile pipeline drawn by `draw*`, or a dispatch with a non-tile pipeline | runtime, Borealis | `isim_cmd_dispatch_tile (a tile render pipeline state draws only tile dispatches)`, `isim: tile dispatch without a tile pipeline` |
@@ -167,14 +169,114 @@ as draws. These are refused:
 | a colour format of which tile memory holds more than the attachment keeps (B5G6R5Unorm, A1BGR5Unorm, ABGR4Unorm, BGR5A1Unorm, RGB10A2Uint) | worker | `tile function that runs as a kernel between two passes: colour N of format F, of which tile memory holds more than the attachment keeps` |
 | a colour read after it is written, in a format whose rounding is not known | worker | the same start, `colour N read after it is written, as T in format F` |
 | imageblock accesses in an outlined function or through an atomic, a barrier whose flags are not constant, and other forms `tile_air.py` does not know | worker | the same start, then what it is |
+| in a pass with several samples: a load, a count or a mask by the colours of a pixel (`imageblock_data_rate::color`, `get_num_colors`, `get_color_coverage_mask`), which tile memory would have to keep across the two passes; an explicit imageblock | worker | the same start, `a load by the colours of a pixel (imageblock_data_rate::color)`, `the colours of a pixel (get_num_colors, get_color_coverage_mask)`, `an explicit imageblock with N samples a pixel` |
+| an explicit imageblock in a layered pass | runtime | `an explicit imageblock of N bytes in S pixel tiles after C colours of a pass with L layers` |
 | an explicit imageblock, on a driver without `IB`, or without `IBC` where the row above asks for it | worker | `tile function with an explicit imageblock ... as a kernel: this driver takes none (IB)` or `(IBC)` |
 | `threadsPerTile` that is empty or larger than the pass's tile; one that differs from it with `threadgroupSizeMatchesTileSize` or a `threads_per_grid` argument | runtime | `dispatchThreadsPerTile: threadsPerTile is ...`, `... threads_per_grid argument, and threadsPerTile below the pass's tile size` |
-| a threadgroup argument without memory, outside the pass's `threadgroupMemoryLength`, not in steps of 16 bytes, or sharing memory with another | runtime | `dispatchThreadsPerTile: a threadgroup argument ...`, `two threadgroup arguments share memory` |
-| a layered or multisampled pass; a texture argument that is an attachment of the pass; a counting visibility result | runtime | `dispatchThreadsPerTile: a tile function with a threadgroup barrier in a layered or multisampled pass`, `... that also binds an attachment of its pass as a texture`, the visibility interrupt's own refusal |
+| a threadgroup argument without memory, outside the pass's `threadgroupMemoryLength`, not in steps of 16 bytes, or sharing memory with another | runtime | `a threadgroup argument ...`, `two threadgroup arguments share memory` |
+| a layered pass, on a driver without `TLA`; a texture argument that is an attachment of the pass | runtime | `dispatchThreadsPerTile: a tile function with a threadgroup barrier, compiled for one layer, in a layered pass`, `... that also binds an attachment of its pass as a texture` |
 | partial tiles and a function that may read a colour or the explicit imageblock after it wrote it, or that reads a colour whose clear value, as its format keeps it, is not known (RG11B10Float, RGB9E5Float, BGR10_XR and others). What a thread past the edge reads of what it wrote in the same dispatch is not measured | runtime | `dispatchThreadsPerTile: ... that reads the imageblock in a pass whose last tiles are partial, where it may read what it wrote or a colour format whose clear value is not known` |
 | partial tiles and a function that reads the imageblock, if the level of an attachment (a colour, depth or stencil) is larger than the pass, loaded or cleared. What the pass's tiles hold past the edge is not measured then (`tile_refused_*_barrier`) | runtime | `... in a pass whose last tiles are partial and whose attachments are larger than it` |
-| partial tiles, and a function that runs as a draw and stores to memory, if the pass's smallest attachment ends inside the last tiles or `renderTargetWidth` cuts it so, and an attachment goes on there. Vulkan's render area ends with the smallest, and what tile memory holds past it is not measured then (`tile_refused_*_draw`) | runtime | `dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, in a pass whose last tiles are partial, where an attachment goes on past them` |
-| partial tiles: after such a kernel or anything else that interrupts the rendering, a function that runs as a draw and stores to memory, if the pass cleared a colour to other than zero or an attachment is larger than the pass. The rendering begun again loads its attachments: past the edge a colour then reads as zero or, beside a larger attachment, as something not known | runtime | `dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, after one with a barrier or another interruption of the pass, with partial tiles and a clear colour other than zero or an attachment larger than the pass` |
+| partial tiles, and a function that runs as a draw and stores to memory, if the pass's smallest attachment ends inside the last tiles or `renderTargetWidth` cuts it so, and an attachment goes on there. Vulkan's render area ends with the smallest, and what tile memory holds past it is not measured then (`tile_refused_*_draw`) | runtime | `dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, in a pass whose last tiles are partial, where an attachment goes on past them`. A function that stores only through an argument buffer runs, and the log has the text once (`tile_edges_argument`) |
+| partial tiles: after such a kernel or anything else that interrupts the rendering, a function that runs as a draw and stores to memory, if the pass cleared a colour to other than zero or an attachment is larger than the pass. The rendering begun again loads its attachments: past the edge a colour then reads as zero or, beside a larger attachment, as something not known | runtime | `dispatchThreadsPerTile: a tile function without a threadgroup barrier that writes memory, after one with a barrier or another interruption of the pass, with partial tiles and a clear colour other than zero or an attachment larger than the pass`. A function that stores only through an argument buffer runs here too (`tile_edges_argument_again`) |
+
+**Known limit, wrong without a refusal:** what an explicit imageblock holds is not carried from one encoder of a parallel
+render encoder to the next, or into a resumed pass. Each is a pass of its own to mtlvk, whose private attachments begin at
+zero, so a function that reads there what an earlier encoder wrote reads zero. mtlvk does not know that a pass goes on.
+
+## Threadgroup memory in a draw
+
+A fragment function may name `[[threadgroup(n)]]` arguments too: they are the memory of its own tile, which the pass's
+tile functions fill (a list of lights for each tile, say) or which fragments leave for each other. As the tile functions
+run as kernels between two renderings, that memory is a buffer of the pass's, `threadgroupMemoryLength` bytes for each
+tile, row by row. The fragment function reads and writes the buffer:
+
+- `tile_draw.py` rewrites the function's AIR: its threadgroup pointers become device pointers, with the atomics, fences
+  and copies that go with them, and a wrapper of the same name works out the tile from the position. The wrapper takes one
+  constant buffer more, in the highest slot the function leaves free: log2 of the tile's width, the tiles across the
+  pass, the bytes a tile has, log2 of the tile's height, and the address of each argument's place in the first tile. Apple's compiler makes the
+  code, for all four chips. A `TMEM` part at the end of the reply names the slot and the arguments.
+- The runtime fills that constant buffer in front of the draw (`set_tile_memory`), from the lengths and offsets
+  `setThreadgroupMemoryLength:offset:atIndex:` set. If a draw uses the memory before any tile function did, it clears it
+  to zero first, for which it ends the rendering once.
+- A pass that sets such a length and dispatches no tiles gets the tile size its encoder answered.
+
+| What is refused | Where | Message |
+|---|---|---|
+| a threadgroup argument that is an array, has a raster order group or depends on a function constant; threadgroup variables of the function's own; no buffer slot left; linked functions or dynamic libraries beside it; a call it does not know | worker | `fragment function with threadgroup memory: ...` |
+| an argument without memory, outside the pass's `threadgroupMemoryLength`, not in steps of 16 bytes, or sharing memory with another | runtime | as for a tile function |
+| a layered pass | runtime | `draw: a fragment function with threadgroup arguments in a layered pass` |
+| an argument in a later encoder of a parallel render encoder, or in a pass that goes on from a suspended one, where an earlier encoder of the pass set a length: each is a pass of its own to mtlvk, whose memory begins at zero, so metalhostd sends the later encoder's lengths as 0. This holds for tile functions too, also where they fill the memory first. An encoder that only sets a length runs | runtime | `a threadgroup argument has no memory (setThreadgroupMemoryLength:offset:atIndex:)`; metalhostd's log has the reason once |
+
+A draw of an indirect command buffer reads the memory like any other: mtlvk replays the buffer's commands as the encoder's
+own draws.
+
+Suite: `tile_read` (extended set). `test_tile_draw.py` runs each function as it is and rewritten.
+
+## Several samples a pixel
+
+A tile function in a multisampled pass still runs once for each pixel. It names the samples it means: `read(pos, i)` and
+`write(value, pos, mask)` take one sample's index or a mask of samples, and the forms without them mean sample 0 (Apple's
+compiler, all four chips: a write without a mask stores with the mask 1). `get_num_colors` and `get_color_coverage_mask`
+tell which samples share a colour (Metal Shading Language Specification, imageblock functions). The tile is 32x32 at two
+samples, 32x16 at four and 16x16 at eight, as Borealis lays tile memory out (`agx_select_tile_size`), so it need not be
+square.
+
+- **As a draw** (a function without a barrier or threadgroup memory): refused by name by the runtime. A pixel with samples
+  in two triangles gets a fragment of each, and the function runs twice there. The two triangles of the strip meet on its
+  diagonal. The single triangle, which the worker compiles for (a driver with `TMS`, DISPATCH version 1), is larger than
+  the pass, and the hardware cuts it into pieces. Measured on G15S: over a grid of W x H pixels the pieces meet on the
+  lines x/W + y/H = 1.25 and 0.4 x/W + y/H = 1.25. In a 64x64 pass the function ran twice for the 67 pixels with samples on
+  both sides of a line, with 2 and with 4 samples, and special register 39 (the table below) held the samples of one
+  piece. A draw over a grid twice as wide and high would keep both lines outside the pass.
+- **As a kernel** (a function that waits): the frame it works on has a value and a written mark for each sample. The
+  helper that carries the frame into tile memory and back loads one sample by its index and stores by a mask of samples.
+  The colour attachments are loaded and stored with all samples, so the pass resolves only at its end.
+- **Threadgroup memory in a draw** works as with one sample, with the pass's own tile.
+
+What the samples past the edge of the pass hold is taken to be what the one sample holds there: the clear value in
+each. That is not measured yet; `tile_samples_edges_*` and `tile_samples_wait_edges_*` show it.
+
+An application may name tiles of 16x16, 32x16 and 32x32 pixels here, and only the two square ones with one sample a pixel;
+the runtime refuses any other size. It may so ask for a smaller tile than Borealis takes, 16x16 with four samples for instance. A function that runs
+as a kernel then gets it, and so does threadgroup memory in a draw. One that runs as a draw is refused by the row on
+`threadsPerTile` above, and so it is in a layered pass that asks for 16x16 where Borealis takes a larger tile.
+
+**More than 8 bytes a sample.** After a kernel, or the clear of threadgroup memory in front of a pass's first draw that
+uses it, the pass goes on with its attachments loaded. With four samples on G15S, G16G and G17P, and with two on G17P,
+tile memory loses what a sample holds past 8 bytes when such a pass loads it (`agx_chip_uncovered_tile_ms_reload_defect`),
+so Borealis keeps the colours in memory instead and refuses every imported program in the pass by name: `the pass keeps
+its colours in memory, not in the tile`, and the command buffer fails. `tile_samples_wait_resolve_4x` and `_2x`
+have 12 bytes a sample: a kit for one of those chips has `tile_samples_wait_resolve_refused_4x` and `_2x` in their place
+(`sets/extended.txt`). A tile function that runs as a draw does not interrupt the pass and is not concerned.
+
+Suite: `tile_samples` (extended set). `test_tile_air.py` runs the functions with 1, 2, 4 and 8 samples, in whole and in
+partial tiles.
+
+## Layered passes
+
+In a pass with `renderTargetArrayLength` layers a tile function is taken to run once for each pixel of every layer, and
+its `[[render_target_array_index]]` is the layer it runs in. Apple's compiler takes the attribute in a tile function
+(special register 12, above); that every layer gets its run is inferred from that and not measured on macOS.
+
+- **As a draw:** a driver with `TLA` draws one instance for each layer. The worker then always takes the vertex function
+  that writes its instance as the layer, in a pass with one layer too, and says so in DISPATCH flag 4. A pipeline does not
+  know the layers of its pass.
+- **As a kernel:** each layer has a frame of its own, one behind the other, and so it is with the threadgroup memory of
+  its tiles, `threadgroupMemoryLength` bytes for each tile of each layer. The draws that carry the frame out of tile memory
+  and back have an instance for each layer; the kernel's dispatch is as deep as the pass has layers. `TILC` flag 32 says
+  that its programs do this.
+- **Several samples a pixel** go with it, in both forms.
+- **Partial tiles** follow the same rules as in a pass with one layer, in every layer.
+
+Refused by name (above): multiview passes, an explicit imageblock in a layered pass, and threadgroup memory in the draws of
+a layered pass.
+
+Field 43 of a tile store in Apple's program is the constant mask of the samples or colours it covers. In a pass with one
+sample every mask that has bit 0 writes the whole pixel, so the driver may place such a store like one without a mask
+(`tiles.static_offset`).
+
+Suite: `tile_layers` and `tile_refused` (extended set). `test_tile_air.py` runs the functions with several layers.
 
 ## Suite cases (`suite/cases/modern_tile_dispatch.py`)
 
@@ -223,8 +325,11 @@ it gets from a fragment's launch:
 | `thread_index_in_simdgroup`, `thread_index_in_quadgroup` | 7 | supplied: 0 to 31 in each SIMD group, the same run |
 | `simd_is_first()`, `simd_broadcast_first()` | 34 | supplied, as to any fragment |
 | `simdgroup_index_in_threadgroup` | 6 | **0 in every thread**, the same run |
+| `render_target_array_index` | 12, as a half | supplied: Borealis's background programs, and its fragments that store a spilled colour, read their layer there. `tile_layers_*` shows it for a tile function |
+| none: read for `get_num_colors` and `get_color_coverage_mask` in a multisampled pass | 39 | the samples the draw covers of the pixel, as Mesa's `load_sample_mask` reads it: all of them, except where the triangle is cut ("Several samples a pixel"; `tile_samples_colors_*` on G15S) |
 | `thread_index_in_threadgroup` = 6 * 32 + 7, `quadgroup_index_in_threadgroup` = 6 * 8 + 7 / 4 | 6 and 7 | repeats in every SIMD group |
 | `threads_per_threadgroup`, `threads_per_grid`, `simdgroups_per_threadgroup`, `quadgroups_per_threadgroup` and the `dispatch_` forms | 17, 18 | not known: refused by name |
+| the imageblock's `get_width` and `get_height` in a function that runs as a draw; one that runs as a kernel gets them from the pass | 29 | not known: refused by name |
 
 Metal sets no order for the index: "For a tile function, the thread index is not a linear mapping from the lx and ly
 values. Each thread in a tile function is guaranteed to get a unique index in the range [0, Sx * Sy)" (Metal Shading
@@ -257,8 +362,8 @@ What each part rests on:
 | On G15S the render command asks for the sum of both, as bytes per sample. The kernel turns bytes per sample times the tile's pixels into 2048-byte blocks and does nothing else with them on G15S, so every program keeps its imageblock stride and the UAPI is unchanged | drm/aurora `ClassicGeometry::new`; that the hardware then keeps the two apart is for `tile_local_fill` to show |
 | On G17S the render's fragment programs name both, `threadgroup_bytes` and `imageblock_bytes`, which the UAPI has and the kernel plans apart. The command keeps its bytes per sample | drm/aurora `drm_asahi_render_program`, `TileStorage` and `RenderDemand::include_fragment` |
 | The triangle runs every thread of whole tiles, the strip of partial ones too | `tile_edges` on M3 Pro, 17 December: 64x64 passed with both, 64x48 lost 115 stores with the triangle and none with the strip; no barrier in it. On M5 Pro the strip passed 47x49, 64x48 and 64x64 (22 December); its triangle has not been measured |
-| Of the pixels past the pass's edge tile memory holds the clear value from the start of the pass to its end, or zero where the pass loads the attachment (measured with textures that end at the pass's edge). No draw reaches them, and what a tile function's threads write there is dropped: a later dispatch still reads the clear value | `tile_edges_values`; first measured on M5 Pro, 22 December, 1,793 pixels of a 47x49 pass, BGRA8Unorm |
-| An M3 Pro (G15S) differs in one point: what a tile function that runs as a draw writes past the pass's edge stays readable there for the next such function until the pass ends. One that runs as a kernel (tile_air.py) neither leaves nor sees such a value. Every pixel inside the pass is the same. An app sees it only if a tile function writes past the edge and a later one in the same pass reads it back there. What macOS does on an M3 is not measured | `tile_edges_values`: `written` and `opposite` differ in those 1,793 pixels, the same bytes in two runs, 22 December |
+| Of the pixels past the pass's edge tile memory holds the clear value from the start of the pass to its end, or zero where the pass loads the attachment (measured with textures that end at the pass's edge). No draw reaches them, and what a tile function's threads write there is dropped: a later dispatch still reads the clear value. Metal promises none of this: the specification bounds an imageblock's coordinates by the tile and names no value past the attachment | measured on M5 Pro, 22 December, 1,793 pixels of a 47x49 pass, BGRA8Unorm (`tile_edges_values` before it left those pixels out) |
+| The other three chips (M3 Pro, M4, A18 Pro) differ in one point: what a tile function that runs as a draw writes past the pass's edge stays readable there for the next such function until the pass ends. One that runs as a kernel (tile_air.py) neither leaves nor sees such a value. Every pixel inside the pass is the same. An app sees it only if a tile function writes past the edge and a later one in the same pass reads it back there. What macOS does on any of them is not measured. `tile_edges_values` checks the pixels of the pass only | the same case before that: `written` and `opposite` differed in those 1,793 pixels, the same bytes in two runs on M3 Pro, 22 December; so they did in v14's runs on M4 and A18 Pro of the same day, each with the bytes of the other, while `cleared`, `drawn`, `loaded` and `loaded_clear` were right |
 | A barrier holds all threads of the tile when they come from one triangle, or from two that share a diagonal | **false**: it holds one SIMD group, 32 threads. `tile_local_barrier` with the triangle on M5 Pro and M3 Pro, 22 December: every wrong word lies in a whole 8x4 block |
 
 `GPU_METADATA` root field 18 comes with a threadgroup argument. Fields 32 and 33 do not: they describe the code (32

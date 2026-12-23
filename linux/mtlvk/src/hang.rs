@@ -141,11 +141,14 @@ pub fn committed(conn: usize, cb: u64, summary: Summary) -> u64 {
     token
 }
 
-/// The command buffer of `token` completed (`ok`) or failed.
-pub fn done(token: u64, ok: bool) {
+/// The command buffer of `token` completed (`ok`) or ended with `error`. One that its client dropped (NotRun) has not
+/// failed: it is named only if it was reported late.
+pub fn done(token: u64, ok: bool, error: Option<CommandBufferError>) {
     let Some(f) = FLIGHT.lock().unwrap_or_else(|e| e.into_inner()).remove(&token) else { return };
-    if f.reported || !ok {
-        eprintln!("{} mtlvk hang: {} cb {:#x} {} after {:.1} s", crate::conn::log_time(), who(f.conn), f.cb, if ok { "completed" } else { "FAILED" }, f.at.elapsed().as_secs_f64());
+    let dropped = !ok && error == Some(CommandBufferError::NotRun);
+    if f.reported || !(ok || dropped) {
+        let how = if ok { "completed" } else if dropped { "dropped" } else { "FAILED" };
+        eprintln!("{} mtlvk hang: {} cb {:#x} {how} after {:.1} s", crate::conn::log_time(), who(f.conn), f.cb, f.at.elapsed().as_secs_f64());
     }
 }
 

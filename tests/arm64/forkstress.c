@@ -7,7 +7,7 @@
 // it with `#define main forkstress_main` and a constructor thread that calls it, inject it with
 //   x86sim launch --console --env X86SIM_A64_DYLD_INSERT_LIBRARIES=<sim.env inserts>:<dylib> com.apple.Preferences
 // and read FORKSTRESS from the console (2026-11-13: 2-5 of 200 forks hung before the fork fixes, 0 of 2400 after).
-// FORKSTRESS_CORE=1: SIGQUIT a hung child first, for a systemd-coredump core (see ~/scratch/g1/corewhere.py).
+// FORKSTRESS_CORE=1: SIGQUIT a hung child first, for a systemd-coredump core.
 #include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>

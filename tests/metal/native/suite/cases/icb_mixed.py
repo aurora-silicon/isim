@@ -3,6 +3,7 @@ between one the CPU encoded and one a kernel did, and a render command that wait
 from cases.common import *  # noqa: F401,F403
 from cases.modern_icb import (FMT, FS_SWIZZLE, KS_ICB_ENCODE_COMPUTE, KS_ICB_WORKER, QUAD_IDX, check_u32, flagged, icb_encode,
                               icb_new, icb_reset, quad_corners, u32s)
+from cases.modern_compute import stage_element
 from struct import pack
 from wire import u64
 
@@ -184,34 +185,103 @@ def icb_render_barrier():
     return c
 
 
+KS_ICB_FETCH = """
+struct In { uint element [[attribute(0)]]; };
+kernel void @FN@(In in [[stage_in]], device uint *out [[buffer(1)]], uint t [[thread_position_in_grid]]) { out[t] = in.element; }
+"""
+KS_ICB_REGIONS = """
+struct Arg { command_buffer cmds [[id(0)]]; compute_pipeline_state pso [[id(1)]]; };
+kernel void @FN@(device Arg &a [[buffer(0)]], device uint *out [[buffer(1)]], device uint *elements [[buffer(2)]],
+                 uint i [[thread_position_in_grid]]) {
+    compute_command c(a.cmds, i);
+    if (i == 0) c.set_barrier();
+    if (i == 1) c.clear_barrier();
+    if (i == 2) c.set_stage_in_region(uint3(5, 0, 0), uint3(2, 1, 1));
+    if (i == 3) {
+        c.reset();
+        c.set_compute_pipeline_state(a.pso);
+        c.set_kernel_buffer(elements, 0);
+        c.set_kernel_buffer(out + 16 * 3, 1);
+        c.concurrent_dispatch_threads(uint3(6, 1, 1), uint3(6, 1, 1));
+    }
+}
+"""
 KS_ICB_RESET = """
 struct Arg { command_buffer cmds [[id(0)]]; compute_pipeline_state pso [[id(1)]]; };
-kernel void @FN@(device Arg &a [[buffer(0)]], device uint *out [[buffer(1)]]) {
+kernel void @FN@(device Arg &a [[buffer(0)]], device uint *out [[buffer(1)]], device uint *elements [[buffer(2)]]) {
     compute_command c(a.cmds, 0);
     c.reset();
     c.set_barrier();
     c.set_compute_pipeline_state(a.pso);
-    c.set_kernel_buffer(out, 0);
-    c.concurrent_dispatch_threadgroups(uint3(1, 1, 1), uint3(4, 1, 1));
+    c.set_kernel_buffer(elements, 0);
+    c.set_kernel_buffer(out, 1);
+    c.concurrent_dispatch_threadgroups(uint3(1, 1, 1), uint3(6, 1, 1));
 }
 """
 
 
-def icb_refused_region():
-    c = Case("icb_refused_region", "icb_mixed",
-             "a stage-in region of the CPU's, then a kernel's reset, which drops it, and its set_barrier, which hides that: "
-             "the scene passes when it is refused by name, not with the region still set")
-    c.refused = "a stage-in region set on the CPU, then a kernel's reset, set_barrier or clear_barrier, is not implemented"
-    out, arg = c.buffer(u32s([0xDEADBEEF] * 16)), c.buffer(length=64)
-    wpid, epid = fills(c, KS_ICB_RESET)
-    icb = icb_new(c, wire.ICB_DISPATCH, 1, inherit=0, max_kernel=1)
-    icb_encode(c, icb, fill(0, wpid, out, 0, 5) + [(0, wire.stage_in_region((1, 0, 0), (4, 1, 1)))])
+def fetches(c, encoder):
+    """The worker (o[t] = the element thread t fetches: 1000 + its number) and the kernel `encoder`, as pipelines, and the
+    elements."""
+    wk, ek = c.function(KS_ICB_FETCH, "kernel"), c.function(encoder, "kernel")
+    per_thread = C.StageInput([(0, 4, wire.STEP_GRID_X, 1)], [(0, "UInt", 0, 0)])
+    c.apple("compute", compute_function=wk, support_indirect_command_buffers=True, stage_input_descriptor=per_thread.script())
+    c.apple("compute", compute_function=ek)
+    return c.compute_pipeline(wk, stage_input=per_thread), c.compute_pipeline(ek), c.buffer(u32s([1000 + e for e in range(16)]))
+
+
+def fetch(i, pso, elements, out, region=None):
+    """Command i on the CPU: 6 threads of the worker into words 16 * i on, under a stage-in region (origin, size) on x."""
+    at = [] if region is None else [(i, wire.stage_in_region((region[0], 0, 0), (region[1], 1, 1)))]
+    return [(i, wire.cs_pipeline(pso)), (i, wire.cs_buffer(0, elements)), (i, wire.cs_buffer(1, out, 64 * i)), *at,
+            (i, wire.dispatch_threads((6, 1, 1), (6, 1, 1)))]
+
+
+def fetched(region=None):
+    """The 16 words of a command: what its 6 threads fetch, then the sentinel."""
+    origin, size = region or (0, 0)
+    return u32s([1000 + stage_element(t, origin, size) for t in range(6)] + [0xDEADBEEF] * 10)
+
+
+def icb_region():
+    c = Case("icb_region", "icb_mixed",
+             "the stage-in region of compute commands: 0 and 1 have the CPU's after a kernel's set_barrier and clear_barrier, "
+             "2 the one a kernel set over the CPU's, 3 none after a kernel's reset, 4 none though 2 and the encoder have one; "
+             "a direct dispatch after them has the encoder's again")
+    out, arg = c.buffer(u32s([0xDEADBEEF] * 96)), c.buffer(length=64)
+    wpid, epid, elements = fetches(c, KS_ICB_REGIONS)
+    icb = icb_new(c, wire.ICB_DISPATCH_THREADS, 5, inherit=0, max_kernel=2)
+    icb_encode(c, icb, fetch(0, wpid, elements, out, (2, 3)))
     gpu_ids(c, arg, icb, wpid)
-    c.commit(wire.cs_begin(), wire.cs_pipeline(epid), wire.cs_buffer(0, arg), wire.cs_buffer(1, out),
-             wire.dispatch_threads((1, 1, 1), (1, 1, 1)), wire.cs_end(),
-             wire.cs_begin(), wire.cs_use(out, 2), wire.cs_execute_icb(icb, 0, 1), wire.cs_end())
-    check_u32(c, "out", out, filled(16, {0: 4}))
+    icb_encode(c, icb, fetch(1, wpid, elements, out, (4, 2)) + fetch(2, wpid, elements, out, (1, 4))
+               + fetch(3, wpid, elements, out, (3, 3)) + fetch(4, wpid, elements, out))
+    c.commit(wire.cs_begin(), wire.cs_pipeline(epid), wire.cs_buffer(0, arg), wire.cs_buffer(1, out), wire.cs_buffer(2, elements),
+             wire.dispatch_threads((4, 1, 1), (4, 1, 1)), wire.cs_end(),
+             wire.cs_begin(), wire.stage_in_region((7, 0, 0), (2, 1, 1)), wire.cs_use(out, 2), wire.cs_use(elements),
+             wire.cs_execute_icb(icb, 0, 5),
+             wire.cs_pipeline(wpid), wire.cs_buffer(0, elements), wire.cs_buffer(1, out, 64 * 5),
+             wire.dispatch_threads((6, 1, 1), (6, 1, 1)), wire.cs_end())
+    for i, (label, region) in enumerate((("set_barrier", (2, 3)), ("clear_barrier", (4, 2)), ("kernels_own", (5, 2)), ("reset", None),
+                                         ("none", None), ("encoders", (7, 2)))):
+        check_u32(c, label, out, fetched(region), 64 * i)
     return c
 
 
-CASES = [icb_mixed_compute, icb_mixed_later, icb_mixed_copy, icb_mixed_render, icb_render_barrier, icb_refused_region]
+def icb_region_reset():
+    c = Case("icb_region_reset", "icb_mixed",
+             "a command with a stage-in region of the CPU's that a kernel resets, gives a barrier and encodes whole, in one "
+             "straight run of calls: it runs with no region")
+    out, arg = c.buffer(u32s([0xDEADBEEF] * 16)), c.buffer(length=64)
+    wpid, epid, elements = fetches(c, KS_ICB_RESET)
+    icb = icb_new(c, wire.ICB_DISPATCH | wire.ICB_DISPATCH_THREADS, 1, inherit=0, max_kernel=2)
+    icb_encode(c, icb, fetch(0, wpid, elements, out, (1, 4)))
+    gpu_ids(c, arg, icb, wpid)
+    c.commit(wire.cs_begin(), wire.cs_pipeline(epid), wire.cs_buffer(0, arg), wire.cs_buffer(1, out), wire.cs_buffer(2, elements),
+             wire.dispatch_threads((1, 1, 1), (1, 1, 1)), wire.cs_end(),
+             wire.cs_begin(), wire.cs_use(out, 2), wire.cs_use(elements), wire.cs_execute_icb(icb, 0, 1), wire.cs_end())
+    check_u32(c, "out", out, fetched())
+    return c
+
+
+CASES = [icb_mixed_compute, icb_mixed_later, icb_mixed_copy, icb_mixed_render, icb_render_barrier, icb_region,
+         icb_region_reset]

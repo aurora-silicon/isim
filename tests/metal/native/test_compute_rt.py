@@ -51,7 +51,10 @@ class RayTracingRecipeTests(unittest.TestCase):
         for old in (None, ({"ISC1", "RT"}, set())):
             with self.assertRaisesRegex(ValueError, "on g15s: driver lacks .*RI92"):
                 compute.encode("g15s", plan, bytes(256), 64, 8, bytes(32), accept=old)
+            with self.assertRaisesRegex(ValueError, "refused on g15g: driver lacks corrected static"):
+                compute.encode("g15g", plan, bytes(256), 64, 8, bytes(32), accept=old)
         new = ({"ISC1", "RT", "RI92"}, set())
+        compute.encode("g15g", plan, bytes(256), 64, 8, bytes(32), accept=new)
         blob = compute.encode("g15s", plan, bytes(256), 64, 8, bytes(32), accept=new)
         self.assertEqual(unpack_from("<H", blob, 82)[0], 92)
         self.assertEqual(decode(blob)["ranges"], plan["ranges"])
@@ -104,7 +107,7 @@ class RayTracingRecipeTests(unittest.TestCase):
         dma = [{0: 3, 2: 46, 3: 0}, {0: 5, 1: 62, 2: 1, 3: 54}]
         plan = compute.inspect(*kernel(dma=dma, linker={27: 276}), "k")
         self.assertEqual(plan["ranges"], [(5, compute.RT_SCALAR, 108, 2, 0, b"")])
-        for chip in ("g15s", "g16g", "g17p"):
+        for chip in ("g15g", "g15s", "g16g", "g17p"):
             with self.subTest(chip=chip):
                 blob = compute.encode(chip, plan, bytes(256), 64, 8, bytes(32))
                 self.assertEqual(unpack_from("<H", blob, 82)[0], 276)
@@ -142,7 +145,7 @@ class RayTracingRecipeTests(unittest.TestCase):
     def test_encode(self):
         plan = compute.inspect(*kernel(), "k")
         code, digest = bytes(256), bytes(range(32))
-        for chip in ("g15s", "g16g", "g17p"):
+        for chip in ("g15g", "g15s", "g16g", "g17p"):
             with self.subTest(chip=chip):
                 blob = compute.encode(chip, plan, code, 64, 8, digest)
                 self.assertEqual(unpack_from("<H", blob, 82)[0], 72)
@@ -171,7 +174,7 @@ class RayTracingRecipeTests(unittest.TestCase):
         self.assertEqual(unpack_from("<H", blob, 82)[0], 40)
         self.assertEqual(blob[84], compute.FLAG_WRITES | compute.FLAG_RAY_TRACING)
 
-        with self.assertRaisesRegex(ValueError, "g17s: intersection_query.*244-byte"):
+        with self.assertRaisesRegex(ValueError, "M5: intersection_query.*244-byte"):
             compute.inspect(md, kernel(linker={27: 244})[1], "k")
         profile = {27: 72, 32: 232, 35: 1}
         _, ld = kernel(linker=profile)
@@ -405,10 +408,10 @@ class IntersectionFunctionTests(unittest.TestCase):
         return md, kernel(linker={27: driver, 35: instance, 32: 232 if instance else 112})[1]
 
     def test_table_profiles_name_their_chips(self):
-        gen1 = ("g15s", "g16g", "g17p")
-        for driver, instance, chips in ((40, 0, ("g17s",)), (72, 1, ("g17s",)), (72, 0, gen1), (92, 1, gen1)):
+        gen1, m5 = ("g15g", "g15s", "g16g", "g17p"), ("g17g", "g17s")
+        for driver, instance, chips in ((40, 0, m5), (72, 1, m5), (72, 0, gen1), (92, 1, gen1)):
             with self.subTest(driver=driver, instance=instance):
-                skip = (120,) if chips == ("g17s",) else ()
+                skip = (120,) if chips == m5 else ()
                 md, ld = self.table_kernel(driver, instance, skip)
                 plan = compute.inspect(md, ld, "k", ift=True)
                 self.assertEqual((plan["pointers"], plan["intersection"]),
@@ -436,7 +439,7 @@ class IntersectionFunctionTests(unittest.TestCase):
                         compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), trailer)
                 with self.assertRaisesRegex(ValueError, "without its linked programs"):
                     compute.encode(chip, plan, bytes(256), 64, 8, bytes(32), accept=(accept, set()))
-                for wrong in {*gen1, "g17s"} - {*chips}:
+                for wrong in {*gen1, *m5} - {*chips}:
                     with self.assertRaisesRegex(ValueError, "intersection function table on " + wrong):
                         compute.encode(wrong, plan, bytes(256), 64, 8, bytes(32), trailer, accept=(accept, set()))
         for driver, instance in ((40, 1), (92, 0), (276, 0), (244, 0), (88, 0)):
@@ -496,7 +499,8 @@ class IntersectionFunctionTests(unittest.TestCase):
 
     def test_a_driver_names_what_it_launches_on_the_chip(self):
         plan = {"flags": compute.FLAG_RAY_TRACING, "pointers": [], "ranges": [], "constants": [], "intersection": ((), True)}
-        words = {"g15s": ("IF3", "IB3G"), "g16g": ("IF3H", "IB3G"), "g17p": ("IF3H", "IB3G"), "g17s": ("IF3", "IB3")}
+        words = {"g15g": ("IF3", "IB3G"), "g15s": ("IF3", "IB3G"), "g16g": ("IF3H", "IB3G"), "g17p": ("IF3H", "IB3G"),
+                 "g17g": ("IF3", "IB3"), "g17s": ("IF3", "IB3")}
         for chip, (plain, boxes) in words.items():
             for behind, needed in ((False, {plain}), (True, {plain, boxes})):
                 with self.subTest(chip=chip, behind=behind):

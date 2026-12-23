@@ -13,8 +13,9 @@ run under Darling, from the server. With the toolchain's liboncczygote.dylib
 plugins and its arguments; a request is a fork of it in the request's directory.
 Without it, each tool run is a new process in a pool of persistent shells.
 The toolchain's `metal` front end, when it has one, runs the same way unparked:
-the worker takes a mesh function's [[primitive_culled]] out of its AIR with it
-(meshcull.py), rarely enough that a new process per run costs nothing.
+the worker takes a mesh function's [[primitive_culled]], layers and viewports out of
+its AIR with it (meshcull.py, meshlayer.py), rarely enough that a new process per run
+costs nothing.
 
 The server compiles for the GPU of the machine it runs on (gpuchip.py) and stops
 at start on a chip the generator does not support (extract.CHIPS). `--chip`
@@ -83,6 +84,10 @@ import sys
 
 MAX_REQUEST = 34 << 20
 MAX_REPLY = 4 << 20
+ROOM = 64 << 20  # free bytes the compiles' folder in memory must have
+MEMORY = "isim-oncc-"  # its name begins so
+HELD = "held"  # an empty file in it: its server locks it, so without the lock nobody uses it
+DAY = 86400  # seconds after which a folder without that file is nobody's either
 CLIENT_TIMEOUT = 1800  # as oncc_client.py: the server retries temporary failures before it answers
 # A refusal's reply: REFUSAL, then why, in UTF-8 on one line, at most REASON_MAX bytes of it.
 REFUSAL, REASON_MAX = b"AGXR", 1024
@@ -172,6 +177,7 @@ if __name__ == "__main__" and sys.argv[1:2] not in (["serve"], ["import"], ["com
 import argparse
 from collections import OrderedDict
 from contextlib import contextmanager
+import fcntl
 import gc
 import hashlib
 from hashlib import sha256
@@ -187,6 +193,7 @@ import plistlib
 import queue
 import re
 import shlex
+import shutil
 import signal
 import socketserver
 import stat
@@ -246,6 +253,8 @@ TEMPORARY = (Temporary, OSError, subprocess.SubprocessError)
 BACKOFF = (2, 5, 10, 20)
 # What a tool says when it could not read its own name, which happens under load: the same request then compiles.
 NAMELESS = "Cannot detect flavor"
+# LLVM's words for a file that it could not write. Apple's back end and linker crash instead.
+FULL = "No space left on device"
 
 
 class Exhausted(ValueError):
@@ -342,13 +351,14 @@ def payload_live(here=None):
 
 def common_tools(chip, jobs):
     """The tool runs batch.py makes for most pipelines, exactly as it makes them, for Darling.prepark: Apple's
-    compiler on every pipeline (`jobs` parked), the render pair's library (`jobs`), and one each of the
-    specialized fragment's library, the vertex-only library and a compute kernel's library."""
+    compiler on every pipeline (`jobs` parked), and one each of the linker for the render pair's library, a
+    fragment's or a vertex function's library of its own and a compute kernel's library. Most render pipelines need no
+    linker (batch.whole_libraries)."""
     native = ("-arch", f"applegpu_{chip}", "-platform_version", "macos", "27.3", "27.3",
               "-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "pipeline.gpubin")
     return [
         ("applegpu-nt", native, ("pipeline.mtlp-json", "pipeline.metallib"), jobs),
-        ("metallib", ("vertex.air", "fragment.air", "-o", "pipeline.metallib"), ("vertex.air", "fragment.air"), jobs),
+        ("metallib", ("vertex.air", "fragment.air", "-o", "pipeline.metallib"), ("vertex.air", "fragment.air"), 1),
         ("metallib", ("fragment.air", "-o", "fragment.metallib"), ("fragment.air",), 1),
         ("metallib", ("vertex.air", "-o", "pipeline.metallib"), ("vertex.air",), 1),
         ("metallib", ("compute.air", "-o", "pipeline.metallib"), ("compute.air",), 1),
@@ -439,7 +449,8 @@ class Darling:
             raise SystemExit(f"{toolchain} is not a native Metal toolchain (x86sim dev setup metal --native)")
         # Apple's front end, where the toolchain has it (an on-Mac payload's does, with its headers): tile.py compiles
         # its internal vertex function from source (compile_vertex), and the worker takes a mesh function's
-        # [[primitive_culled]] out of its AIR with it (meshcull.py). Without it either is refused by name.
+        # [[primitive_culled]], layers and viewports out of its AIR with it (meshcull.py, meshlayer.py). Without it each is
+        # refused by name.
         self.bin.update({name: dview(toolchain / "bin" / name) for name in OPTIONAL
                          if (toolchain / "bin" / name).exists()})
         self.prefix = f"DYLD_FORCE_FLAT_NAMESPACE=1 DYLD_INSERT_LIBRARIES={shlex.quote(dview(shim))}"
@@ -454,6 +465,8 @@ class Darling:
         self.zygote = zygote if park and work and zygote.is_file() else None
         self.zdir = work / "parked" if self.zygote else None
         self.pools = {}
+        self.taking = threading.Lock()  # held to take several slots of a pool: two threads with some each would wait
+        # for the rest forever
         self.backend = BackendActivity()
         self.keeping = threading.Lock()
         self.kept = OrderedDict()  # outputs by `repeat` key, the last used last
@@ -645,7 +658,8 @@ class Darling:
             if key in self.unparked:
                 return
             pool = self.pool(key)
-            held = [pool.get() for _ in range(max(1, min(slots, self.jobs)))]
+            with self.taking:
+                held = [pool.get() for _ in range(max(1, min(slots, self.jobs)))]
 
             def one(i):
                 if held[i] is not None and held[i].alive():
@@ -682,13 +696,25 @@ class Darling:
         """Stop every parked tool."""
         with self.starting:
             pools = list(self.pools.values())
-        for pool in pools:
-            slots = [pool.get() for _ in range(self.jobs)]
-            for z in slots:
-                if z:
-                    z.close()
-            for _ in slots:
-                pool.put(None)
+        with self.taking:
+            for pool in pools:
+                slots = [pool.get() for _ in range(self.jobs)]
+                for z in slots:
+                    if z:
+                        z.close()
+                for _ in slots:
+                    pool.put(None)
+
+    def sees(self, directory):
+        """Whether Darling has DIRECTORY too: a container's mounts are those of when its holder started."""
+        with tempfile.NamedTemporaryFile(dir=directory) as probe, self.shell() as shell:
+            return not shell.run(f"[ -f {shlex.quote(dview(Path(probe.name)))} ]", self.timeout)
+
+    def move(self, work):
+        """Park the tools in WORK from now on. They keep files of their own there while they compile."""
+        if self.zygote:
+            self.zdir = work / "parked"
+            self.unpark()
 
     def rest(self):
         """Stop every shell and the container (its prefix is the worker's own). The next compile starts them."""
@@ -750,9 +776,11 @@ class Darling:
             text = err.read_text(errors="replace").strip() if err.exists() else ""
             if rc >= 128:  # killed by a signal
                 raise Temporary(f"{name} crashed ({rc}) {text}".strip())
-            if NAMELESS in text:
+            if not text:  # a tool says what is wrong with its input: this one had no room for the words either
+                raise Temporary(f"{name} failed ({rc}) and did not say why")
+            if NAMELESS in text or FULL in text:
                 raise Temporary(f"{name}: {text}")
-            raise ValueError(text or f"{name} failed ({rc})")
+            raise ValueError(text)
         err.unlink(missing_ok=True)
 
     def close(self):
@@ -1128,7 +1156,7 @@ def version_later(tools, mesa, toolchain, chip, contents=None):
     for name in ("asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib",
                  "libmetalshim.dylib"):
         large.append((name, toolchain / name))
-    # The front end that rewrites [[primitive_culled]] mesh functions (meshcull.py), when the toolchain has one.
+    # The front end that rewrites mesh functions (meshcull.py, meshlayer.py), when the toolchain has one.
     for name in ("bin/metal", "lib/metalfe/libmetal.dylib"):
         if (toolchain / name).is_file():
             large.append((name, toolchain / name))
@@ -1377,8 +1405,12 @@ class Cache:
 
 
 class Compiler:
+    memory = None  # the compiles' folder in memory, while they use one (use_memory)
+    made = None  # the one this server made, to remove at its end
+
     def __init__(self, args):
         import batch
+        from extract import isa_of
         import recipes
         import relocate
         import worker
@@ -1396,14 +1428,14 @@ class Compiler:
             read, salt = version_later(args.tools, args.mesa, args.toolchain, args.chip, Contents(args.cache)), Future()
             self.cache = Cache(args.cache, salt)
         self.pending = {}
-        self.lock = threading.Lock()
+        self.lock, self.moving = threading.Lock(), threading.Lock()
         self.stats = {"requests": 0, "cached": 0, "compiled": 0, "joined": 0, "retried": 0, "refused": 0}
         self.forget()
         self.ahead(History(args.cache / "history") if args.cache else None,
                    getattr(args, "ahead_jobs", 0) or max(1, args.jobs - 1))
         # Last, while this process has no other thread: the generators fork from a process forked here, with the
         # instruction tables and every module of the generator loaded.
-        arch = "agx3c" if self.chip == "g17s" else "agx3b"
+        arch = isa_of(self.chip)
         tables = [lambda: relocate.isa(self.mesa, arch)]
         ftab = sys.modules.get("ftab")
         for fields in ("operand_fields", "uniform_fields"):
@@ -1575,16 +1607,77 @@ class Compiler:
         self.darling.rest()
         self.generators.stop()
 
-    def attempt(self, request, digest):
-        """One compile of the request, in a capture of its own."""
+    def use_memory(self, top):
+        """Keep the compiles' files in a folder in TOP (memory_folder), if it has room and Darling sees it: a compile
+        makes and removes some twenty small files, which cost more than our own code does when they are on a disk."""
+        try:
+            self.made = memory_folder(top)
+            why = None if roomy(self.made) else "is nearly full"
+            why = why or (None if self.darling.sees(self.made) else "is not visible in Darling")
+        except (OSError, Temporary) as exc:
+            why = f"cannot be used ({exc})"
+        if why:
+            log(f"{self.made or top} {why}: the compiles' files go to {self.work}")
+            self.remove_memory()
+            return
+        self.darling.move(self.made)
+        self.memory = self.made
+
+    def remove_memory(self):
+        """Remove the folder in memory, which nothing uses any more."""
+        if self.made:
+            shutil.rmtree(self.made, ignore_errors=True)
+            self.made = None
+
+    def folder(self, size):
+        """The folder for the files of one compile, of a request of SIZE bytes: the one in memory until it is gone (the
+        user's last session ended) or short of room, then the one on disk for good. An Apple tool that cannot write
+        its files fails as it does for a bad pipeline, and the application would be told so."""
+        memory = self.memory
+        if memory and not roomy(memory, size):
+            self.leave_memory()
+        return self.memory or self.work
+
+    def leave_memory(self):
+        """The compiles' folder in memory is gone or nearly full: the next ones use the one on disk."""
+        with self.moving:
+            if self.memory:
+                log(f"{self.memory} is gone, or was full or nearly full: the compiles' files go to {self.work}")
+                self.memory = None
+                self.darling.move(self.work)
+
+    def attempt(self, request, digest, again=False):
+        """One compile of the request. Only the folder on disk refuses a pipeline: in the one in memory, a tool fails for
+        want of room as it does for a bad pipeline, and its files, which took the room, may be deleted by the time
+        anyone looks. What the disk then compiles was the folder's fault, and the server leaves it.
+        Apple's back end and linker crash where they find no room, which is a temporary failure: AGAIN, the compile
+        after one, is on disk. The server stays in memory then, as a tool can crash for other reasons."""
+        folder = self.work if again else self.folder(len(request))
+        try:
+            return self.compile_in(folder, request, digest)
+        except ValueError as exc:
+            if folder == self.work:
+                raise
+            said = " ".join(str(exc).split())
+        data = self.compile_in(self.work, request, digest)
+        log(f"{digest.hex()[:16]} compiled on disk, but was refused in memory: {said}")
+        self.leave_memory()
+        return data
+
+    def compile_in(self, folder, request, digest):
+        """One compile of the request with its files in FOLDER, in a capture of its own."""
         from linkage import two_runs
-        with tempfile.TemporaryDirectory(prefix="oncc-", dir=self.work) as tmp:
-            capture = Path(tmp) / "capture"
-            capture.mkdir()
-            if self.worker.receive(io.BytesIO(request), capture) != digest:
-                raise ValueError("invalid request records")
-            data = self.compile(capture, digest)
-            split = two_runs(Path(tmp) / "compiled" / "1", self.chip)
+        with tempfile.TemporaryDirectory(prefix="oncc-", dir=folder) as tmp:
+            try:
+                capture = Path(tmp) / "capture"
+                capture.mkdir()
+                if self.worker.receive(io.BytesIO(request), capture) != digest:
+                    raise ValueError("invalid request records")
+                data = self.compile(capture, digest)
+                split = two_runs(Path(tmp) / "compiled" / "1", self.chip)
+            finally:  # before this compile's files are deleted: with them goes what filled the folder
+                if folder != self.work and not roomy(folder):
+                    self.leave_memory()
         if split:
             with self.lock:
                 self.stats["two_runs"] = count = self.stats.get("two_runs", 0) + 1
@@ -1597,7 +1690,7 @@ class Compiler:
         """attempt(), again after a temporary failure; a refusal only if it persists."""
         for tries, pause in enumerate((*BACKOFF, None), 1):
             try:
-                return self.attempt(request, digest)
+                return self.attempt(request, digest, tries > 1)
             except TEMPORARY as exc:
                 if pause is None:
                     raise Exhausted(f"temporary failure {tries} times: {type(exc).__name__}: {exc}") from exc
@@ -1685,7 +1778,10 @@ class Handler(socketserver.StreamRequestHandler):
             try:
                 flags, size = struct.unpack_from("<II", request, 4)
                 accept, digests = request[12:12 + size], request[12 + size:]
-                if len(accept) != size or size > 256 or len(digests) % 32:
+                if size > server.compiler.worker.ACCEPT_LIMIT:
+                    raise ValueError(f"the driver's accept record has {size} bytes, and this server takes "
+                                     f"{server.compiler.worker.ACCEPT_LIMIT}")
+                if len(accept) != size or len(digests) % 32:
                     raise ValueError("invalid prefetch")
                 libs = [digests[at:at + 32] for at in range(0, len(digests), 32)]
                 queued, known = server.compiler.prefetch(libs, accept, bool(flags & WAIT))
@@ -1742,6 +1838,66 @@ def private_socket(path):
             probe.close()
 
 
+def memory_top():
+    """Where a server makes its folder in memory: this user's runtime directory. None without one that is this user's
+    alone. (Not /dev/shm: Darling has its own.)"""
+    top = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+    try:
+        st = top.stat()
+    except OSError:
+        return None
+    if not top.is_absolute() or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        return None
+    return top
+
+
+def hold(folder):
+    """An open file with the lock that says FOLDER is in use, or None if another has it or it is no folder. The lock
+    goes with the process that holds it, however that ends."""
+    try:
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(fd)
+        return None
+    return fd
+
+
+def memory_folder(top):
+    """A new folder in TOP (memory_top) for the files of this server's compiles, held until this process ends. The
+    folders that nobody holds go first: a killed server cannot remove its own, and they are memory. One without HELD is
+    not even tried before it is a DAY old: its server may be about to lock it, or be one that never does."""
+    for left in top.glob(MEMORY + "*"):
+        try:
+            if not (left / HELD).exists() and time.time() - left.lstat().st_mtime < DAY:
+                continue
+        except OSError:  # another server has just removed it
+            continue
+        fd = hold(left)
+        if fd is not None:
+            log(f"{left}: left by a server that was killed, removed")
+            shutil.rmtree(left, ignore_errors=True)
+            os.close(fd)
+    new = Path(tempfile.mkdtemp(prefix=MEMORY, dir=top))
+    if hold(new) is None:
+        new.rmdir()
+        raise OSError(f"cannot lock a folder in {top}")
+    (new / HELD).touch()
+    return new
+
+
+def roomy(folder, size=0):
+    """Whether FOLDER is there with room for a compile of a request of SIZE bytes beside the others."""
+    try:
+        fs = os.statvfs(folder)
+    except OSError:
+        return False
+    return fs.f_bavail * fs.f_frsize >= ROOM + 8 * size
+
+
 def decoder_library(mesa):
     """Refuse to start without the generator's instruction decoder: libagx3walk.so (agx3walk.py), built from the
     generator's agx3walk.c and MESA's agx3_compose, on the library path."""
@@ -1784,6 +1940,8 @@ def serve(args):
     started = time.monotonic()
     compiler = Compiler(args)
     compiler.darling.warm()
+    if args.memory:
+        compiler.use_memory(args.memory)
     compiler.darling.prepark(common_tools(args.chip, args.jobs))
     with Server(str(args.socket), Handler) as server:
         server.compiler, server.timeout_s = compiler, args.timeout + 30
@@ -1837,6 +1995,7 @@ def serve(args):
             if compiler.pool:
                 compiler.pool.shutdown(wait=False, cancel_futures=True)
             compiler.darling.close()
+            compiler.remove_memory()
             log("stats " + json.dumps({**compiler.stats, "generators retired": compiler.generators.retired,
                                        **compiler.darling.backend.summary()}))
 
@@ -1939,7 +2098,8 @@ def main():
     p.add_argument("--darling", required=True, help="Darling launcher command (tools/native/darling-holder.sh)")
     p.add_argument("--cache", type=Path, help="private reply cache; user: the user's own for the runtime, which all of "
                                               "their devices share (<cache home>/isim/native/<runtime build>)")
-    p.add_argument("--work", type=Path, help="private scratch (default: next to the socket)")
+    p.add_argument("--work", type=Path,
+                   help="private scratch (default: in memory, in XDG_RUNTIME_DIR, or else next to the socket)")
     p.add_argument("--tools", type=Path, default=Path(__file__).resolve().parent, help="the recipe generator")
     p.add_argument("--jobs", type=int, default=len(os.sched_getaffinity(0)),
                    help="parallel compiles (default: every CPU this process may use)")
@@ -1977,6 +2137,7 @@ def main():
     if not args.dprefix and not args.keep_jobs:
         log("launchd: no prefix of the worker's own (DPREFIX), every job stays enabled")
     args.socket = args.socket.absolute()
+    args.memory = None if args.work else memory_top()
     args.work = (args.work or args.socket.parent / "oncc-work").absolute()
     args.mesa, args.toolchain = args.mesa.resolve(strict=True), args.toolchain.resolve(strict=True)
     decoder_library(args.mesa)

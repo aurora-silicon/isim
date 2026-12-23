@@ -12,7 +12,10 @@ the frame:
 Everything is rewritten as AIR text, whose imageblock accesses are calls by name; what is not known here
 is refused by name. The frame holds, for the P pixels of the whole tiles that cover the pass: P values of
 each member (largest type first), then P mark bytes for each implicit member the function writes. The
-kernel clears the marks before the function runs, so a mark says this dispatch wrote the member there.
+kernel clears the marks before the function runs, so a mark says this dispatch wrote the member there. In a pass with
+several samples a pixel each sample has its own values and marks, those of a pixel next to each other. In a layered
+pass every layer has a frame of its own, one behind the other, and so it is with the threadgroup memory of its tiles.
+The two draws run in each layer, and the kernel's dispatch is as deep as the pass has layers.
 
 The threads past the edge of a pass with partial tiles run too. Tile memory holds the pass's starting value for their
 pixels from its start to its end, whatever is written there (tile.md, tile_edges_values), so no program copies them:
@@ -31,7 +34,7 @@ SAVE_NAME, RESTORE_NAME, BODY = "isim_tile_save", "isim_tile_restore", "__isim_t
 # integer format, and zero where it does not clear.
 TILE_W, TILE_H, TILES_X, TILES_Y, PASS_W, PASS_H, GROUP_W, GROUP_H, MEMORY, LOAD, ARGUMENTS = range(11)
 # Marker of the reply's part that carries the kernel and the restore program, its flags, "no slot".
-MAGIC, READS, RESTORES, MATCHES, COUNTS_THREADS, EDGES, NO_SLOT = b"TILC", 1, 2, 4, 8, 16, 255
+MAGIC, READS, RESTORES, MATCHES, COUNTS_THREADS, EDGES, LAYERED, NO_SLOT = b"TILC", 1, 2, 4, 8, 16, 32, 255
 MAX_BUFFERS = 31
 SIZES = {"f16": 2, "i16": 2, "f32": 4, "i32": 4}
 SCALARS = {"f16": "half", "i16": "i16", "f32": "float", "i32": "i32"}
@@ -48,6 +51,7 @@ BUILTINS = {"air." + n for n in (
     "thread_index_in_quadgroup")}
 RESOURCES = {"air.buffer", "air.indirect_buffer", "air.texture", "air.sampler"}
 MADE = {"air.thread_position_in_grid", "air.threads_per_grid"}
+LAYER = "air.render_target_array_index"
 
 
 def refuse(what):
@@ -127,9 +131,12 @@ class Tile:
     counts_threads: bool = False                    # it has a threads_per_grid argument
     names: dict = field(default_factory=dict)       # the attachment format of each rt of the pass
     edges: bool = False                             # what a pixel past the pass's edge holds is known for all it reads
+    samples: int = 1                                # of a pixel of the pass
+    layered: bool = False                           # its programs run in every layer of the pass
+    by_sample: bool = False                         # its accesses name samples: more than one, or a rate or mask of its own
 
     def offset(self, member):
-        """Frame bytes per pixel before a member's values."""
+        """Frame bytes per sample before a member's values."""
         return sum(m.size for m in self.members[:self.members.index(member)])
 
     @property
@@ -142,7 +149,7 @@ class Tile:
     @property
     def pixel_bytes(self):
         # Never empty: a function that reads nothing still has a save program, which writes a byte.
-        return max(1, sum(m.size for m in self.members) + len(self.marked))
+        return max(1, sum(m.size for m in self.members) + len(self.marked)) * self.samples
 
 
 def needs_threadgroup(text):
@@ -152,10 +159,15 @@ def needs_threadgroup(text):
                              r'!"air\.address_space", i32 3\b', text))
 
 
+# The rate of a load (Metal's imageblock_data_rate) and its sample: a pixel's, a colour's or a sample's. A load at the
+# pixel's rate reads sample 0 and a store without a mask writes it (applegpu-nt 27.3 on all four chips, 4 samples).
+PIXEL_RATE, COLOUR_RATE, SAMPLE_RATE = range(3)
 LOAD_CALL = re.compile(r"call [^@\n]*@air\.load\.implicit_imageblock\.(\w+)\(i32 (\d+), (<2 x i16> [^\n]*?), "
-                       r"i32 0, i16 0\)(?: #\d+)?")
+                       r"i32 ([012]), (i16 [^\s,()]+)\)(?: #\d+)?")
 STORE_CALL = re.compile(r"call void @air\.store\.implicit_imageblock\.(\w+)\((.*), i32 (\d+), (<2 x i16> [^\n]*?), "
                         r"i32 0, i16 0\)(?: #\d+)?")
+MASK_CALL = re.compile(r"call void @air\.store\.implicit_imageblock\.mask\.(\w+)\((.*), i32 (\d+), (<2 x i16> [^\n]*?), "
+                       r"(i16 [^\s,()]+)\)(?: #\d+)?")
 DATA_CALL = re.compile(r"call i8 addrspace\(4\)\* @air\.imageblock_data\((<2 x i16> [^\n]*?), i32 0, i16 0\)(?: #\d+)?")
 BARRIER_CALL = re.compile(r"(call void @air\.(?:wg|simdgroup)\.barrier\(i32 )(\d+)(, i32 \d+\))")
 
@@ -195,7 +207,7 @@ def reads_back(body, rt):
     if rt is None:
         loads, stores_ = STRUCT_LOAD.search, STRUCT_STORE.search
     else:
-        loads, stores_ = (lambda line: of(LOAD_CALL, 2, line)), (lambda line: of(STORE_CALL, 3, line))
+        loads, stores_ = (lambda line: of(LOAD_CALL, 2, line)), (lambda line: of(STORE_CALL, 3, line) or of(MASK_CALL, 3, line))
     ahead = []
     for lines in blocks.values():
         stores = [i for i, line in enumerate(lines) if stores_(line)]
@@ -258,9 +270,10 @@ def rounding(member, name):
     refuse(f"colour {member.rt} read after it is written, as {member.air} in format {name}")
 
 
-def analyse(text, name, formats=None, colours=1):
-    """`formats`: rt -> Metal name of the attachment's format. `colours`: how many the pass has."""
-    tile = Tile(text, name, nodes_of(text), names=formats or {})
+def analyse(text, name, formats=None, colours=1, samples=1, layered=False):
+    """`formats`: rt -> Metal name of the attachment's format. `colours`: how many the pass has. `samples`: of a pixel.
+    `layered`: the driver draws in every layer of a pass."""
+    tile = Tile(text, name, nodes_of(text), names=formats or {}, samples=samples, by_sample=samples > 1, layered=layered)
     start, end, params, _, body = function(text, name)
     others = text[:start] + text[end:].partition("\nattributes ")[0]
     if re.search(r"^!air\.function_constants = ", text, re.M):
@@ -284,14 +297,23 @@ def analyse(text, name, formats=None, colours=1):
             if "addrspace(4)" in line and not STRUCT_COPY.search(line):
                 refuse(f"imageblock memory passed to {callee}")
             continue
-        load, store = LOAD_CALL.search(line), STORE_CALL.search(line)
+        load, mask = LOAD_CALL.search(line), MASK_CALL.search(line)
+        store = STORE_CALL.search(line) or mask
         if load or store:
+            if load and int(load[4]) == COLOUR_RATE:
+                # Which samples share a colour is the hardware's own record of the draws before.
+                refuse("a load by the colours of a pixel (imageblock_data_rate::color)")
+            tile.by_sample |= bool(mask) or bool(load) and int(load[4]) != PIXEL_RATE
             kind, rt = (load or store)[1], int((load or store)[2 if load else 3])
             if not re.fullmatch(r"(v[234])?(f16|f32|i16|i32)", kind) or types.setdefault(rt, kind) != kind:
                 refuse(f"colour {rt} accessed as {types.get(rt)} and {kind}")
             (tile.reads if load else tile.writes).add(rt)
         elif DATA_CALL.search(line):
+            if samples > 1:
+                refuse(f"an explicit imageblock with {samples} samples a pixel")
             tile.explicit = True
+        elif "air.get_imageblock_num_colors" == callee or "air.get_color_coverage_mask" == callee:
+            refuse("the colours of a pixel (get_num_colors, get_color_coverage_mask)")
         elif not re.search(r"@air\.get_imageblock_(width|height|samples)\(\)", line):
             refuse(f"imageblock access {callee}")
     if tile.explicit:
@@ -360,10 +382,10 @@ def annotate(text, tile, name, params):
 
 
 class Code:
-    """Lines of AIR with fresh value and label names."""
+    """Lines of AIR with fresh value and label names. `samples`: of a pixel."""
 
-    def __init__(self):
-        self.lines, self.count = [], 0
+    def __init__(self, samples=1):
+        self.lines, self.count, self.samples = [], 0, samples
 
     def name(self, stem="v"):
         self.count += 1
@@ -393,14 +415,19 @@ class Code:
         rows = self.let(f"mul i32 {self.word(TILE_H)}, {self.word(TILES_Y)}")
         return row, self.let(f"mul i64 {self.wide(row)}, {self.wide(rows)}")
 
-    def at(self, x, y):
-        """(pixel count, index) of a pixel of the pass."""
+    def at(self, x, y, sample=0):
+        """(sample count, index) of a sample, a number or a word, of a pixel of the pass."""
         row, count = self.pixels()
         line = self.let(f"mul i64 {self.wide(y)}, {self.wide(row)}")
-        return count, self.let(f"add i64 {line}, {self.wide(x)}")
+        index = self.let(f"add i64 {line}, {self.wide(x)}")
+        if self.samples == 1:
+            return count, index
+        first = self.let(f"mul i64 {index}, {self.samples}")
+        sample = sample if isinstance(sample, int) else self.wide(sample)
+        return self.let(f"mul i64 {count}, {self.samples}"), self.let(f"add i64 {first}, {sample}")
 
     def place(self, where, before, size, base="%frame"):
-        """The address of element `where` = (count, index) of the `size`-byte array after `before` bytes per pixel."""
+        """The address of element `where` = (count, index) of the `size`-byte array after `before` bytes per sample."""
         count, index = where
         start = self.let(f"mul i64 {count}, {before}")
         offset = self.let(f"mul i64 {index}, {size}")
@@ -416,6 +443,15 @@ class Code:
         at = self.place(where, tile.offset(member), member.size)
         at = self.let(f"getelementptr inbounds i8, {FRAME_T} {at}, i64 {offset}")
         return self.let(f"bitcast {FRAME_T} {at} to {part.type} addrspace(1)*")
+
+    def layer(self, name, base, layer, each):
+        """%name: `base` past the parts of the layers before `layer` (a word), of `each` bytes (a 64-bit value)."""
+        before = self.let(f"mul i64 {self.wide(layer)}, {each}")
+        self.put(f"%{name} = getelementptr inbounds i8, {FRAME_T} {base}, i64 {before}")
+
+    def frame(self, tile, base, layer):
+        """%frame: the part of `layer` in the frames of all."""
+        self.layer("frame", base, layer, self.let(f"mul i64 {self.pixels()[1]}, {tile.pixel_bytes}"))
 
     def inside(self, x, y):
         a = self.let(f"icmp ult i32 {x}, {self.word(PASS_W)}")
@@ -452,14 +488,14 @@ class Code:
         return "\n".join([head + " {", "entry:", *slots, *self.lines, "}"]) + "\n"
 
 
-def new_code():
-    code = Code()
+def new_code(samples=1):
+    code = Code(samples)
     code.slots = []
     return code
 
 
-def pair(code, value, kind="i32"):
-    return tuple(code.let(f"extractelement <2 x {kind}> {value}, i64 {i}") for i in (0, 1))
+def pair(code, value, kind="i32", lanes=2):
+    return tuple(code.let(f"extractelement <{lanes} x {kind}> {value}, i64 {i}") for i in (0, 1))
 
 
 def toward_zero(code, value):
@@ -567,8 +603,8 @@ def declarations(tile):
 
 
 def access_helpers(tile):
-    """The functions the body's imageblock calls become. A coordinate wraps inside the tile, so no
-    access leaves it."""
+    """The functions the body's imageblock calls become. A coordinate wraps inside the tile and a sample inside the
+    pixel, so no access leaves them."""
     out = []
 
     def where(code):
@@ -588,32 +624,47 @@ def access_helpers(tile):
             out.append(code.function(f"define internal {FRAME_T} @__isim_struct(<2 x i16> %coord, {context}) alwaysinline"))
             continue
         if m.rt in tile.reads:
-            code = new_code()
-            v = code.let(f"load {m.type}, {m.type} addrspace(1)* {code.value(tile, m, code.at(*where(code)))}, align {m.align}")
+            code = new_code(tile.samples)
+            sample = ()
+            if tile.by_sample:
+                sample = [code.let(f"and i32 {code.let('zext i16 %sample to i32')}, {tile.samples - 1}")]
+            v = code.let(f"load {m.type}, {m.type} addrspace(1)* {code.value(tile, m, code.at(*where(code), *sample))}, "
+                         f"align {m.align}")
             code.put(f"ret {m.type} {v}")
-            out.append(code.function(f"define internal {m.type} @__isim_load{m.rt}(<2 x i16> %coord, {context}) "
-                                     "alwaysinline"))
+            out.append(code.function(f"define internal {m.type} @__isim_load{m.rt}(<2 x i16> %coord, "
+                                     f"{'i16 %sample, ' if tile.by_sample else ''}{context}) alwaysinline"))
         if m.rt in tile.writes:
-            code = new_code()
-            spot = code.at(*where(code))
+            code = new_code(tile.samples)
+
+            def put(*sample):
+                spot = code.at(*place, *sample)
+                code.put(f"store {m.type} {value}, {m.type} addrspace(1)* {code.value(tile, m, spot)}, align {m.align}")
+                code.put(f"store i8 1, {FRAME_T} {code.place(spot, tile.mark(m), 1)}, align 1")
+            place = where(code)
             value = stored(code, m, tile.formats[m.rt]) if m.rt in tile.formats else "%value"
-            code.put(f"store {m.type} {value}, {m.type} addrspace(1)* {code.value(tile, m, spot)}, align {m.align}")
-            code.put(f"store i8 1, {FRAME_T} {code.place(spot, tile.mark(m), 1)}, align 1")
+            for s in range(tile.samples) if tile.by_sample else ():
+                code.when(code.let(f"icmp ne i16 {code.let(f'and i16 %mask, {1 << s}')}, 0"), lambda: put(s))
+            if not tile.by_sample:
+                put()
             code.put("ret void")
             out.append(code.function(f"define internal void @__isim_store{m.rt}({m.type} %value, <2 x i16> %coord, "
-                                     f"{context}) alwaysinline"))
+                                     f"{'i16 %mask, ' if tile.by_sample else ''}{context}) alwaysinline"))
     return out
 
 
 def rewrite_body(tile, body):
     context = f"{FRAME_T} %__frame, {WORDS_T} %__words, <2 x i32> %__group"
-    body = LOAD_CALL.sub(lambda m: re.sub(r"@air\..*", f"@__isim_load{m[2]}({m[3]}, {context})", m[0]), body)
-    body = STORE_CALL.sub(lambda m: f"call void @__isim_store{m[3]}({m[2]}, {m[4]}, {context})", body)
+    # At the pixel's rate: sample 0.
+    which = lambda sample: f"{sample}, " if tile.by_sample else ""
+    body = LOAD_CALL.sub(lambda m: re.sub(r"@air\..*", f"@__isim_load{m[2]}({m[3]}, "
+                                          f"{which(m[5] if int(m[4]) == SAMPLE_RATE else 'i16 0')}{context})", m[0]), body)
+    body = STORE_CALL.sub(lambda m: f"call void @__isim_store{m[3]}({m[2]}, {m[4]}, {which('i16 1')}{context})", body)
+    body = MASK_CALL.sub(lambda m: f"call void @__isim_store{m[3]}({m[2]}, {m[4]}, {which(m[5])}{context})", body)
     body = DATA_CALL.sub(lambda m: f"call {FRAME_T} @__isim_struct({m[1]}, {context})", body)
     for i, name in enumerate(("width", "height")):
         body = re.sub(rf"= (?:tail |musttail )?call i16 @air\.get_imageblock_{name}\(\)(?: #\d+)?",
                       f"= extractelement <2 x i16> %__tile, i64 {i}", body)
-    body = re.sub(r"= (?:tail )?call i16 @air\.get_imageblock_samples\(\)(?: #\d+)?", "= add i16 0, 1", body)
+    body = re.sub(r"= (?:tail )?call i16 @air\.get_imageblock_samples\(\)(?: #\d+)?", f"= add i16 0, {tile.samples}", body)
     body = body.replace("addrspace(4)", "addrspace(1)")
     body = re.sub(r"@llvm\.mem\w+\.[\w.]+", lambda m: m[0].replace("p4i8", "p1i8"), body)
     left = re.search(r"@air\.[\w.]*imageblock[\w.]*|\.p4", body)
@@ -647,8 +698,14 @@ def kernel(tile):
     if len(types) != len(params) or len(nodes) != len(params):
         refuse("its kernel annotation is not the one known")
     used, wrapper, passed = set(), [], []
-    code = new_code()
+    code = new_code(tile.samples)
     lid = "%lid"
+    if tile.layered:
+        # The dispatch has a row of threadgroups for each layer behind the other.
+        across, down = pair(code, "%spot", lanes=3)
+        row = code.let(f"insertelement <2 x i32> undef, i32 {across}, i64 0")
+        code.put(f"%group = insertelement <2 x i32> {row}, i32 {down}, i64 1")
+        code.put("%layer = extractelement <3 x i32> %spot, i64 2")
     for i, (kind, param, node) in enumerate(zip(types, params, nodes)):
         tag = re.match(r'!"([\w.]+)"', node)
         tag = tag[1] if tag else ""
@@ -662,6 +719,9 @@ def kernel(tile):
             if tag.endswith("in_grid"):
                 spot = [code.let(f"add i32 {a}, {b}") for a, b in zip(spot, pair(code, lid))]
             passed.append(f"{kind} {shaped(code, kind, *spot, '0' if tag.endswith('in_grid') else '1')}")
+            continue
+        if tag == LAYER and tile.layered:
+            passed.append(f"{kind} {shaped(code, kind, '%layer', '0', '0')}")
             continue
         if tag not in BUILTINS | RESOURCES:
             refuse(f"argument {tag}")
@@ -686,14 +746,22 @@ def kernel(tile):
         refuse(f"{len(used)} buffer arguments, no room for the {need} it needs beside them")
     slots = free[:need] + [NO_SLOT] * (3 - need)
     own = [(WORDS_T, buffer_node(slots[0], 2, "read", 4, "uint", "isim_words"), f"{WORDS_T} nocapture readonly %words"),
-           (FRAME_T, buffer_node(slots[1], 1, "read_write", 1, "uchar", "isim_frame"), f"{FRAME_T} %frame")]
+           (FRAME_T, buffer_node(slots[1], 1, "read_write", 1, "uchar", "isim_frame"), f"{FRAME_T} %{'frames' if tile.layered else 'frame'}")]
     if tile.memory:
-        own.append((FRAME_T, buffer_node(slots[2], 1, "read_write", 1, "uchar", "isim_memory"), f"{FRAME_T} %memory"))
+        own.append((FRAME_T, buffer_node(slots[2], 1, "read_write", 1, "uchar", "isim_memory"),
+                    f"{FRAME_T} %{'memories' if tile.layered else 'memory'}"))
     own += [("<2 x i32>", builtin_node("thread_position_in_threadgroup", "uint2", "isim_lid"), "<2 x i32> %lid"),
+            ("<3 x i32>", builtin_node("threadgroup_position_in_grid", "uint3", "isim_group"), "<3 x i32> %spot")
+            if tile.layered else
             ("<2 x i32>", builtin_node("threadgroup_position_in_grid", "uint2", "isim_group"), "<2 x i32> %group"),
             ("<2 x i32>", builtin_node("threadgroups_per_grid", "uint2", "isim_groups"), "<2 x i32> %groups"),
             ("i32", builtin_node("thread_index_in_threadgroup", "uint", "isim_index"), "i32 %index")]
     wrapper += own
+    if tile.layered:
+        code.frame(tile, "%frames", "%layer")
+        if tile.memory:
+            tiles = code.let(f"mul i64 {code.wide(code.word(TILES_X))}, {code.wide(code.word(TILES_Y))}")
+            code.layer("memory", "%memories", "%layer", code.let(f"mul i64 {tiles}, {code.wide(code.word(MEMORY))}"))
 
     lx, ly = pair(code, lid)
     gx, gy = pair(code, "%group")
@@ -705,21 +773,23 @@ def kernel(tile):
         # of the pass, which no save program ran for, hold what the pass starts with.
         def prepare(x, y):
             px, py = code.let(f"add i32 {ox}, {x}"), code.let(f"add i32 {oy}, {y}")
-            where = code.at(px, py)
-            for m in tile.marked:
-                code.put(f"store i8 0, {FRAME_T} {code.place(where, tile.mark(m), 1)}, align 1")
+            places = [code.at(px, py, s) for s in range(tile.samples)]
+            for where in places:
+                for m in tile.marked:
+                    code.put(f"store i8 0, {FRAME_T} {code.place(where, tile.mark(m), 1)}, align 1")
 
             def clear():
                 for m in tile.members:
                     if m.rt is None:
                         for part, at in m.parts:
                             code.put(f"store {part.type} zeroinitializer, {part.type} addrspace(1)* "
-                                     f"{code.part(tile, m, part, at, where)}, align {m.align}")
+                                     f"{code.part(tile, m, part, at, places[0])}, align {m.align}")
                     elif m.rt in tile.reads:
                         value = (start_value(code, m, tile.names[m.rt], ARGUMENTS + 2 * len(tile.memory) + 4 * m.rt)
                                  if tile.edges else "zeroinitializer")
-                        code.put(f"store {m.type} {value}, {m.type} addrspace(1)* "
-                                 f"{code.value(tile, m, where)}, align {m.align}")
+                        for where in places:
+                            code.put(f"store {m.type} {value}, {m.type} addrspace(1)* "
+                                     f"{code.value(tile, m, where)}, align {m.align}")
             if tile.reads:
                 code.when(code.let(f"xor i1 {code.inside(px, py)}, true"), clear)
         gw, gh = code.word(GROUP_W), code.word(GROUP_H)
@@ -814,7 +884,9 @@ def helper(tile, name, emit, declares, used):
         node, layout = implicit_node(sorted((c for c, *_ in attachments(used)), key=lambda c: c.rt),
                                      100 + max(map(int, tile.nodes)))
         imageblock = [node]
-    code = new_code()
+    code = new_code(tile.samples)
+    if tile.layered:
+        code.frame(tile, "%frames", code.let("zext i16 %layer to i32"))
     x, y = pair(code, "%at")
     code.when(code.inside(x, y), lambda: emit(code, x, y))
     code.put("ret void")
@@ -822,7 +894,10 @@ def helper(tile, name, emit, declares, used):
     params += [("<2 x i16>", builtin_node("thread_position_in_threadgroup", "ushort2", "lid"), "<2 x i16> %lid"),
                ("<2 x i32>", builtin_node("thread_position_in_grid", "uint2", "at"), "<2 x i32> %at"),
                (WORDS_T, buffer_node(0, 2, "read", 4, "uint", "words"), f"{WORDS_T} nocapture readonly %words"),
-               (FRAME_T, buffer_node(1, 1, "read_write", 1, "uchar", "frame"), f"{FRAME_T} %frame")]
+               (FRAME_T, buffer_node(1, 1, "read_write", 1, "uchar", "frame"),
+                f"{FRAME_T} %{'frames' if tile.layered else 'frame'}")]
+    if tile.layered:
+        params.append(("i16", builtin_node(LAYER.removeprefix("air."), "ushort", "layer"), "i16 %layer"))
     text = "\n".join(re.findall(r"^(?:target .*|%.* = type .*)$", tile.text, re.M)) + "\n\n"
     text += code.function(f"define void @{name}({', '.join(p for *_, p in params)}) local_unnamed_addr "
                           "mustprogress nounwind") + "\n"
@@ -842,14 +917,15 @@ def save(tile):
                 for c, *_ in colours}
 
     def emit(code, x, y):
-        where = code.at(x, y)
-        if not members:
-            code.put(f"store i8 0, {FRAME_T} {code.place(where, 0, 1)}, align 1")
-        for c, m, at in colours:
-            v = code.let(f"call {c.type} @air.load.implicit_imageblock.{c.air}(i32 {c.rt}, <2 x i16> %lid, i32 0, "
-                         "i16 0) nounwind readonly willreturn")
-            to = code.part(tile, m, c, at, where) if m.rt is None else code.value(tile, m, where)
-            code.put(f"store {c.type} {v}, {c.type} addrspace(1)* {to}, align {m.align}")
+        for s in range(tile.samples if members else 1):
+            where = code.at(x, y, s)
+            if not members:
+                code.put(f"store i8 0, {FRAME_T} {code.place(where, 0, 1)}, align 1")
+            for c, m, at in colours:
+                v = code.let(f"call {c.type} @air.load.implicit_imageblock.{c.air}(i32 {c.rt}, <2 x i16> %lid, "
+                             f"i32 {SAMPLE_RATE if tile.samples > 1 else PIXEL_RATE}, i16 {s}) nounwind readonly willreturn")
+                to = code.part(tile, m, c, at, where) if m.rt is None else code.value(tile, m, where)
+                code.put(f"store {c.type} {v}, {c.type} addrspace(1)* {to}, align {m.align}")
     return helper(tile, SAVE_NAME, emit, declares, members)
 
 
@@ -858,29 +934,32 @@ def restore(tile):
     members = [m for m in tile.members if m.rt in tile.writes]
     if not members:
         return None
-    declares = {f"declare void @air.store.implicit_imageblock.{c.air}({c.type}, i32, <2 x i16>, i32, i16) "
+    one = tile.samples == 1
+    store = "air.store.implicit_imageblock." + ("" if one else "mask.")
+    declares = {f"declare void @{store}{c.air}({c.type}, i32, <2 x i16>, {'i32, ' if one else ''}i16) "
                 "nounwind willreturn writeonly" for c, *_ in attachments(members)}
 
     def emit(code, x, y):
-        where = code.at(x, y)
-        for m in members:
-            def write():
-                for c, _, at in attachments([m]):
-                    of = code.part(tile, m, c, at, where) if m.rt is None else code.value(tile, m, where)
-                    v = code.let(f"load {c.type}, {c.type} addrspace(1)* {of}, align {m.align}")
-                    code.put(f"call void @air.store.implicit_imageblock.{c.air}({c.type} {v}, i32 {c.rt}, <2 x i16> %lid, "
-                             "i32 0, i16 0) nounwind willreturn writeonly")
-            if m.rt is None:
-                write()
-            else:
-                mark = code.let(f"load i8, {FRAME_T} {code.place(where, tile.mark(m), 1)}, align 1")
-                code.when(code.let(f"icmp ne i8 {mark}, 0"), write)
+        for s in range(tile.samples):
+            where = code.at(x, y, s)
+            for m in members:
+                def write():
+                    for c, _, at in attachments([m]):
+                        of = code.part(tile, m, c, at, where) if m.rt is None else code.value(tile, m, where)
+                        v = code.let(f"load {c.type}, {c.type} addrspace(1)* {of}, align {m.align}")
+                        code.put(f"call void @{store}{c.air}({c.type} {v}, i32 {c.rt}, <2 x i16> %lid, "
+                                 f"{'i32 0, i16 0' if one else f'i16 {1 << s}'}) nounwind willreturn writeonly")
+                if m.rt is None:
+                    write()
+                else:
+                    mark = code.let(f"load i8, {FRAME_T} {code.place(where, tile.mark(m), 1)}, align 1")
+                    code.when(code.let(f"icmp ne i8 {mark}, 0"), write)
     return helper(tile, RESTORE_NAME, emit, declares, members)
 
 
-def programs(text, name, formats=None, colours=1):
-    """(Tile, save, kernel, restore or None, slots) of a tile function's AIR text; analyse() has the last two."""
-    tile = analyse(text, name, formats, colours)
+def programs(text, name, formats=None, colours=1, samples=1, layered=False):
+    """(Tile, save, kernel, restore or None, slots) of a tile function's AIR text; analyse() has the last three."""
+    tile = analyse(text, name, formats, colours, samples, layered)
     kernel_text, slots = kernel(tile)
     return tile, save(tile), kernel_text, restore(tile), slots
 
@@ -889,12 +968,13 @@ def part(tile, slots, matches):
     """The reply's TILC part: "TILC", u8 version, u8 flags (READS: the save program has members to save;
     RESTORES: a restore program follows; MATCHES: threadgroupSizeMatchesTileSize; COUNTS_THREADS: a
     threads_per_grid argument, only known for a threadgroup of the tile's size; EDGES: the parameter words
-    end with the colours' starting values, and a pass may have partial tiles; worker and runtime come from one
-    build, an older runtime refuses the part), u8 slots of the
+    end with the colours' starting values, and a pass may have partial tiles; LAYERED: the programs find the part of
+    their layer; worker and runtime come from one build, an older runtime refuses the part), u8 slots of the
     parameter words, the frame and the threadgroup memory (NO_SLOT without), u8 count of threadgroup
     arguments, u16 frame bytes per pixel, then a u8 slot for each threadgroup argument."""
     flags = ((READS if tile.reads else 0) | (RESTORES if tile.writes else 0) | (MATCHES if matches else 0)
-             | (COUNTS_THREADS if tile.counts_threads else 0) | (EDGES if tile.edges else 0))
+             | (COUNTS_THREADS if tile.counts_threads else 0) | (EDGES if tile.edges else 0)
+             | (LAYERED if tile.layered else 0))
     return (MAGIC + pack("<BBBBBBH", VERSION, flags, *slots, len(tile.memory), tile.pixel_bytes)
             + bytes(tile.memory))
 
@@ -939,7 +1019,7 @@ def reply(chip, capture, mesa, digest, compile_pair):
     It is the save program's reply as an ordinary tile pipeline, then three parts, each a u32 length and
     its bytes: part(), the kernel's reply (compute.reply) and the restore program's, empty without one."""
     from batch import function_air
-    from dynamic import accepted, tile_compute
+    from dynamic import SAMPLES, accepted, tile_compute, tile_layers, tile_samples
     from meshcull import triple
     from metalenum import PIXELFORMAT
     from tile import parse
@@ -947,8 +1027,8 @@ def reply(chip, capture, mesa, digest, compile_pair):
             or (capture / "1-frag.metallib").exists()):
         return None
     labels, samples, matches, name = parse((capture / "1.txt").read_text())
-    if samples != 1:
-        return None                     # tile.capture refuses it by name
+    if samples not in SAMPLES or samples != 1 and not tile_samples(chip, accepted(capture / "1.accept")):
+        return None                     # tile.check_dispatch() refuses it by name
     module = function_air((capture / "1-vert.metallib").read_bytes(), "compute", name)
     work = capture.parent / "tile-compute"
     text = disassemble(work, module)
@@ -960,7 +1040,8 @@ def reply(chip, capture, mesa, digest, compile_pair):
             refuse(f"colour {rt} of format {name_}, of which tile memory holds more than the attachment keeps")
     tile, save_text, kernel_text, restore_text, slots = programs(
         text, name, names,
-        1 + max((int(x.split(":", 1)[0]) for x in labels), default=-1))
+        1 + max((int(x.split(":", 1)[0]) for x in labels), default=-1), samples,
+        tile_layers(chip, accepted(capture / "1.accept")))
     block = next((m for m in tile.members if m.rt is None), None)
     if block and "IB" not in accepted(capture / "1.accept")[0]:
         raise ValueError("tile function with an explicit imageblock as a kernel: this driver takes none (IB)")

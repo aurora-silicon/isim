@@ -1,8 +1,8 @@
 """The device's icon store follows the render stack (mkdev.py icons_fresh, build.sh render_id / boot), and the Darling
 namespace holder does not pin its caller's cwd (darling-holder.sh --holder-body).
 
-Neo's golden carried a Safari icon that a 12-15 render stack drew as a plain blue circle; iconservicesagent keeps
-GPU-drawn icons across boots, goldens and kits, so every later kit showed the blue circle in both modes."""
+A device once kept a Safari icon that an older render stack had drawn as a plain blue circle; iconservicesagent keeps
+GPU-drawn icons across boots, goldens and builds, so every later build showed the blue circle in both modes."""
 from pathlib import Path
 import importlib.util
 import os
@@ -62,7 +62,7 @@ class IconsFreshTests(unittest.TestCase):
         return Path(self.data, self.mod.ICONS_STAMP).read_text().strip()
 
     def test_unstamped_store_goes(self):
-        # a golden made before stamps (Neo's 24C64-6bc8564fd65e) or a device seeded from one
+        # a golden made before stamps (24C64-6bc8564fd65e was one) or a device seeded from one
         g = self.store()
         self.assertEqual(self.mod.icons_fresh(self.data, "kitA-native"), (False, 3, None))
         self.assertFalse(os.path.exists(os.path.dirname(g)))

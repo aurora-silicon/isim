@@ -76,11 +76,13 @@ class ReleaseTests(unittest.TestCase):
                                  (2, 0x2cf), (3, 0x2c3), (4, 0x23f), (8, 0x2f3),
                                  # ordered partitions need not be the written slots:
                                  # raster_order_group(0) on slot 1, read-only [[color(1)]]
-                                 (2, 0x2f3), (1, 0x2e3)]:
+                                 (2, 0x2f3), (1, 0x2e3),
+                                 # calls: classes 0 and 1 stay with the fragment
+                                 (2, 0x2cc), (3, 0x2c0), (7, 0x200)]:
             with self.subTest(written=written, release=hex(release)):
                 self.assertTrue(dynamic.release_ok(written, release))
         for written, release in [(1, 0), (1, 0x2ff), (0, 0x2f3), (1, 0x2f1), (1, 0x3f3),
-                                 (1, 0xf3)]:
+                                 (1, 0xf3), (0, 0x2f0), (0, 0x2fc), (1, 0x2fc), (3, 0x2c1)]:
             with self.subTest(written=written, release=hex(release)):
                 self.assertFalse(dynamic.release_ok(written, release))
 

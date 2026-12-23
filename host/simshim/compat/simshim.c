@@ -221,8 +221,8 @@ __attribute__((constructor)) static void shim_poster_static_init(void)
 // 30 by default; 0: never; under the JIT only when set). Metal.framework's Info.plist makes it a _MultipleInstances
 // XPC service, one per Metal client, and this simulator build compiles out its own idle exit (MTLCompilerService's
 // createIdleTimer lambda only names the timer): every poster extension / app that once compiled a shader kept one
-// alive for good (Neo: 8 of them, ~210 MB RSS each; m3: 68 MB PSS, 14.7 MB private dirty each). The client copes with
-// the exit: Metal's MTLXPCCompilerConnection ignores the INTERRUPTED event and checks the connection before every
+// alive for good (A18 Pro: 8 of them, ~210 MB RSS each; M3 Pro: 68 MB PSS, 14.7 MB private dirty each). The client copes
+// with the exit: Metal's MTLXPCCompilerConnection ignores the INTERRUPTED event and checks the connection before every
 // request, relaunching the service and retrying (the path Apple's own idle exit and jetsam take). The service handles
 // each request inside its connection's event handler (it replies there; no dispatch_async), so wrapping the handlers
 // it sets counts requests in flight; the timer exits only between requests. _exit, not exit: LLVM's static destructors.
@@ -2988,11 +2988,13 @@ void shim_link_load(void);   // simshim_link.m
 void shim_carry_load(void);   // simshim_carry.m
 void shim_blit_load(void);   // simshim_blit.m
 void shim_sizes_load(void);   // simshim_sizes.c
+void shim_reflect_load(void);   // simshim_reflect.m
 bool shim_link_on(void);   // simshim_link.m
 bool shim_mtl4_on(void);   // simshim_mtl4.m
 bool shim_carry_on(void);   // simshim_carry.m
 bool shim_respond_on(void);   // simshim_respond.c
 bool shim_sizes_on(void);   // simshim_sizes.c
+bool shim_reflect_on(void);   // simshim_reflect.m
 // The hook groups a system process (Apple's client: not a user-installed app) may install, in one place. The hooks
 // line carries this list, test_simshim_hooks reads it, and boot-run fails a row whose system process names a group
 // outside it: a new group is a user app's only until it is added here.
@@ -3003,7 +3005,7 @@ bool shim_sizes_on(void);   // simshim_sizes.c
 // exe=<path>". user is
 // simshim_userapp.h's answer; groups are this process's decisions: link (simshim_link.m), rid (real resource IDs and
 // argument buffers tier 2: shim_names_texture_ids), mtl4, tile, lossless (with the families), carry, respond, blit
-// (simshim_blit.m, every process), sizes. Apple's client processes must have no link, rid, respond or sizes (int-3.5 cand3: the
+// (simshim_blit.m, every process), sizes, reflect. Apple's client processes must have no link, rid, respond, sizes or reflect (int-3.5 cand3: the
 // linked-function client in SpringBoard took the foreground layers off Home's app icons). Unset: nothing.
 static void shim_hooks_report(void)
 {
@@ -3023,9 +3025,9 @@ static void shim_hooks_report(void)
 	struct { const char* name; bool on; } g[] = {
 		{ "link", shim_link_on() }, { "rid", shim_names_texture_ids() }, { "mtl4", shim_mtl4_on() }, { "tile", true },
 		{ "lossless", shim_fam_mode != 0 }, { "carry", shim_carry_on() }, { "respond", shim_respond_on() },
-		{ "blit", true }, { "sizes", shim_sizes_on() },
+		{ "blit", true }, { "sizes", shim_sizes_on() }, { "reflect", shim_reflect_on() },
 	};
-	char groups[64] = "";
+	char groups[96] = "";
 	for (size_t i = 0; i < sizeof g / sizeof *g; i++)
 		if (g[i].on)
 			snprintf(groups + strlen(groups), sizeof groups - strlen(groups), "%s%s", *groups ? "," : "", g[i].name);
@@ -3076,6 +3078,7 @@ static void* shim_metal_dlopen(const char* path, int mode)
 		shim_carry_load();
 		shim_blit_load();
 		shim_sizes_load();
+		shim_reflect_load();
 		shim_hooks_report();
 	}
 	return h;

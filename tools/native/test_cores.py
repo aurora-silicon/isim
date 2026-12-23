@@ -78,38 +78,40 @@ class Cores(unittest.TestCase):
 
     @unittest.skipUnless(uclamp() and subprocess.run(["unshare", "-rm", "true"], capture_output=True).returncode == 0, "no uclamp or namespaces here")
     def test_the_rest_gives_it_back(self):
-        """Two stand-in containers (a phone's and a compiler's), each in a mount namespace of its own as Darling's: a copy
-        of sleep is their darlingserver"""
-        server = self.tmp / "darlingserver"
-        shutil.copy(shutil.which("sleep"), server)
+        """Two stand-in containers (a phone's and a compiler's), each in a mount namespace of its own as Darling's; python
+        running the prefix is their darlingserver"""
         app, daemon = "/rt/SpringBoard.app/SpringBoard", "/rt/usr/libexec/searchd"
-        phones = [subprocess.Popen(["uclampset", "-m", "300", "unshare", "-rm", "bash", "-c",
-                                    f'(exec -a {app} sleep 20) & (exec -a {daemon} sleep 20) & echo $(jobs -p); exec {server} 20'],
-                                   stdout=subprocess.PIPE, text=True, start_new_session=True) for _ in range(2)]
+        prefixes = [self.tmp / "phone", self.tmp / "compiler"]
+        for p in prefixes:
+            p.mkdir()
+            (p / "__main__.py").write_text("import time; time.sleep(20)")
+        servers = [subprocess.Popen(["uclampset", "-m", "300", "unshare", "-rm", "bash", "-c",
+                                     f'(exec -a {app} sleep 20) & (exec -a {daemon} sleep 20) & echo $(jobs -p); exec -a darlingserver python3 {p}'],
+                                    stdout=subprocess.PIPE, text=True, start_new_session=True) for p in prefixes]
         other = subprocess.Popen(["uclampset", "-m", "300", "sleep", "20"])
         pids = []
         try:
-            for phone in phones:
-                own = [int(p) for p in phone.stdout.readline().split()]
+            for server in servers:
+                own = [int(p) for p in server.stdout.readline().split()]
                 pids += own
                 for _ in range(100):
-                    if os.path.realpath(f"/proc/{phone.pid}/exe") == str(server.resolve()) and \
+                    if Path(f"/proc/{server.pid}/cmdline").read_bytes().startswith(b"darlingserver\0") and \
                             all(Path(f"/proc/{p}/cmdline").read_bytes().startswith(b"/rt/") for p in own):
                         break
                     subprocess.run(["sleep", "0.05"])
-            r = bash('cores_min() { echo 300; }\ncores_rest "$1"', server)
+            r = bash('cores_min() { echo 300; }\ncores_rest "$1"', f"{prefixes[0]}/")
             self.assertEqual((r.returncode, r.stdout, r.stderr), (0, "", ""))
-            for i, phone in enumerate(phones):
-                self.assertEqual([minimum(p) for p in (phone.pid, *pids[2 * i:2 * i + 2])], [300, 300, 0], "server, app, daemon")
+            self.assertEqual([minimum(p) for p in (servers[0].pid, *pids[:2])], [300, 300, 0], "server, app, daemon")
+            self.assertEqual([minimum(p) for p in (servers[1].pid, *pids[2:])], [300] * 3, "the other container")
             self.assertEqual(minimum(other.pid), 300, "another program")
             self.assertEqual(bash('cores_min() { echo 300; }\ncores_rest "$1"', self.tmp / "gone").returncode, 0, "no phone")
         finally:
             for p in pids:
                 os.kill(p, 9)
-            for p in (*phones, other):
+            for p in (*servers, other):
                 p.kill()
                 p.wait()
-            for p in phones:
+            for p in servers:
                 p.stdout.close()
 
 

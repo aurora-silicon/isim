@@ -691,14 +691,15 @@ MC_TEST(render, occlusion_parallel_private, "MTLParallelRenderCommandEncoder ren
 	return MC_PASS;
 }
 
-// The two encoders of a parallel encoder count at the same offset: one pass, so the answer is their sum or more (not
-// counted: visible), never the last encoder's own, here none.
+// The two encoders of a parallel encoder count at the same offset: one pass, so the answer is their sum, not the last
+// encoder's own, here none. A pass after them with the same descriptor is another pass, whose count replaces theirs.
 MC_TEST(render, occlusion_parallel_same, "MTLParallelRenderCommandEncoder renderCommandEncoder;MTLRenderPassDescriptor visibilityResultBuffer") {
 	NSError* err = nil;
 	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
 	MC_NOTNIL(p, err);
-	id<MTLBuffer> vis = mc_buf(dev, 16);
+	id<MTLBuffer> vis = mc_buf(dev, 24);
 	MTLRenderPassDescriptor* rp = pass(rt(dev), MTLClearColorMake(0, 0, 0, 1));
+	rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
 	rp.visibilityResultBuffer = vis;
 	float c[4] = { 1, 1, 1, 1 };
 	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
@@ -707,7 +708,7 @@ MC_TEST(render, occlusion_parallel_same, "MTLParallelRenderCommandEncoder render
 	id<MTLRenderCommandEncoder> es[2] = { [pe renderCommandEncoder], [pe renderCommandEncoder] };
 	for (int i = 0; i < 2; i++) {
 		[es[i] setRenderPipelineState:p]; [es[i] setVertexBytes:c length:16 atIndex:0];
-		for (int at = 0; at < 2; at++) {  // offset 0: 100 then none; offset 8: 100 each
+		for (int at = 0; at < 3; at++) {  // offset 0: 100 then none; offsets 8 and 16: 100 each
 			[es[i] setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * at];
 			[es[i] setScissorRect:(MTLScissorRect){ 0, 0, 10, 10 }];
 			[es[i] drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:i && !at ? 0 : 4];
@@ -715,17 +716,97 @@ MC_TEST(render, occlusion_parallel_same, "MTLParallelRenderCommandEncoder render
 		[es[i] endEncoding];
 	}
 	[pe endEncoding];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+	[re setRenderPipelineState:p]; [re setVertexBytes:c length:16 atIndex:0];
+	[re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:16];
+	[re setScissorRect:(MTLScissorRect){ 0, 0, 3, 5 }];
+	[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[re endEncoding];
 	NSString* e = mc_run(cb);
 	MC_CHECK(!e, @"%@", e);
 	const uint64_t* v = vis.contents;
-	[detail appendFormat:@"%llu %llu", v[0], v[1]];
-	MC_CHECK(v[0] >= 100 && v[1] >= 200, @": want 100 and 200 or more");
+	MC_CHECK(v[0] == 100 && v[1] == 200 && v[2] == 15, @"%llu %llu %llu, want 100 200 15", v[0], v[1], v[2]);
 	return MC_PASS;
 }
 
-// Results that cannot be counted answer more than was drawn, never less: an offset taken twice in a pass (Metal adds the
-// two up), and a pass that accumulates.
-MC_TEST(render, occlusion_not_less, "MTLRenderCommandEncoder setVisibilityResultMode:offset:;MTLRenderPassDescriptor visibilityResultType") {
+// A pass with no attachment has its size and its sample count from the descriptor alone. The fragment function marks each
+// sample it runs for in its pixel's word.
+static NSString* const NO_ATTACHMENT = MC_MSL
+	"vertex float4 whole(uint v [[vertex_id]]) { return float4((v & 1) ? 3.0 : -1.0, (v & 2) ? 3.0 : -1.0, 0.5, 1); }\n"
+	"fragment void mark(float4 p [[position]], uint s [[sample_id]], device atomic_uint* seen [[buffer(0)]]) {\n"
+	"  atomic_fetch_or_explicit(&seen[uint(p.y) * 16u + uint(p.x)], 1u << s, memory_order_relaxed); }\n";
+
+MC_TEST(render, no_attachment, "MTLRenderPassDescriptor defaultRasterSampleCount;MTLRenderPassDescriptor renderTargetWidth;"
+        "MTLRenderPassDescriptor renderTargetHeight") {
+	NSError* err = nil;
+	id<MTLLibrary> lib = mc_lib(dev, NO_ATTACHMENT, &err);
+	MC_NOTNIL(lib, err);
+	for (NSUInteger samples = 1; samples <= 4; samples *= 4) {
+		MTLRenderPipelineDescriptor* pd = [MTLRenderPipelineDescriptor new];
+		pd.vertexFunction = [lib newFunctionWithName:@"whole"];
+		pd.fragmentFunction = [lib newFunctionWithName:@"mark"];
+		pd.rasterSampleCount = samples;
+		id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:pd error:&err];
+		MC_NOTNIL(p, err);
+		id<MTLBuffer> seen = mc_buf(dev, 16 * 16 * 4);
+		MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+		rp.renderTargetWidth = rp.renderTargetHeight = 16;
+		rp.defaultRasterSampleCount = samples;
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+		MC_NOTNIL(re, nil);
+		[re setRenderPipelineState:p];
+		[re setFragmentBuffer:seen offset:0 atIndex:0];
+		[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		[re endEncoding];
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"%lu sample(s): %@", (unsigned long)samples, e);
+		const uint32_t* v = seen.contents;
+		for (int i = 0; i < 16 * 16; i++)
+			MC_CHECK(v[i] == (1u << samples) - 1, @"%lu sample(s), pixel %d, %d: samples %#x", (unsigned long)samples, i % 16,
+			         i / 16, v[i]);
+	}
+	return MC_PASS;
+}
+
+// A parallel encoder of a pass that accumulates: its two encoders draw 100 and 15 samples at offset 0 and the second one
+// 15 at offset 8, each added to the 7 that was there.
+MC_TEST(render, occlusion_parallel_accumulates, "MTLParallelRenderCommandEncoder renderCommandEncoder;MTLRenderPassDescriptor visibilityResultType") {
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLBuffer> vis = mc_buf(dev, 16);
+	uint64_t* v = vis.contents;
+	v[0] = v[1] = 7;
+	MTLRenderPassDescriptor* rp = pass(rt(dev), MTLClearColorMake(0, 0, 0, 1));
+	rp.visibilityResultBuffer = vis;
+	SEL type = sel_registerName("setVisibilityResultType:");  // iOS 26: not in every SDK this builds against
+	if (![rp respondsToSelector:type]) MC_SKIPF(@"this iOS has no -[MTLRenderPassDescriptor setVisibilityResultType:]; mtl4/occlusion_resumed_accumulates takes the same way");
+	((void (*)(id, SEL, NSInteger))objc_msgSend)(rp, type, 1);  // MTLVisibilityResultTypeAccumulate
+	float c[4] = { 1, 1, 1, 1 };
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:rp];
+	MC_NOTNIL(pe, nil);
+	id<MTLRenderCommandEncoder> es[2] = { [pe renderCommandEncoder], [pe renderCommandEncoder] };
+	for (int i = 0; i < 2; i++) {
+		[es[i] setRenderPipelineState:p]; [es[i] setVertexBytes:c length:16 atIndex:0];
+		[es[i] setScissorRect:i ? (MTLScissorRect){ 0, 0, 3, 5 } : (MTLScissorRect){ 0, 0, 10, 10 }];
+		for (int at = 0; at <= i; at++) {
+			[es[i] setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * at];
+			[es[i] drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+		}
+		[es[i] endEncoding];
+	}
+	[pe endEncoding];
+	NSString* e = mc_run(cb);
+	MC_CHECK(!e, @"%@", e);
+	MC_CHECK(v[0] == 122 && v[1] == 22, @"%llu %llu, want 122 22", v[0], v[1]);
+	return MC_PASS;
+}
+
+// An offset taken twice in a pass, whose two counts add up (Apple's page allows an offset once in a pass; a device adds
+// all the same), and a pass that accumulates: its count is added to what the buffer held, 7.
+MC_TEST(render, occlusion_adds, "MTLRenderCommandEncoder setVisibilityResultMode:offset:;MTLRenderPassDescriptor visibilityResultType") {
 	NSError* err = nil;
 	id<MTLRenderPipelineState> p = mc_rps(dev, SRC, @"vquad", @"color", MTLPixelFormatRGBA8Unorm, &err);
 	MC_NOTNIL(p, err);
@@ -758,8 +839,8 @@ MC_TEST(render, occlusion_not_less, "MTLRenderCommandEncoder setVisibilityResult
 	MC_CHECK(!e, @"%@", e);
 	const uint64_t* v = vis.contents;
 	[detail appendFormat:@"twice %llu once %llu accumulated %llu%s", v[0], v[1], v[3], accumulates ? "" : " (no visibilityResultType here)"];
-	MC_CHECK(v[0] >= 200 && v[1] == 100, @"twice %llu, want 200 or more; once %llu, want 100", v[0], v[1]);
-	MC_CHECK(!accumulates || v[3] >= 107, @"accumulated %llu, want 107 or more", v[3]);
+	MC_CHECK(v[0] == 200 && v[1] == 100, @": want twice 200, once 100");
+	MC_CHECK(!accumulates || v[3] == 107, @": want accumulated 107");
 	return MC_PASS;
 }
 
@@ -1292,6 +1373,74 @@ MC_TEST(render, tile_size, "MTLRenderCommandEncoder tileWidth;MTLRenderCommandEn
 				MC_CHECK(!memcmp(px + 4 * x, want, sizeof want), @"pass %d: (%d, %d) is %g %g %g %g", row, x, y,
 				         px[4 * x], px[4 * x + 1], px[4 * x + 2], px[4 * x + 3]);
 			}
+		}
+	}
+	return MC_PASS;
+}
+
+// The threadgroup memory of a pass's tiles, which is one memory over all encoders of a parallel encoder. The first one keeps
+// a number for each pixel there and adds it to the colour. The second one only sets a length, or adds the number again: this
+// stack does not carry the memory from the one to the other, so the command buffer has to fail and name the argument. It
+// must never complete with another colour.
+static NSString* const TILE_KEEP = MC_MSL
+	"struct COLORS { float4 a [[color(0)]]; };\n"
+	"kernel void keep(imageblock<COLORS, imageblock_layout_implicit> img, ushort2 l [[thread_position_in_threadgroup]],\n"
+	"  constant uint& w [[buffer(0)]], threadgroup float* m [[threadgroup(0)]]) { m[l.y * w + l.x] = img.read(l).a.x + 1; }\n"
+	"kernel void add(imageblock<COLORS, imageblock_layout_implicit> img, ushort2 l [[thread_position_in_threadgroup]],\n"
+	"  constant uint& w [[buffer(0)]], threadgroup float* m [[threadgroup(0)]]) {\n"
+	"  COLORS v = img.read(l); v.a.y += m[l.y * w + l.x]; img.write(v, l); }\n";
+
+MC_TEST(render, tile_memory_parallel, "MTLRenderCommandEncoder setThreadgroupMemoryLength:offset:atIndex:;"
+        "MTLRenderPassDescriptor threadgroupMemoryLength;MTLParallelRenderCommandEncoder renderCommandEncoder") {
+	NSError* err = nil;
+	id<MTLLibrary> lib = mc_lib(dev, TILE_KEEP, &err);
+	MC_NOTNIL(lib, err);
+	id<MTLRenderPipelineState> made[2];
+	for (int k = 0; k < 2; k++) {
+		MTLTileRenderPipelineDescriptor* d = [MTLTileRenderPipelineDescriptor new];
+		d.tileFunction = [lib newFunctionWithName:k ? @"add" : @"keep"];
+		d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+		d.threadgroupSizeMatchesTileSize = YES;
+		made[k] = [dev newRenderPipelineStateWithTileDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+		MC_NOTNIL(made[k], err);
+	}
+	for (int uses = 0; uses < 2; uses++) {
+		id<MTLTexture> t = mc_tex(dev, MTLPixelFormatRGBA32Float, 64, 64, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
+		p.colorAttachments[0].texture = t;
+		p.colorAttachments[0].loadAction = MTLLoadActionClear;
+		p.colorAttachments[0].clearColor = MTLClearColorMake(1000, 2000, 3000, 4000);
+		p.colorAttachments[0].storeAction = MTLStoreActionStore;
+		p.threadgroupMemoryLength = 4096;
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLParallelRenderCommandEncoder> pe = [cb parallelRenderCommandEncoderWithDescriptor:p];
+		id<MTLRenderCommandEncoder> re[2] = { [pe renderCommandEncoder], [pe renderCommandEncoder] };
+		for (int half = 0; half < 2; half++) {
+			uint32_t w = (uint32_t)re[half].tileWidth, h = (uint32_t)re[half].tileHeight;
+			MC_CHECK(w * h * 4 <= 4096, @"tiles of %ux%u", w, h);
+			[re[half] setThreadgroupMemoryLength:4096 offset:0 atIndex:0];
+			for (int k = half; k < 2 && (!half || uses); k++) {
+				[re[half] setRenderPipelineState:made[k]];
+				[re[half] setTileBytes:&w length:sizeof w atIndex:0];
+				[re[half] dispatchThreadsPerTile:MTLSizeMake(w, h, 1)];
+			}
+			[re[half] endEncoding];
+		}
+		[pe endEncoding];
+		NSString* e = mc_run(cb);
+		if (uses && e) {
+			MC_CHECK([e containsString:@"a threadgroup argument has no memory"], @"%@", e);
+			[detail appendString:@"a second encoder that reads the memory is refused by name"];
+			continue;
+		}
+		MC_CHECK(!e, @"%s: %@", uses ? "read again" : "only set again", e);
+		float px[64 * 4];
+		const float want[4] = { 1000, 3001 + 1001 * uses, 3000, 4000 };
+		for (int y = 0; y < 64; y++) {
+			[t getBytes:px bytesPerRow:sizeof px fromRegion:MTLRegionMake2D(0, y, 64, 1) mipmapLevel:0];
+			for (int x = 0; x < 64; x++)
+				MC_CHECK(!memcmp(px + 4 * x, want, sizeof want), @"%s: (%d, %d) is %g %g %g %g", uses ? "read again" : "only set again",
+				         x, y, px[4 * x], px[4 * x + 1], px[4 * x + 2], px[4 * x + 3]);
 		}
 	}
 	return MC_PASS;

@@ -6,14 +6,16 @@ an app's own buffer holds from the frame before: an offset a mode took is always
   visibility_msaa_4x      samples, not pixels
   visibility_passes       several passes into one buffer, which the same command buffer then copies on the GPU
   visibility_tiles        a pass that a tile function splits
-  visibility_uncounted    what cannot be counted answers visible, and the offsets around it are still counted"""
+  visibility_adds         one offset counted by several queries: set again in the pass, and around a barrier
+  visibility_accumulate   a pass that adds to what the buffer holds, in its low 32 bits, and ORs a boolean into it
+  visibility_parallel     the encoders of a parallel encoder, which come as passes that go on from each other"""
 from struct import pack
 
 from cases.common import *  # noqa: F401,F403
 from cases.depth import _depth_att
 from cases.tile_kernel import tile
 from formats import DEPTH
-from wire import VIS_BOOLEAN, VIS_COUNTING, VIS_OFF, VISIBLE
+from wire import VIS_BOOLEAN, VIS_COUNTING, VIS_OFF
 
 FMT = "BGRA8Unorm"
 OLD = 0xcccccccccccccccc
@@ -139,8 +141,8 @@ def passes():
 
 
 def tiles():
-    c = Case("visibility_tiles", "modern", "a pass a tile function splits: queries that end before it and begin after it are "
-             "counted, one around it answers visible")
+    c = Case("visibility_tiles", "modern", "a pass a tile function splits: a query that ends before it, one that begins "
+             "after it, and one around it, which counts the draws on both sides and nothing of the tile function")
     t = c.texture(FMT)
     q = Quads(c, [FMT])
     keep = tile(c, TS_KEEP)
@@ -153,34 +155,75 @@ def tiles():
              q.bind(), on(1), q.draw(ten), wire.visibility(VIS_OFF), run,
              q.bind(), on(2), q.draw(ten), run, q.bind(), q.draw(ten),
              on(3), q.draw(ten), wire.end())
-    check_words(c, "counts", vis, [4096, 100, VISIBLE, 100, OLD, OLD])
+    check_words(c, "counts", vis, [4096, 100, 200, 100, OLD, OLD])
     img = Image(64, 64, (1.0, 1.0, 0.0, 1.0))
     ref.fill_rect(img, 0, 0, 10, 10, PALETTE[2])
     c.check("color", t, FMT, img)
     return c
 
 
-def uncounted():
-    c = Case("visibility_uncounted", "modern", "an offset set again in the pass, a barrier after a draw that wrote memory "
-             "and an accumulating pass answer visible; every draw is drawn once, and the other offsets are counted")
+def adds():
+    c = Case("visibility_adds", "modern", "an offset set again later in the pass, in both modes and with no draw, and a "
+             "barrier after a draw that wrote memory: the draws of one offset add up, and each is drawn once")
     t = c.texture(FMT)
     q = Quads(c, [FMT])
     writes = c.pipeline(q.vs, c.function(FS_WRITES, "fragment"), [FMT])
     full, ten = q.rect(0, 0, 64, 64, PALETTE[0]), q.rect(0, 0, 10, 10, PALETTE[2])
-    vis, more, n = results(c, 8), results(c, 2), c.buffer(bytes(16))
-    on = lambda at: wire.visibility(VIS_COUNTING, 8 * at)
+    vis, n = results(c, 8), c.buffer(bytes(16))
+    on = lambda at, mode=VIS_COUNTING: wire.visibility(mode, 8 * at)
     c.commit(wire.visibility_buffer(vis), target_pass(t, 64, 64), q.bind(),
-             on(0), q.draw(ten), on(1), q.draw(full), on(0), q.draw(ten),
+             on(0), q.draw(ten), on(1), q.draw(full), on(0), q.draw(ten),          # 0: 100 + 100
              on(2), q.draw(ten),
              on(3), wire.pipeline(writes), wire.buffer(FRAGMENT, 1, n), q.draw(ten),
-             wire.re_barrier(wire.RS_FRAGMENT, wire.RS_FRAGMENT), q.draw(ten),
-             on(4), q.draw(full), wire.end(),
-             wire.visibility_buffer(more, accumulate=True), target_pass(t, 64, 64), q.bind(),
-             on(1), q.draw(ten), wire.end())
-    check_words(c, "counts", vis, [VISIBLE, 4096, 100, VISIBLE, 4096, OLD, OLD, OLD])
-    check_words(c, "accumulated", more, [OLD, VISIBLE])
-    c.check_buffer("draws", n, 0, pack("<4I", 200 + 4096, 0, 0, 0), wire.spec(wire.UNSIGNED, 4, 4, 16))
+             wire.re_barrier(wire.RS_FRAGMENT, wire.RS_FRAGMENT), q.draw(ten),     # 3: 100 on each side of the barrier
+             on(4), q.draw(full),
+             on(1), wire.visibility(VIS_OFF), q.draw(full),                        # 1: again with no draw, 4096 still
+             on(5, VIS_BOOLEAN), on(5, VIS_BOOLEAN),                               # 5: none
+             on(6), on(5, VIS_BOOLEAN), on(6), q.draw(ten), wire.end())            # 6: none, then 100
+    check_words(c, "counts", vis, [200, 4096, 100, 200, 4096, 0, 100, OLD])
+    c.check_buffer("draws", n, 0, pack("<4I", 200 + 4096 + 4096 + 100, 0, 0, 0), wire.spec(wire.UNSIGNED, 4, 4, 16))
     return c
 
 
-CASES = [counts, many, msaa, passes, tiles, uncounted]
+# What an Apple M3 Max does (metal2vulkan's visibility-accumulate capture, macOS 27.0.1): a count adds to the word's low
+# 32 bits and wraps there, a boolean ORs 1, and a mode with no draw leaves the word.
+def accumulate():
+    c = Case("visibility_accumulate", "modern", "two passes that accumulate: counts add to the low 32 bits of what the "
+             "buffer holds, a boolean ORs 1 into it, a mode with no draw leaves it, and a pass that resets replaces it")
+    t = c.texture(FMT)
+    q = Quads(c, [FMT])
+    ten = q.rect(0, 0, 10, 10, PALETTE[2])
+    high = 0xffffffff << 32
+    vis = c.buffer(pack("<8Q", 0, 7, high | 0xfffffff0, 2, 2, 9, 9, OLD))
+    on = lambda at, mode=VIS_COUNTING: wire.visibility(mode, 8 * at)
+    for _ in range(2):
+        c.commit(wire.visibility_buffer(vis, accumulate=True), target_pass(t, 64, 64), q.bind(),
+                 on(0), q.draw(ten), on(1), q.draw(ten), on(2), q.draw(ten),
+                 on(3, VIS_BOOLEAN), q.draw(ten),
+                 on(4, VIS_BOOLEAN), on(5), on(1), q.draw(ten), wire.end())        # 1: twice in each pass
+    c.commit(wire.visibility_buffer(vis), target_pass(t, 64, 64), q.bind(), on(6), q.draw(ten), wire.end())
+    check_words(c, "words", vis, [200, 407, high | (0xfffffff0 + 200) % 2**32, 3, 2, 9, 100, OLD])
+    return c
+
+
+def parallel():
+    c = Case("visibility_parallel", "modern", "passes that go on from each other, as a parallel encoder's encoders do, add "
+             "up at an offset two of them set; the pass after them that does not go on replaces it")
+    t = c.texture(FMT)
+    q = Quads(c, [FMT])
+    full, ten = q.rect(0, 0, 64, 64, PALETTE[0]), q.rect(0, 0, 10, 10, PALETTE[2])
+    vis, first = results(c, 6), results(c, 6)
+    on = lambda at: wire.visibility(VIS_COUNTING, 8 * at)
+    begin = lambda goes_on: [wire.visibility_buffer(vis, goes_on=goes_on), target_pass(t, 64, 64), q.bind()]
+    c.commit(begin(False), on(0), q.draw(ten), on(1), q.draw(ten), on(4), q.draw(ten), wire.end(),
+             begin(True), on(0), on(1), q.draw(ten), on(2), q.draw(full), wire.end(),   # 0: with no draw, 100 still
+             target_pass(t, 64, 64), q.bind(), q.draw(full), wire.end(),                # one that counts nothing
+             begin(True), on(2), q.draw(ten), on(3), q.draw(ten), wire.end(),
+             wire.copy_buffer(vis, 0, first, 0, 48),
+             begin(False), on(1), q.draw(ten), wire.end())
+    check_words(c, "first", first, [100, 200, 4196, 100, 100, OLD])
+    check_words(c, "last", vis, [100, 100, 4196, 100, 100, OLD])
+    return c
+
+
+CASES = [counts, many, msaa, passes, tiles, adds, accumulate, parallel]

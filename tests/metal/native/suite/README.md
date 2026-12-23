@@ -40,6 +40,10 @@ A scene that must be refused has the expected log line in `Case.refused`. build.
 `cases/`, where a refusal is a failure. So the extended set takes two commands on the Mac, and both must exit 0:
 `./run.sh <chip>` and `./refused.sh <chip>`. The second passes a scene only if it was refused with that line and gave no answer.
 
+A few extended cases are not for every chip. Their lines in `sets/extended.txt` say so: `not-g17s`, or `only-g17s`. A kit for a Mac
+takes `build.py OUT --set extended --chip <chip>`, which leaves the others out (`--list` too). Without `--chip` all are built, and
+build.py names them.
+
 `OUT/cases/*.s3d` are the streams, `OUT/manifest.json` lists them. Compiled libraries are cached in
 `~/.cache/isim/suite-metal` (override with `S3D_METAL_CACHE`). Never commit build output.
 The tensor_ops cases (`cases/modern_tensor_ops.py`) include `<MetalPerformancePrimitives/MetalPerformancePrimitives.h>`,

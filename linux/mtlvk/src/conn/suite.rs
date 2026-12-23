@@ -31,6 +31,22 @@ const P_CHECK_BARRIERS: u32 = 0x1_0075;
 /// {label, u32 offset, u32 length, expected}: the last sparse request's reply (requests 76-79) holds `expected` at
 /// `offset`: a sparse texture's tile and tail, a heap's used size.
 const P_CHECK_REPLY: u32 = 0x1_0007;
+/// {u32 property, u32 0, expected}: what the P_CHECK_TEX after this one expects instead on a GPU whose samplers have no
+/// such property (`Instead`): the picture of a sampler that sets none.
+const P_INSTEAD: u32 = 0x1_0076;
+
+/// Whether a check of the sampler property `property` (0 lodBias, 1 reductionMode) expects its other picture on the GPU
+/// `name`. Apple's Metal Feature Set Tables give both to the Apple10 family (profile 12) and every later one: there the
+/// property has to work, whatever `sampler_reads` says. An older GPU's sampler may lack it, and then Metal ignores it.
+pub(super) fn instead(name: &str, property: u32) -> Res<bool> {
+    let reads = sampler_reads(name);
+    let has = match property {
+        0 => reads.lod_bias,
+        1 => reads.reduction,
+        p => return Err(format!("unknown sampler property {p}")),
+    };
+    Ok(!has && gpu_feature_profile(name) < 12)
+}
 
 /// Where a sparse request's reply carries its error text (a u32 length, then the text): after its fixed fields.
 fn sparse_err_at(op: u32) -> usize {
@@ -243,7 +259,10 @@ pub(super) fn run(device: &Device, path: &std::path::Path) -> Res<()> {
     let mut h = Rd::new(&hello);
     h.bytes(28);
     let n = h.u32() as usize;
-    println!("suite: case {case} on {}", String::from_utf8_lossy(h.bytes(n)));
+    let gpu_name = String::from_utf8_lossy(h.bytes(n)).into_owned();
+    println!("suite: case {case} on {gpu_name}");
+    // The next texture check's expectation on this GPU, in place of its own (P_INSTEAD).
+    let mut other: Option<&[u8]> = None;
     // What each object's creation answered: a buffer's GPU address, a texture's or sampler's resource ID.
     let mut values: HashMap<u64, u64> = HashMap::new();
     // The last sparse request's reply, for P_CHECK_REPLY.
@@ -305,13 +324,28 @@ pub(super) fn run(device: &Device, path: &std::path::Path) -> Res<()> {
                 let request = c.bytes(8 * 7 + 8 + 24);
                 let len = u64::from_le_bytes(request[request.len() - 8..].try_into().unwrap()) as usize;
                 let spec = Spec::read(&mut c).map_err(at)?;
-                let (want, care) = expected(&mut c, &spec, len).map_err(at)?;
+                let (mut want, care) = expected(&mut c, &spec, len).map_err(at)?;
+                if let Some(other) = other.take() {
+                    if other.len() != want.len() {
+                        return Err(at(format!("{name}: the other picture has {} bytes of {}", other.len(), want.len())));
+                    }
+                    println!("suite: {case} {name}: this GPU's samplers lack the property: expecting a sampler without it");
+                    want = other;
+                }
                 let reply = s.handle(TEX_GETBYTES, request, None).ok_or_else(|| at("no getBytes reply".into()))?;
                 if reply.get(..4) != Some(&[0; 4]) || reply.len() != 16 + len {
                     return Err(at(format!("getBytes of {name} failed")));
                 }
                 checks += 1;
                 failed += usize::from(!compare(&case, &name, &spec, want, care, &reply[16..]));
+            }
+            P_INSTEAD => {
+                let mut c = Rd::new(body);
+                let property = c.u32();
+                c.u32();
+                if instead(&gpu_name, property).map_err(at)? {
+                    other = Some(&body[8..]);
+                }
             }
             P_CHECK_BUF => {
                 let mut c = Rd::new(body);

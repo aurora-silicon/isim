@@ -358,7 +358,7 @@ publish wakes Linux readers through a futex on the ring's seq word (ring version
 - **GPU completion**: with Metal, a present is copied once every command buffer committed before its
   `SFBSwapchainSwapSubmit` has completed; a 1 s watchdog copies anyway.
 - **Backpressure**: a swap begins (`SFBSwapchainSwapBegin`) only once fewer than `SIMFB_MAX_INFLIGHT` of
-  the display's presents still wait for the GPU, cut at `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns it off),
+  the display's presents still wait for the GPU, cut at `SIMFB_BEGIN_WAIT_MS` (default 1000; 0 in either turns it off),
   as on Apple's simulator, where the render server cannot start a frame before a swapchain surface is free. Without
   it the render server encoded frames as fast as the CPU went and a slow GPU built up a queue of about half a
   second, most of it frames that were then dropped.

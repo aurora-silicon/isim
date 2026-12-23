@@ -9,7 +9,7 @@ from struct import pack
 import case as C
 from cases.common import Case, target_pass
 from cases.modern_tile_dispatch import FMT, TILE, apple_tile
-from cases.tile_edges import READ
+from cases.tile_edges import READ_ALL
 import wire
 
 W, H, SIDE = 47, 49, 64
@@ -65,7 +65,7 @@ def larger():
     c = Case("tile_measure_larger", "modern", "MEASURES what threads past the edge of a 47x49 pass read in a 64x64 texture: "
              "loaded (past_loaded expects the texture there) and cleared (past_cleared expects the clear value), and "
              "whether the pass changes the texture there (past_kept_*)", SIDE, SIDE)
-    read = tile(c, READ)
+    read = tile(c, READ_ALL)
     texel = lambda x, y: bytes((x * 4, y * 4, 51, 255))
     clear = lambda x, y: bytes(CLEAR)
     bgra = lambda v: bytes((v[2], v[1], v[0], v[3]))

@@ -24,11 +24,11 @@ record    := u8 tag | u16 length | payload[length]
 | 0x12 | PIXEL | (c), (d), (e) | `u8 samples, u8 written slots, u16 release, u32 flags` |
 | 0x13 | TILES | (e) | empty: the fragment's LLDCOL/LSTCOL sit at TARGETS' tile offsets (Apple's layout) and the driver moves them to the pass's layout at link; needs TARGETS |
 | 0x15 | IMAGEBLOCK | tile | one byte, 4. G15S private uint at Apple byte 8, mapped through TARGETS and TILES to a second, cleared R32Uint attachment. Requires AGX1 length marker 0x84 and command 112. |
-| 0x14 | DISPATCH | mtl4n-tile | `u8 version, u8 flags` (bit 0: threadgroupSizeMatchesTileSize). Version 1 uses three vertices in a triangle. Version 2 uses four vertices in a strip and requires TQ, on every chip but G15S also TQ3. Both run a tile function as the fragment program (`tile.md`) and draws only through `isim_cmd_dispatch_tile`. Version 4 has two more bytes, for a tile function whose threads meet at barriers (below). Needs PIXEL with `ISIM_RECIPE_OWNS_PIXEL`, one sample, a colour attachment, no depth, stencil or coverage flags and no vertex layouts or tessellation |
+| 0x14 | DISPATCH | mtl4n-tile | `u8 version, u8 flags` (bit 0: threadgroupSizeMatchesTileSize; bit 2: the vertex stage writes its instance as the layer, and the driver draws one instance for each layer of the pass; a driver takes it if it names `TLA`). Version 1 uses three vertices in a triangle. Version 2 uses four vertices in a strip and requires TQ, on every chip but G15S also TQ3. Both run a tile function as the fragment program (`tile.md`) and draws only through `isim_cmd_dispatch_tile`. Version 4 has two more bytes, for a tile function whose threads meet at barriers (below). With several samples (PIXEL `samples`, a driver with `TMS`) only version 1, and its helper flag too: the strip's triangles share pixels. Needs PIXEL with `ISIM_RECIPE_OWNS_PIXEL`, a colour attachment, no depth, stencil or coverage flags and no vertex layouts or tessellation |
 | 0x20 | VERTEX | (f) | owner-defined, at most 255 bytes, stored raw in `recipe.vertex`; `vertex.py`: fetched PerVertex layouts and the vertex ID bound |
 | 0x30 | ARGUMENTS | (g) | `u8 version (1), u8 vertex heaps, u8 fragment heaps`: bit 0 the stage reads the texture heap (pointer 47), bit 1 the sampler heap (pointer 52), bit 2 the fragment information heap (pointer 51, IH). Present exactly when a stage reads a heap |
 | 0x31 | SAMPLING | (h) | per stage (vertex, fragment): `u16 compare, u16 one_d, u16 one_d_array` (`sampling.py`), or the same as `u32` (24 bytes) when a mask passes bit 15 and the driver accepts `SW`; bit i of compare is dense sampler i (bound samplers in slot order, then the constexpr samplers) that a depth comparison reads; bit i of one_d / one_d_array is dense texture i that Apple's code reads as 1D / 1D array |
-| 0x32 | IMAGES | render | `u8 version (1), u32 written`: the fragment's written textures as Metal slots, a subset of its textures. The fragment writes them with imgwci through pointer code 50, its dense image (PBE) table (below). Present exactly when the fragment's pointer table has code 50; needs PIXEL flag `ISIM_RECIPE_WRITES_MEMORY` (`images.py`, `dynamic.images_record`) |
+| 0x32 | IMAGES | render | `u8 version (1), u32 written`: the fragment's written textures as Metal slots, a subset of its textures. Version 2 (accept `IMT`), where one is not written as a 2D or 1D texture: three `u32` more, those written as an array, as a cube (in both: a cube array) and as a 3D texture. The fragment writes them with imgwci through pointer code 50, its dense image (PBE) table (below). Present exactly when the fragment's pointer table has code 50; needs PIXEL flag `ISIM_RECIPE_WRITES_MEMORY` (`images.py`, `dynamic.images_record`) |
 | 0x38 | PREAMBLE | (compute-dylib) | per stage (vertex, fragment): seven `u64` words of constant program input halves 64..511 (bit i of word w is half 64·(w+1)+i), which CORE's 64-bit `live` cannot name; every half bound, the stage has a constant program. Present exactly when a stage reads such a half (`dynamic.preamble`) |
 | 0x39 | FUNCTIONS | modern-ftab | a stage's linked functions (below), decoded into `recipe.functions` |
 
@@ -44,7 +44,8 @@ Record FUNCTIONS (`ftab.render_record`, `isim_decode_functions_record` in
 `hk_isim_dynamic.h`): `u8 version (1), u8 stage (1 = fragment), u16 ptr_base,
 u64 live_high` (constant program inputs from uniform half 64 on, bit i = half
 64 + i; CORE `live` holds halves below 64), `u8 ptr_count (<= 32), u8
-binding[ptr_count]` (a dense buffer slot or 255 for a zero word; replaces the
+binding[ptr_count]` (a dense buffer slot, 255 for a zero word, or 244 for the
+viewport depth ranges, accept `FTZ`; replaces the
 stage's CORE pointer table, whose `ptr_count` is 0; the fragment has no
 textures or samplers),
 `u8 nfunc (<= 16), u32 offset[nfunc]` (each linked function's byte offset in
@@ -92,7 +93,11 @@ Colour slots (owner (c) for formats, masks and blends):
     owns the partition; slot s < 3 is in partition s and every later slot in
     partition 0 (`dynamic.colour_partitions()`; Apple's gap-0-3-7 releases
     0x2f3 and gap-2-5 0x233);
-  * bits 0-1 are coverage.
+  * bits 0-1 are coverage: bit 0 is clear where the fragment writes a sample
+    mask or device memory. Both are clear in a fragment with calls, which
+    keeps the two classes beside the colours it orders
+    (`isim_keeps_class_1()`). Any other such mask than 0x2f0 answers only a
+    driver that accepts `PC1` (`dynamic.check_kept_classes`).
 * Release 0 (owner q): Apple's `GPU_METADATA_2` root field 1 is absent, so
   the loader releases nothing. The fragment owns the gate and every class:
   it opens with one PIXWAIT for all of them (RealityKit's PBR fragment waits
@@ -110,16 +115,44 @@ Colour slots (owner (c) for formats, masks and blends):
   stage, with count 8, and comes with PIXEL flag
   `ISIM_RECIPE_BLEND_CONSTANT`. The driver uploads the command buffer's
   dynamic blend constants at draw time.
-* A fragment that stores to device buffers (writable pointer, flag 1)
-  comes with PIXEL flag `ISIM_RECIPE_WRITES_MEMORY` (accept `FW`): the draw
-  writes memory (barriers, render packing). Its tests run where Apple's
-  depth mode (fragment GPU_LD_MD root 2, field 4) puts them
+* A fragment that stores to device memory comes with PIXEL flag
+  `ISIM_RECIPE_WRITES_MEMORY` (accept `FW`): the draw writes memory
+  (barriers, render packing). It has a writable pointer (flag 1), or a store
+  in its code through an address it reads from memory, such as a pointer in a
+  constant argument buffer, which no metadata names
+  (`relocate.device_stores`). Its tests run where Apple's depth mode (fragment GPU_LD_MD root 2, field 4) puts them
   (`recipes.fragment_writes`). Mode ANY tests late, the driver's own mode for
   a storing fragment. Mode UNCHANGED adds `ISIM_RECIPE_EARLY_TESTS`, and the
   driver keeps the tests it gives a fragment that stores nothing, so only
   fragments that pass store. The flag needs accept `FD`, as does a depth or
   stencil attachment under either mode. GREATER and LESS, and UNCHANGED with
-  a depth write, refuse by name.
+  a depth write, refuse by name with a writable pointer. A store only the code
+  shows refuses nothing: under those modes the flags are the ones that keep
+  the tests the driver gives the fragment without them, late over a depth
+  write and early otherwise. A fragment that owns every pixel class
+  (`ISIM_RECIPE_OWNS_PIXEL`) and tests early needs accept `OE`. Without it the
+  fragment refuses by name, but for a store only the code shows: it gets no
+  flag then, and nothing waits for what it stores, neither a later pass nor
+  the CPU (`recipes.owned_writes`).
+* A vertex, mesh or object function that stores to device memory comes with
+  PIXEL flag `ISIM_RECIPE_VERTEX_WRITES_MEMORY` (bit 11, accept `VW`;
+  `recipes.vertex_writes`): it has a writable pointer, or a store in its code
+  (`relocate.device_stores`). It is the one flag of a recipe without a
+  fragment. The driver treats the stage as a compiled one that stores: its
+  draws write memory, and the vertex program runs without rasterization too
+  (Metal: a void vertex function and no fragment function), where the runtime
+  sets Vulkan's rasterizer discard. The runtime ends the rendering at a
+  barrier after any native draw, so later draws of the pass see the stores.
+  Apple's compiler stores the records of a mesh function's primitives and an
+  object function's payload itself, through addresses in special registers 64
+  and 65, and 62 and 63: those need no flag. Where the code does not show a
+  store to be one of those, the function's AIR decides (`air_stores.stores`).
+  An object function that stores is refused where it runs as the hardware's
+  object stage (G17S), which can run a threadgroup twice (mesh_tess.md).
+  The driver takes every object function for one that stores; its flag tells
+  mtlvk, which refuses to replay a draw that stores (vertex amplification,
+  rasterization rate maps). Vertex, mesh and object texture writes refuse
+  where Apple's metadata names the texture.
 * A fragment that writes textures (Metal `access::write` or `read_write`,
   raster order groups included) has a writable pointer at Apple's slot 50:
   its dense image table, one PBE descriptor per position of its texture
@@ -131,12 +164,17 @@ Colour slots (owner (c) for formats, masks and blends):
   written position with the PBE of the texture's storage descriptor (set 1
   binding 1, at the texture's set index) and every other position with a
   null PBE. The draw also carries `ISIM_RECIPE_WRITES_MEMORY` (FW). The
-  worker checks every imgwci (`images.py`): through the table, an
-  immediate position of a written texture, a 2D (or 1D) texture without a
-  layer. Register and uniform indices, 3D, cube and array writes, imageblock
-  writes and a written texture without an imgwci refuse by name, as do
+  worker checks every imgwci (`images.py`): through the table, and an
+  immediate position of a written texture. Version 2 of the record names the
+  arrays, cubes and 3D textures, since the PBE of each is different. The worker
+  names no cube: it refuses a cube or cube array by name, since on an M3 Pro
+  none of the texels arrived; the cause is not known yet. A level or
+  layer may be any value: Apple's store takes both from registers, and the PBE
+  holds every level and layer of the texture. Register and uniform indices,
+  imageblock writes, one texture written as two types
+  and a written texture without an imgwci refuse by name, as do
   vertex texture writes and texture writes with linked functions. Texture
-  atomics put the fragment in heap mode (writable image heap, slot 48),
+  atomics and a write to a texture of an argument buffer put the function in heap mode (writable image heap, slot 48),
   which refuses as a writable pointer.
 
 Stage load bindings (`isim_load.binding`), reserved per owner:
@@ -191,11 +229,13 @@ the record is code 254 and every other context word is 255. A pointer to the fla
 past the context (a fragment whose constant program loads a buffer has one) is code 254
 too, so the flag reads zero through it. The constant program reads the
 record's pointer from u76..79 (vertex) or u80..83 (fragment), so record PREAMBLE names
-those inputs. The stage's `gprs` cover the linked functions. A main function can still need a stack frame after skipping the prologue.
+those inputs. The stage's `gprs` cover the linked functions. Apple's compiler takes only a vertex and a fragment
+library that name the same dynamic libraries: beside a stage that calls some, one that was linked against
+none is linked against them too (`batch.name_libraries`). A main function can still need a stack frame after skipping the prologue.
 For that case the worker can resolve a single bound library at pipeline creation. Each stage must
 load exactly that install name. The imported symbols across the stages must account for every
-export of one AIR module. Apple's linker combines it with each stage separately to preserve the
-two dyld tables. The worker checks the full recompiled images for unresolved symbols, relocations,
+export of one AIR module. Apple's linker combines it with each stage that calls into it, separately to
+preserve the two dyld tables; a stage without calls is linked alone. The worker checks the full recompiled images for unresolved symbols, relocations,
 calls and stack accesses before decoding their ordinary stage metadata. The request digest still
 includes the dynamic library bytes. Unsupported call contexts continue to refuse.
 
@@ -245,6 +285,9 @@ The driver still decodes version 1. `linkage.py` emits version 2:
   `0xf3` primitive id, `0xf4` and `0xf5` the barycentric weights of vertices 0
   and 1, over w and linear (accept `BC`). `spec` = `width - 1 | mode << 2 | 16-bit << 4`
   (mode 0 perspective, 1 flat, 2 linear).
+* W comes first where there is one. Z follows it at once, or it stands behind other bindings (accept `CO`): Apple's compiler
+  gives the first coefficient registers to what the coverage run of a long fragment reads, and Z is behind that when only
+  the shading run reads it.
 * A fragment that reads only the perspective-correct barycentric weights is compiled to the same code as one that reads
   the linear ones: Apple's compiler asks for the weights over w and does not divide by 1/W, and we run its code as it is.
   What macOS shows for vertices of different w, and the order of the weights in a triangle strip, are not measured.
@@ -293,7 +336,12 @@ pixel class (release 0) answers only a driver that accepts `PO`. A vertex
 function that reads a layout of dynamic stride (AttributeStride words, record
 VERTEX's `BIND_STRIDE`) answers only a driver that accepts `VA`. A
 post-tessellation one (record TESS's `PATCH_BIND_STRIDE`) answers only a driver
-that also accepts `TA` (`dynamic.check_attribute_strides`).
+that also accepts `TA` (`dynamic.check_attribute_strides`). A stage whose
+constant program spills registers answers only a driver that accepts `CSP`
+(`dynamic.check_constant_spills`): the spilled words lie behind the program's
+inputs in the frame that `pre_scratch` sizes. The worker refuses a frame past the driver's bound by name: 360 bytes in a
+vertex stage, 4096 in a fragment or mesh stage, and the inputs alone in an
+object stage (`linkage.launch`).
 
 The worker answers only in an accepted form. Otherwise it refuses by name, for
 example `driver accepts ISR1, worker emits ISR2` or `driver accepts ISR2

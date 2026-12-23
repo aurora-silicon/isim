@@ -80,7 +80,7 @@ Fixed since the first pass (now = Apple): 2026-11-29 small-gaps round: StoreKit 
 
 ## api-unavailable (whole public API marked unavailable in the SDK)
 
-Evidence from the Xcode 27.2 simulator SDK swiftinterface / headers (scan: ~/scratch/covgap/v2/unav2.py + header reading). Load checks (load:<Framework>) still run.
+Evidence from the Xcode 27.2 simulator SDK swiftinterface / headers (a scan of both + header reading). Load checks (load:<Framework>) still run.
 
 | framework | platform | SDK evidence |
 |---|---|---|

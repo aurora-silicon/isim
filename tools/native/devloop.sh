@@ -25,7 +25,7 @@
 #
 # Build: `xtool dev build --triple arm64-apple-ios-simulator` with the toolchain of tools/native/toolchain.sh,
 #   - here, when $ISIM_TC/env.sh exists (ISIM_TC default $ISIM_WORK/toolchain), or
-#   - on ISIM_BUILD_HOST over ssh (for a host without a toolchain, e.g. Neo: ISIM_BUILD_HOST=pc). APP is rsynced to
+#   - on ISIM_BUILD_HOST over ssh (for a host without a toolchain). APP is rsynced to
 #     ISIM_BUILD_DIR there (default isim-native/devloop/<app>, relative to its home; .build stays for incremental
 #     builds), built with ISIM_BUILD_TC/env.sh (default $HOME/isim-native/toolchain there) and the .app is rsynced
 #     back to $ISIM_WORK/devloop/build/<app>/.
@@ -76,7 +76,6 @@
 # Every run appends its times to $ISIM_WORK/devloop/times.tsv: the steps, how it built and installed (fast / xtool,
 # delta / full), ready = start to the launched app's settled frame (edit -> running app) and shot = start to the
 # screenshot after the tap (edit -> "Count: 1" for apps/hello).
-# (Reconstructed from m3's /var/tmp/isim/work/devloop.sh; its `prep` step is gone: the dev job set has both jobs.)
 set -euo pipefail
 N=$(cd "$(dirname "$0")" && pwd)
 X=$(cd "$N/../.." && pwd)

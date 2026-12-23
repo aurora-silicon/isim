@@ -188,7 +188,7 @@ class SimshimHooks(unittest.TestCase):
         for name, on in (('link', 'shim_link_on()'), ('mtl4', 'shim_mtl4_on()'), ('carry', 'shim_carry_on()'),
                          ('respond', 'shim_respond_on()'), ('tile', 'true'), ('lossless', 'shim_fam_mode != 0'),
                          ('rid', 'shim_names_texture_ids()'), ('blit', 'true'),
-                         ('sizes', 'shim_sizes_on()')):
+                         ('sizes', 'shim_sizes_on()'), ('reflect', 'shim_reflect_on()')):
             self.assertIn('{ "%s", %s }' % (name, on), rep)
         self.assertIn('return lk_on;', body(src, 'shim_link_on'))
         # the groups a system process may install, in one list; every other group the line names is a user app's
@@ -198,13 +198,15 @@ class SimshimHooks(unittest.TestCase):
         system = m.group(1).split(',')
         self.assertEqual(system, ['mtl4', 'tile', 'lossless', 'carry', 'blit'])
         named = re.findall(r'\{ "(\w+)", [^}]+ \}', rep)
-        self.assertEqual(set(named) - set(system), {'link', 'rid', 'respond', 'sizes'})
+        self.assertEqual(set(named) - set(system), {'link', 'rid', 'respond', 'sizes', 'reflect'})
         self.assertLessEqual(set(system), set(named))
         self.assertIn('shim_fam_user', body(src, 'shim_names_texture_ids'))
         self.assertIn('resp_user', body(src, 'shim_respond_on'))
         self.assertIn('return resp_user;', body(src, 'shim_respond_on'))
         self.assertIn('return sz_on;', body(src, 'shim_sizes_on'))
         self.assertRegex(src['simshim_sizes.c'], r'if \(sz_on\) _dyld_register_func_for_add_image')
+        self.assertIn('return rf_on;', body(src, 'shim_reflect_on'))
+        self.assertRegex(src['simshim_reflect.m'], r'!shim_user_app\(exe, data\)\) return;\n\trf_on = 1;')
 
     def test_four_argument_get_bytes_reads_its_level(self):
         """-[MTLSimTexture getBytes:bytesPerRow:fromRegion:mipmapLevel:] reads level 0 at every level (iOS 27.3): it

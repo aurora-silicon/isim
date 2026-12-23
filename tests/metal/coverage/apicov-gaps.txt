@@ -78,7 +78,6 @@ MTLComputePipelineState recommendedPersistentThreadgroupsPerGridForThreadsPerThr
 MTLComputePipelineState requiredThreadsPerThreadgroup later missing on MTLSimComputePipelineState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
 MTLDepthStencilState gpuResourceID later missing on MTLSimDepthStencilState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
 MTLDevice newTextureViewPoolWithDescriptor:error: later missing on MTLSimDevice: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
-MTLLibrary reflectionForFunctionWithName: later missing on _MTLLibrary: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
 MTLRenderCommandEncoder setColorAttachmentMap: later missing on MTLSimRenderCommandEncoder: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
 MTLRenderCommandEncoder setDepthTestMinBound:maxBound: later missing on MTLSimRenderCommandEncoder: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet
 MTLRenderPipelineState newRenderPipelineDescriptorForSpecialization later missing on MTLSimRenderPipelineState: recent API (iOS 26-27) the simulator's driver lacks; nothing known calls it here yet

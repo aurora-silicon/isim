@@ -24,8 +24,8 @@ Metal's own answer, NO.
 | `newRenderPipelineStateWithTileDescriptor:options:completionHandler:` | the same, on a global queue | the same | the same | the handler gets the same state, or nil and the same NSError |
 | `setRenderPipelineState:` with a tile state | MetalSerializer's own command (0x74, the state's `pipelineRef`) | binds the `VKMTLRenderPipelineState`, which is marked as a tile state; the encoder remembers it | `C_RE_PIPELINE` | - |
 | `setTileBuffer:` / `setTileBuffers:` / `setTileBufferOffset:` / `setTileBytes:` / `setTileTexture:` / `setTileTextures:` / `setTileSamplerState:` (four forms) | writes an `XT_*` command into the render stream | records it on the encoder (`vk_tile_record`: the last bind of each slot; an offset moves the buffer recorded there) | at the next tile dispatch: stage 4 binds | nothing: the bind is kept |
-| `setThreadgroupMemoryLength:offset:atIndex:` | `XT_TGMEM` | records it, and at the next tile dispatch sends it | native: kept for the dispatch, in 16-byte steps; a driver without DISPATCH version 4 has already refused the pipeline (`tile.md`). Plain: `TILE_PIPELINE_ERROR` | an encoder that only sets it completes; a tile dispatch whose argument is outside the pass's `threadgroupMemoryLength` fails its command buffer by name |
-| `dispatchThreadsPerTile:` with a tile state bound | `XT_PASS` before the encoder's first, if its pass names a tile size or length; `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
+| `setThreadgroupMemoryLength:offset:atIndex:` | `XT_TGMEM`, behind `XT_PASS` if it is the encoder's first use of tile memory | native: sends it at once, as draws read it too; plain: records it, and at the next tile dispatch sends it. An encoder that goes on with a pass (a parallel render encoder's later ones, a resumed Metal 4 pass) and sets one after an earlier encoder of the pass did sends 0 as the length: mtlvk then refuses by name what takes the argument, and an encoder that only sets one runs | native: kept for the tile dispatches and draws behind it, in 16-byte steps; a driver without DISPATCH version 4 has already refused the pipeline (`tile.md`). Plain: `TILE_PIPELINE_ERROR` | an encoder that only sets it completes; a tile dispatch whose argument is outside the pass's `threadgroupMemoryLength` fails its command buffer by name |
+| `dispatchThreadsPerTile:` with a tile state bound | `XT_PASS` before the encoder's first use of tile memory, if its pass names a tile size or length; `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
 | `dispatchThreadsPerTile:` with no tile state bound | `XT_DISPATCH` | refuses: "dispatchThreadsPerTile:{w, h, d}: no tile render pipeline is bound", `VKMTL_C_RE_REFUSE` (94) | fails the command buffer with the text | the command buffer fails with that error; none of its work runs |
 | `requiredThreadsPerTileThreadgroup` | a tile state: the descriptor's; any other: `{0, 0, 0}` | - | - | `{0, 0, 0}`: this runtime's descriptor has no `requiredThreadsPerThreadgroup`, and a nonzero one is refused by name |
 | `threadgroupSizeMatchesTileSize` | Metal's own initializer keeps it | - | - | the descriptor's |
@@ -70,29 +70,46 @@ encoder is libsimshim's own and answers by the same function.
   bytes, RGB10A2Uint 8, and R8Unorm_sRGB and RG8Unorm_sRGB 4 (`xt_tile_bytes`).
 
 MetalSerializer's copy of a render pass descriptor has none of `tileWidth`, `tileHeight`, `imageblockSampleLength` and
-`threadgroupMemoryLength`: its code reads the other properties and not these (iOS 27.3). libsimshim keeps what the
-app's descriptor names on the encoder (`cb_render_encoder`) and sends all four in front of the encoder's first tile
-dispatch (`XT_PASS`, `struct xt_pass`). metalhostd puts them into the pass, which goes to mtlvk as the encoder ends. An
-encoder with no tile dispatch sends nothing: nothing it draws depends on them, and mtlvk's plain build would refuse a
-pass that has them. Before `XT_PASS`, a pass with a length above 32 bytes or a named 16x16 tile was begun at 32x32 and its
-first tile dispatch refused (seen on an M5, coverage test `render/tile_size`, 22 December 2026), and a tile function
-with threadgroup memory was refused in any pass: "outside the pass's threadgroupMemoryLength".
+`threadgroupMemoryLength`: its code reads the other properties and not these (iOS 27.3). libsimshim keeps what the app's
+descriptor names on the encoder (`cb_render_encoder`) and sends all four in front of the encoder's first tile dispatch
+or threadgroup memory length (`XT_PASS`, `struct xt_pass`). metalhostd puts them into the pass, which goes to mtlvk as
+the encoder ends. An encoder with neither sends nothing: nothing it draws depends on them. mtlvk's plain build refuses a
+pass that has them, so for that build metalhostd keeps them until a tile dispatch: an encoder that only sets a length
+draws. Before `XT_PASS`, a pass with a length above 32 bytes or a named 16x16 tile was begun at
+32x32 and its first tile dispatch refused (seen on an M5, coverage test `render/tile_size`, 22 December 2026), and a
+tile function with threadgroup memory was refused in any pass: "outside the pass's threadgroupMemoryLength".
 
-mtlvk makes that true. A pass with no tile dispatch keeps the driver's own tile, which nothing can see. Where the size
-is 16x16 and the pass's first tile dispatch names it, mtlvk begins the pass with it (`small_tile`): Borealis alone would
-take 32x32 for up to 64 bytes a pixel on an M5, and 32x16 on an M3 or M4. `tile_size.tsv` holds both ends to one list,
-and the suite's `tile_size_*` cases draw at each size. For every set of three formats and 800,000 random sets of up to
-eight, the answer was no larger than the tile of Borealis's layout, with 32 KB and with 64 KB of tile memory
-(`agx_tilebuffer.c` of Mesa a99e6baf, on the host).
+mtlvk makes that true. A pass with no tile dispatch and no threadgroup memory keeps the driver's own tile, which nothing
+can see. Where the size is 16x16 and the pass's first tile dispatch names it, or it has none and sets threadgroup
+memory, mtlvk begins the pass with it (`open_tile`): Borealis alone would take 32x32 for up to 64 bytes a pixel on an
+M5, and 32x16 on an M3 or M4. `tile_size.tsv` holds both ends to one list, and the suite's `tile_size_*` cases draw at
+each size. For every set of three formats and 800,000 random sets of up to eight, the answer was no larger than the tile
+of Borealis's layout, with 32 KB and with 64 KB of tile memory (`agx_tilebuffer.c` of Mesa a99e6baf, on the host).
 
 With more than one sample the answer is Borealis's own choice with 32 KB of tile memory: at most 32x32 at two samples,
-32x16 at four, 16x16 at eight. An M5 has 64 KB and can take a larger one. Only an app's own arithmetic sees that: a tile
-dispatch in a multisampled pass is refused by name.
+32x16 at four, 16x16 at eight. mtlvk begins a pass that uses its tiles with the same size. An M5 has 64 KB and can take a
+larger one of its own; where the two differ, a tile function that runs as a draw is refused by name (`tile.md`).
 
 Which sizes macOS answers has not been read from a Mac. A dispatch of another size than the pass's is refused by
 Borealis by name ("threadsPerTile is not the pass's tile size").
 
 Gap: the tile state's `maxTotalThreadsPerThreadgroup` is the runtime's (0).
+
+## The counts of a pass
+
+The same copy lacks two more properties, and these matter to a pass with no tile dispatch too:
+- `defaultRasterSampleCount`, the only sample count a pass with no attachment has. mtlvk got 0 and refused every such
+  pass (`NoAttachmentPass`). Metal 3 and Metal 4 passes both end here.
+- `visibilityResultType`. mtlvk got `Reset` for a pass that accumulates, and its counts replaced those the buffer held:
+  fewer samples than were visible, so an app that culls by them could drop what is in view. iOS 27.3's
+  `MTLRenderPassDescriptor` has no such property (seen on an M5, coverage test `render/occlusion_not_less`), so only a
+  Metal 4 pass can name it. libsimshim keeps it with the Metal 3 descriptor it makes (`shim_pass_visibility`).
+
+libsimshim sends both as the encoder's first command where one is not 0 (`XT_PASS_COUNTS`, `struct xt_pass_counts`).
+Apple's decoder makes the encoder from the descriptor before it reads another command, and leaves it open for the next
+piece. metalhostd puts both into the pass, which goes to mtlvk as the encoder ends. mtlvk adds the exact number of samples
+of a pass that accumulates to what the buffer holds. The coverage tests are `render/no_attachment` and
+`mtl4/visibility_accumulates`.
 
 ## The stream
 

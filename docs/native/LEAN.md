@@ -5,9 +5,9 @@ few processes, near-zero idle CPU, fast boot, small install), what each change s
 Tools: `tools/native/mkdev.py` (job set `lean` and the knobs), `tools/native/build.sh` / `run.sh`, and
 `tools/native/lean/`.
 
-## Baseline (m3, M3 Pro, `sbp` + GPU, warm, idle at home)
+## Baseline (M3 Pro, `sbp` + GPU, warm, idle at home)
 
-| | native m3 sbp | x86 reference (pc, JIT, 127 jobs) |
+| | native, M3 Pro, sbp | x86_64 reference (a desktop PC, JIT, 127 jobs) |
 |---|---:|---:|
 | processes | 51 | 79 |
 | PSS | 1553 MB | 1549-1713 MB |
@@ -96,13 +96,13 @@ do not change `data/`.
 | 3 | park Spotlight | ~26 MB pd, ~180 MB PSS | opt-in with `ISIM_PARK=Spotlight.app`, disables search |
 | 4 | Darling daemons on demand / off (`lean/darling-daemons-lean.sh`) | 62 MB pd, 9 processes, 0.15% CPU | opt-in, run once per prefix |
 | 5 | LaunchEvents trim, lazy syslogd | ~18 MB pd, 3 processes | default in `lean` |
-| 6 | `ISIM_QUIET=1` | CPU and boot time (no os_log formatting) | opt-in, no clear drag latency gain on Neo |
+| 6 | `ISIM_QUIET=1` | CPU and boot time (no os_log formatting) | opt-in, no clear drag latency gain on a MacBook Neo |
 | 7 | `ISIM_SCALE=2` | est. 40-60 MB pd (simfb ring 36 -> 16 MB, CA backing stores) | opt-in, experimental |
 | 8 | `ISIM_MALLOC` | est. 0.5-1 MB per small daemon | opt-in, A/B pending |
 | 9 | `lean/jetsam-lite.py` | 10-30 MB at home; bounds growth in the xtool loop | opt-in |
 | 10 | Darling `COMPONENTS=isim` + prune | install 332 -> 154 MB (-> ~60 MB pruned) | isim-darling `isim-native` |
-| 11 | darlingserver stack leak | long sessions (x86 ref17 reached 230 MB) | code reading only |
-| 12 | MTLCompilerService idle exit (`ISIM_MTLC_IDLE`, 30 s) | 68 MB PSS / 14.7 MB pd per idle instance (8 on Neo with PosterBoard) | default, Neo A/B pending |
+| 11 | darlingserver stack leak | long sessions (one on x86_64 reached 230 MB) | code reading only |
+| 12 | MTLCompilerService idle exit (`ISIM_MTLC_IDLE`, 30 s) | 68 MB PSS / 14.7 MB pd per idle instance (8 on a MacBook Neo with PosterBoard) | default, A/B on a MacBook Neo pending |
 
 Expected with #1-#5 on a seeded device: about 40 processes, about 450-470 MB private dirty (from 601), about 1.25 GB
 PSS, 3% of one core or less at idle, warm boot about 8-9 s with GPU, no 43 s first boot. #7 and #8 are estimates.
@@ -160,7 +160,7 @@ self reference of suspended threads too; verify by counting stacks over 10 minut
 
 ## Boot plan (goal: home in under 3 s)
 
-| stage (m3) | time |
+| stage (M3 Pro) | time |
 |---|---|
 | container start + launchd_sim + first frame | 2.0 s |
 | first frame to home, software, min | +4.7 s (6.7 s) |
@@ -246,8 +246,9 @@ tools/native/lean/park.sh OUT                          # isim stop / parked / is
   the bring-to-front half, for apps `isim prewarm` launched). PNGs of each step at half size.
 - **bench.sh** = boot + settle + start times + bootline + 30 s idle profile (`--dedup --why`) + workload + idle
   again + drag latency (`host/simfb/drag_latency.py`) + freeze/reclaim/thaw + `park.sh` + disk footprint, logs.
-- **Kits for the Macs** (`run-kit.sh` + `kit.env` in the lean scratch dir): reflink copies of an existing install
-  under `/var/tmp/isim-lean/<run>`, one `bench.sh` first boot and warm boot per configuration, nothing else written.
+  `--lab` adds a rule of our test lab: it stops unless every sound output is at 0 % and muted.
+- **To compare configurations** give each a reflink copy of an existing install and run `bench.sh` on it for a first boot
+  and a warm boot. Nothing else is written.
 
 ## One copy of identical pages (KSM, `ISIM_KSM=1`)
 

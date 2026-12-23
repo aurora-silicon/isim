@@ -1,4 +1,4 @@
-// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (~/scratch/r30/apisurf.py),
+// SDK coverage, round 30 (P27): public API of the SDK not yet referenced by any check (apisurf.py),
 // area: SwiftUI (no .task {}: on visionOS its newer overload needs __isPlatformVersionAtLeast, which the Linux link
 // lacks; onAppear + Task instead). Each check asserts what Apple's simulator answers (ref-mac.sh --only). SwiftUI / SwiftUICore: shapes
 // and paths, animation math (curves, keyframes, custom animations, vector arithmetic), timeline schedules, the Layout

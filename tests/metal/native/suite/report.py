@@ -2,7 +2,7 @@
 """Merge suite runs from several GPUs into a deduplicated failure list (FAILURES.md).
 
     python3 -B report.py KIT --run g16g=LOGDIR/out-g16g --run plain=LOGDIR/out-plain ... \
-        [--compiler-log g16g=~/scratch/suite3d/compiler-g16g.jsonl] [--precheck OUT] -o FAILURES.md
+        [--compiler-log g16g=compiler-g16g.jsonl] [--precheck OUT] -o FAILURES.md
 
 A case's first failure is classified by stage:
   compiler  the native compiler worker refused the pipeline (reason from its log)
@@ -17,8 +17,9 @@ import json
 from pathlib import Path
 import re
 
-CHIP_GPU = {"g15s": "M3 Pro (g15s)", "g16g": "M4 (g16g)", "g17p": "Neo (g17p)", "g17s": "M5 Pro (g17s)",
-            "plain": "translation reference"}
+CHIP_GPU = {"g15g": "M3 (g15g)", "g15s": "M3 Pro (g15s)", "g16g": "M4 (g16g)", "g17p": "A18 Pro (g17p)",
+            "g17g": "M5 (g17g)", "g17s": "M5 Pro (g17s)", "plain": "translation reference"}
+CHIPS = [c for c in CHIP_GPU if c != "plain"]
 
 
 def read_log(path):
@@ -293,7 +294,7 @@ def modern_section(modern, results, native, apple_dir, worker_dir=None):
     """The modern family: what each case needs from the wire, Apple's backend verdict per chip, the native compiler
     worker's verdict per chip, the GPU result."""
     apple, worker = load_rows(apple_dir, "apple"), load_rows(worker_dir, "precheck")
-    order = lambda c: ["g15s", "g16g", "g17p", "g17s", c].index(c)
+    order = lambda c: [*CHIPS, c].index(c)
     a_chips = sorted({c for per in apple.values() for c in per}, key=order)
     w_chips = sorted({c for per in worker.values() for c in per}, key=order)
     names = [m["name"] for m in modern]
@@ -412,7 +413,7 @@ def main():
                 if events:
                     details = details + [events]
                 results[name][chip] = (verdict, stage, reason, details)
-    known = ["g15s", "g16g", "g17p", "g17s"]
+    known = CHIPS
     native = [c for c in known if c in runs] + sorted(c for c in runs if c not in known and not c.startswith("plain"))
     plains = sorted((c for c in runs if c.startswith("plain")), key=lambda c: (known + [c]).index(c.removeprefix("plain-"))
                     if c.removeprefix("plain-") in known else 9)

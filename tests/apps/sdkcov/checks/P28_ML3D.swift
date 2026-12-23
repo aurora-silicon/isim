@@ -1,5 +1,5 @@
 // SDK coverage, round 30 wave 2 (P28): public API of the SDK still not referenced by any check after P27
-// (~/scratch/r30/apisurf.py), area: ML3D. Each check asserts what Apple's simulator answers (ref-mac.sh --only);
+// (apisurf.py), area: ML3D. Each check asserts what Apple's simulator answers (ref-mac.sh --only);
 // ids start with "p28-".
 // CreateMLComponents: small estimators fitted on in-app data (linear / logistic / network regressors and classifiers,
 // time-series forecaster and classifier, multi-label network), their adaptors (supervised / temporal / tabular /

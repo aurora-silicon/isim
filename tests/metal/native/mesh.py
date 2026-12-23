@@ -2,10 +2,12 @@
 
 A mesh request has the same four records as a render request (render pair, worker.py): its
 descriptor starts with ``mesh `` and names ``mesh:`` and ``frag:`` functions; the third record is
-the mesh function's library, the fourth the fragment function's. A pipeline with an object
+the mesh function's library, the fourth the fragment function's. A pipeline without a fragment
+function (a depth-only pass) has no ``frag:`` line and an empty fourth record. A pipeline with an object
 function names it on an ``obj:`` line, followed by its draw limits (OBJECT_LIMITS), and its
-third record holds both libraries (LIBRARIES). Objects import on G17S, and on G15S for a driver that
-takes OBJECT_FORM (check_object(); see mesh_tess.md). The rest of the pipeline is a render pipeline's: its recipe is
+third record holds both libraries (LIBRARIES). Its object function runs in the hardware's object stage on G17S, and as a
+compute kernel ahead of the render on the gen1 chips, for a driver that takes KERNEL_OBJECT_FORM (check_object();
+meshobject.py, mesh_tess.md). The rest of the pipeline is a render pipeline's: its recipe is
 made by recipes.pixel_state() and recipes.recipe(), with their colour formats, blending and refusals.
 
 Apple compiles a ``[[mesh]]`` function as a compute-class program (``__mesh`` section, compute
@@ -28,7 +30,7 @@ The reply is an AGX1 render reply (dynamic.py ISR1 recipe for the mesh and fragm
 the linkage blob) whose driver blob carries a MSH1 trailer after the linkage, for
 isim_import_mesh (hk_isim_mesh.h), or a MSH2 trailer for a program with [[primitive_culled]]
 (trailer()). An object pipeline's driver blob ends with an OBJ1 section
-(object_section()): the object stage's own ISR1 recipe and program, for isim_import_object_mesh. Behind it are the
+(object_section(), kernel_section()): the object stage's own recipe and program, for isim_import_object_mesh. Behind it are the
 places of the offsets of its threadgroup memory arguments, whose lengths only a draw's encoder knows
 (OBJECT_MEMORY_MAGIC).
 Its buffers take slot table 2 (the runtime's object table).
@@ -41,13 +43,13 @@ import struct
 from struct import unpack_from
 
 from batch import EMPTY_CONSTANTS, PIXEL_BY_VALUE, channels, colors, tool
-from bindings import IMAGE_HEAP_INDEX, Table, launch_layout
+from bindings import IMAGE_HEAP_INDEX, SAMPLER_HEAP, SAMPLER_HEAP_INDEX, TEXTURE_HEAP, Table, launch_layout
 from linkage import coefficients
-from extract import CHIPS, CONSTANT_PROGRAMS, METADATA, section
+from extract import AGX3C, CHIPS, CONSTANT_PROGRAMS, METADATA, isa_of, section
 
 MESH_TYPE, FRAGMENT_TYPE, OBJECT_TYPE = 7, 1, 8
-# Alpha to coverage and alpha to one are named only when one is set.
-HEADER = re.compile(r"mesh colors (\[.*\]) depth (\d+) stencil (\d+) samples (\d+)(?: a2c ([01]) a2o ([01]))?")
+# Alpha to coverage and alpha to one are named only when one is set, and the last word only for a pass of one layer (layered()).
+HEADER = re.compile(r"mesh colors (\[.*\]) depth (\d+) stencil (\d+) samples (\d+)(?: a2c ([01]) a2o ([01]))?(?: layered 0)?")
 OBJECT_LIMITS = re.compile(r"object threads (\d+) payload (\d+) grid (\d+)")
 # The third record of an object pipeline: LIBRARIES, u32 mesh library bytes, the mesh library,
 # then the object function's library.
@@ -60,27 +62,45 @@ OBJECT_MAGIC = b"OBJ1"
 OBJECT_MEMORY_MAGIC = b"OBJM"
 # The object row's link blob: version 2 with no varyings (hk_isim_mesh.h isim_object_link).
 OBJECT_LINK = bytes([2, 0, 4, 0, 0])
-# Object LD table 8: 0 and 1 (always 8), 2 payload bytes (absent: none), 3 the payload's alignment, 4 the pipeline's
+# Object LD table 8: 0 and 1 are tables of their own, empty in every function seen, 2 payload bytes (absent: none), 3 the payload's alignment, 4 the pipeline's
 # maxTotalThreadsPerObjectThreadgroup (absent: not set). The object stores the payload at the start of its slot. For a mesh
 # that reads [[threadgroups_per_grid]] it stores the grid there and the payload GRID_RECORD_B on, and field 2 counts both: that
 # is Borealis' M5 task record (AGX_M5_TASK_RECORD_PAYLOAD_BYTES), so the slot is always GRID_RECORD_B and the payload.
 OBJECT_FIELDS = frozenset({0, 1, 2, 3, 4})
 OBJECT_NEEDS = frozenset({0, 1, 3})
+# The pipeline script's keys of an object function.
+OBJECT_KEYS = frozenset({"object_function", "max_total_threads_per_object_threadgroup", "payload_memory_length",
+                         "max_total_threadgroups_per_mesh_grid"})
 GRID_RECORD_B = 16
 # _agc.object.write_childcount publishes the child grid from lanes 0, 1 and 2, a count each. Apple's driver runs a
 # threadgroup of fewer threads as it is. A driver that does so too takes this form (isim_recipe_accept).
 GRID_LANES = 3
 FEW_THREADS_FORM = "OT1"
+# The driver slots of an object program's pointer table for [[threadgroups_per_grid]] and [[threads_per_grid]], and the offset of
+# the load that fills each (dynamic.LOAD_MESH_GRID): the address of the draw's grid, and that of the threads per threadgroup.
+# A driver with the loads takes this form.
+OBJECT_GRID_SLOTS = {35: 0, 36: 8}
+OBJECT_GRID_FORM = "OGS"
 # Metal's most payload bytes and object threads. The task mesh storage backs that payload (hk_m5_task_payload_limit).
 MAX_PAYLOAD_B = 16384
 MAX_OBJECT_THREADS = 1024
-# Gen1 runs Borealis' own task stages in software, which Apple's object program cannot join. There the program
-# runs as the render's hardware object stage instead, as on G17S (hk_cmd_draw.c hk_draw_mesh_gen1_object), for a
-# driver that takes OBJECT_FORM (isim_recipe_accept). Whether the kernel binds the storage behind it is the
-# driver's to check, which refuses the import by name otherwise. The payload slot, the child-grid record and the
-# payload, fits GEN1_OBJECT_SLOT_B, the one slot size measured (AGX_VDM_GEN1_OBJECT_MAX_PAYLOAD_BYTES; an M3 Pro).
-OBJECT_FORM = "OBJ1"
-GEN1_OBJECT_SLOT_B = 1024
+# Gen1 runs Borealis' own task stages in software, which Apple's object program cannot join as it is. There the worker
+# makes the object function a kernel that writes Borealis' task record, and has the mesh function read it (meshobject.py),
+# for a driver that runs such a kernel as the draw's task stage (isim_recipe_accept).
+KERNEL_OBJECT_FORM = "OBS"
+# The form of a driver whose mesh import takes a pipeline that writes no colour, with a fragment function (depth, discard
+# or stores alone) or without one (hk_isim_mesh.h isim_import_mesh).
+COLOURLESS_FORM = "MZ"
+# The form of a driver whose mesh import takes points: the size word of a mesh function that writes [[point_size]], and
+# [[point_coord]] behind it (hk_isim_mesh_link.h).
+POINT_FORM = "MPS"
+# The form of a driver whose mesh import takes [[clip_distance]], the last words of a vertex.
+CLIP_FORM = "MCD"
+# The form of a driver whose mesh import takes a layer/viewport word before the clip distances (meshlayer.py).
+LAYER_FORM = "MLV"
+# The form of a driver whose mesh import takes more than PLAIN_PRIMITIVES primitives.
+PRIMITIVES_FORM = "MP512"
+MAX_CLIP = 8
 LOCAL_ARGUMENT_OFFSET = 43
 # ISIM_LOAD_LITERAL: a recipe's load of the bytes behind it.
 LITERAL = 255
@@ -93,7 +113,9 @@ POINT = 0
 # Fields of the mesh table this importer models. Anything else is refused.
 # 22: the mesh threadgroup size; 23: the program reads threadgroups_per_grid from +0 of the object
 # payload (SR 62/63).
-MESH_FIELDS = frozenset({0, 1, 2, 3, 4, 6, 8, 10, 11, 13, 22, 23, 25, 28})
+# 14: the mesh function writes [[point_size]], a word behind the user words; 15: the number of its [[clip_distance]]
+# words, the last ones (field 4 counts both).
+MESH_FIELDS = frozenset({0, 1, 2, 3, 4, 6, 8, 10, 11, 13, 14, 15, 22, 23, 25, 28})
 # Fields 18 and 24 come with a [[primitive_culled]] member of the primitive output: the program
 # keeps a cull mask in its mesh object (+48 in modern_mesh_primitive_cull, one word per primitive
 # in 16-byte rows, so field 6 grows by 16 bytes up to 4 primitives and by 32 at 8) and write_uvb
@@ -110,20 +132,20 @@ MESH_FIELDS = frozenset({0, 1, 2, 3, 4, 6, 8, 10, 11, 13, 22, 23, 25, 28})
 # refused by name (mesh_tess.md).
 CULL_FIELDS = frozenset({18, 24})
 CULL_CHIPS = frozenset()
-DEGENERATE_CHIPS = frozenset({"g15s", "g16g", "g17p", "g17s"})
+DEGENERATE_CHIPS = frozenset(CHIPS)
 CULL_REFUSAL = ("mesh primitive_culled is not imported on this chip: its cull state is unproven here, and "
                 "without it the culled primitives are drawn (mesh_tess.md)")
-# Fields of the built-in outputs the driver's mesh link has no place for (hk_isim_mesh_link.h). Field 24, the per-primitive
-# word write_uvb hands to the hardware, comes with the layer and the viewport as well as with the cull mask.
-OUTPUT_FIELDS = {14: "[[point_size]]", 15: "[[clip_distance]]", 16: "[[viewport_array_index]]",
-                 17: "[[render_target_array_index]]"}
+# Fields of the built-in outputs that Apple's program hands to the hardware as a word per primitive (field 24, as with the
+# cull mask), behind a state no driver here knows. The worker rewrites a function's AIR so that its vertices carry them
+# (indexed(), meshlayer.py) and no program that gets here has them.
+OUTPUT_FIELDS = {16: "[[viewport_array_index]]", 17: "[[render_target_array_index]]"}
 # The accept-record form of a driver that sets that cull state (isim_recipe_accept).
 CULL_FORM = "MSH2"
-# A retained mesh constant program requires the gen1 loader and CPROG_FORM.
-# G17S imports only stages with no remaining preamble (including the exact
-# identity copy in extract.check_preamble). Object stages never run one.
+# The accept-record forms of a driver whose loaders run a kept constant program: of a mesh stage on the gen1 chips, and of
+# a mesh or an object stage on G17S (hk_isim_mesh.h). On gen1 an object stage runs none.
 CPROG_FORM = "MCP"
-CPROG_CHIPS = frozenset({"g15s", "g16g", "g17p"})
+CPROG_M5_FORM = "MC5"
+CPROG_CHIPS = frozenset(CHIPS) - AGX3C
 # Largest per-threadgroup primitive storage the VDM mesh state expresses (13-bit words).
 MAX_STORAGE_B = 4 * 0x1FFF
 MAGIC = b"MSH1"
@@ -148,20 +170,25 @@ def _present(table):
 def descriptor(path):
     """The Apple mesh_render_pipelines entry of a mesh request."""
     lines = path.read_text().splitlines()
-    if len(lines) not in (3, 5):
+    if len(lines) not in (2, 3, 4, 5):
         raise ValueError("invalid mesh descriptor")
     match = HEADER.fullmatch(lines[0])
-    if not match or not lines[1].startswith("mesh: ") or not lines[2].startswith("frag: "):
+    if not match or not lines[1].startswith("mesh: "):
         raise ValueError("unsupported mesh descriptor")
+    rest = lines[2:]
+    fragment = rest.pop(0)[6:] if rest and rest[0].startswith("frag: ") else None
     limits = None
-    if len(lines) == 5:
-        limits = OBJECT_LIMITS.fullmatch(lines[4])
-        if not lines[3].startswith("obj: ") or not limits:
+    if rest:
+        limits = OBJECT_LIMITS.fullmatch(rest[-1])
+        if len(rest) != 2 or not rest[0].startswith("obj: ") or not limits:
             raise ValueError("unsupported mesh descriptor")
+    if fragment is None and path.with_name(path.stem + "-frag.metallib").exists():
+        raise ValueError("unexpected fragment library")
     depth, stencil, samples = (int(match[i]) for i in (2, 3, 4))
     state = path.with_suffix(".state").read_text().splitlines()
     if (len(state) != 3 + bool(limits) or state[1] != EMPTY_CONSTANTS
-            or state[2] != f"Some({EMPTY_CONSTANTS})" or state[3:] not in ([], [EMPTY_CONSTANTS])):
+            or state[2] != ("None" if fragment is None else f"Some({EMPTY_CONSTANTS})")
+            or state[3:] not in ([], [EMPTY_CONSTANTS])):
         raise ValueError("unsupported mesh function constants")
     if not state[0].startswith("[") or not state[0].endswith("]"):
         raise ValueError("invalid color state")
@@ -169,10 +196,11 @@ def descriptor(path):
         raise ValueError("unsupported raster state")
     pipeline = {
         "mesh_function": lines[1][6:],
-        "fragment_function": lines[2][6:],
         "raster_sample_count": samples,
         "color_attachments": colors(state[0][1:-1], json.loads(match[1])),
     }
+    if fragment is not None:
+        pipeline["fragment_function"] = fragment
     if match[5] is not None:
         a2c, a2o = match[5] == "1", match[6] == "1"
         if not a2c and not a2o:
@@ -187,12 +215,17 @@ def descriptor(path):
                 raise ValueError(f"unknown {key} format")
             pipeline[f"{key}_attachment_pixel_format"] = PIXEL_BY_VALUE[value]
     if limits:
-        pipeline["object_function"] = lines[3][5:]
+        pipeline["object_function"] = rest[0][5:]
         for key, value in zip(("max_total_threads_per_object_threadgroup", "payload_memory_length",
                                "max_total_threadgroups_per_mesh_grid"), map(int, limits.groups())):
             if value:
                 pipeline[key] = value
     return pipeline
+
+
+def layered(path):
+    """Whether the program is for passes of any number of layers, and not for those of one (conn/mesh.rs one_layer())."""
+    return not path.read_text().split("\n", 1)[0].endswith(" layered 0")
 
 
 def function_air(data, kind, name):
@@ -270,9 +303,10 @@ def object_offset(metadata):
 
 
 def mesh_bindings(metadata, linker, function):
-    """bindings.decode() for a mesh program: the driver block's one constant, the mesh object's
-    threadgroup address, becomes a literal of the address the importer chooses
-    (object_offset())."""
+    """bindings.decode() for a mesh program. The driver block holds the mesh object's threadgroup
+    address, which becomes a literal of the address the importer chooses (object_offset()), and
+    behind it the heap indices of bound textures and samplers: for is_null_texture(), and for all of
+    them in a function that reads an argument buffer's (heap mode, bindings.TEXTURE_HEAP)."""
     m = Table(metadata).table(0)
     ld = Table(linker).table(0)
     if ld.blob(2) != b"mesh" or ld.blob(7) != function.encode():
@@ -281,20 +315,15 @@ def mesh_bindings(metadata, linker, function):
     if limit > 512 or any(m.vector(i) for i in (6, 8, 12)):
         raise ValueError("unsupported mesh uniform layout")
     block = _value(m, 9)
-    constants = {}
-    heap = {}
+    words = [None] * (block // 4)  # of the driver block; one that no constant names is zero, as a handle's high half
     for e in m.tables(10):
-        kind, index, offset = _value(e, 0), _value(e, 1), 4 * _value(e, 2)
-        if kind == LOCAL_ARGUMENT_OFFSET and index == MESH_OBJECT and offset + 4 <= block:
-            constants[offset] = "mesh_object"
-        elif kind == IMAGE_HEAP_INDEX and index not in heap:
-            heap[index] = offset
-        else:
+        kind, index, at = _value(e, 0), _value(e, 1), _value(e, 2)
+        if (not (kind == LOCAL_ARGUMENT_OFFSET and index == MESH_OBJECT or kind in (IMAGE_HEAP_INDEX, SAMPLER_HEAP_INDEX))
+                or at >= len(words) or words[at]):
             raise ValueError(f"unsupported mesh driver constant {kind} index {index}")
-    if list(constants.values()) != ["mesh_object"]:
+        words[at] = (kind, index)
+    if [w[0] for w in words if w].count(LOCAL_ARGUMENT_OFFSET) != 1:
         raise ValueError("mesh program without its mesh object constant")
-    if heap:
-        raise ValueError("mesh image heap indices are not imported yet")
     literal = m.blob(13)
     table_bytes = _value(m, 3)
     used = set()
@@ -310,9 +339,15 @@ def mesh_bindings(metadata, linker, function):
             span.update(slot=slot, offset_bytes=source)
         elif kind == 6 and not slot and source + 2 * count <= len(literal):
             span["literal_hex"] = literal[source:source + 2 * count].hex()
-        elif kind == 0 and not slot and block_start is None and source == 0 and 2 * count == block == 4:
+        elif kind == 0 and not slot and block_start is None and source == 0 and 2 * count == block:
             block_start = dest
-            span["literal_hex"] = struct.pack("<I", object_offset(metadata)).hex()
+            at = next(i for i, w in enumerate(words) if w and w[0] == LOCAL_ARGUMENT_OFFSET)
+            ranges.append({"start_halfs": dest + 2 * at, "size_halfs": 2,
+                           "literal_hex": struct.pack("<I", object_offset(metadata)).hex()})
+            ranges += [{"start_halfs": dest + 2 * first, "size_halfs": 2 * len(part),
+                        "heap_index": [list(w) if w else None for w in part]}
+                       for first, part in ((0, words[:at]), (at + 1, words[at + 1:])) if part]
+            continue
         elif kind == 3 and not slot and not source and table_start is None and count * 2 == table_bytes:
             table_start = dest
             continue
@@ -331,14 +366,16 @@ def mesh_bindings(metadata, linker, function):
     # also holds the function's constexpr samplers (LD vector 4) after the bound ones, so a mesh
     # function with only constexpr samplers still reads it.
     constants = len(ld.vector(4, 8))
-    tables = {TEXTURE_TABLE: reads, SAMPLER_TABLE: samplers or constants}
+    # Heap mode reads the driver's heaps instead: the constexpr samplers stand in front of the sampler heap.
+    tables = {TEXTURE_TABLE: reads, SAMPLER_TABLE: samplers or constants, TEXTURE_HEAP: 1, SAMPLER_HEAP: 1}
     pointers = []
     for e in m.tables(4):
         relative = 2 * _value(e, 2)
         slot = _value(e, 1)
-        if (_value(e, 0) != 5 or table_start is None or relative % 4 or 2 * relative + 8 > table_bytes
-                or (slot >= 31 and not tables.get(slot))):
+        if _value(e, 0) != 5 or table_start is None or relative % 4 or 2 * relative + 8 > table_bytes:
             raise ValueError("invalid mesh pointer table entry")
+        if slot >= 31 and not tables.get(slot):
+            raise ValueError(f"unsupported mesh binding slot {slot}")
         pointers.append({"slot": _value(e, 1), "start_halfs": table_start + relative,
                          "flags": _value(e, 3)})
     if bool(table_bytes) != bool(pointers) or len({p["start_halfs"] for p in pointers}) != len(pointers):
@@ -350,7 +387,9 @@ def mesh_bindings(metadata, linker, function):
     if not used.issuperset(live):
         raise ValueError("constant program input outside uniform ranges")
     named = {p["slot"] for p in pointers}
-    if any(mask and slot not in named for slot, mask in tables.items()):
+    if (reads and TEXTURE_TABLE not in named or samplers and SAMPLER_TABLE not in named
+            or constants and not named & {SAMPLER_TABLE, SAMPLER_HEAP}
+            or any(w and w[0] == SAMPLER_HEAP_INDEX for w in words) and SAMPLER_HEAP not in named):
         raise ValueError("mesh textures or samplers without their table")
     return {
         "uniform_halfs": limit,
@@ -366,17 +405,19 @@ def mesh_bindings(metadata, linker, function):
 
 def check_constant_program(stage, spec, chip, forms):
     """Refuse, by name, a mesh or object stage whose constant program the recipe kept (spec pre_size) when
-    the requesting driver would refuse it at import: a mesh stage off CPROG_CHIPS or for a driver without
-    CPROG_FORM, and any object stage (isim_object_stage)."""
+    the requesting driver would refuse it at import: without the chip's form, for an object stage on gen1, and
+    for a staging footprint, which the draw's mesh state has no known place for."""
     if not spec["pre_size"]:
         return
     kept = f"{stage} program with a constant program the recipe keeps ({spec['pre_size']} bytes)"
-    if stage != "mesh":
-        raise ValueError(f"{kept}: the {stage} stage imports without one (mesh_tess.md)")
-    if chip not in CPROG_CHIPS:
-        raise ValueError(f"{kept}: not imported on this chip (mesh_tess.md)")
-    if CPROG_FORM not in forms:
-        raise ValueError(f"{kept} needs a driver that takes {CPROG_FORM} (mesh_tess.md)")
+    gen1 = chip in CPROG_CHIPS
+    if stage != "mesh" and gen1:
+        raise ValueError(f"{kept}: the {stage} stage imports without one on this chip (mesh_tess.md)")
+    if spec.get("pre_staging"):
+        raise ValueError(f"{kept} and {spec['pre_staging']} staging halves: a mesh draw imports none (mesh_tess.md)")
+    form = CPROG_FORM if gen1 else CPROG_M5_FORM
+    if form not in forms:
+        raise ValueError(f"{kept} needs a driver that takes {form} (mesh_tess.md)")
 
 
 def cull_fields(present, chip):
@@ -403,8 +444,23 @@ def degenerate(out, air, chip, name):
         raise ValueError(f"{CULL_REFUSAL}; its AIR rewrite does not apply: {exc}") from None
 
 
-# The most vertices of Metal, and of both the mesh state (agx_vdm_m5_mesh_set_output_limits). Metal allows 512 primitives.
-MAX_VERTICES = MAX_PRIMITIVES = 256
+def indexed(out, air, name, layered=True):
+    """(AIR, whether its vertices carry a layer/viewport word) of mesh function ``name``: the function unchanged when it sets
+    no layer and no viewport of a primitive, else rewritten (meshlayer.py), for a pass of one layer when not ``layered``. Refused
+    by name where that does not apply."""
+    import meshlayer
+    if not meshlayer.indexes(air):
+        return air, False
+    try:
+        return meshlayer.vertex_words(out / "layer", air, name, tool, layered), True
+    except ValueError as exc:
+        raise ValueError("mesh outputs that are not imported: [[render_target_array_index]] or [[viewport_array_index]] "
+                         f"here (mesh_tess.md): {exc}") from None
+
+
+# The most vertices and primitives of Metal and of the mesh state (agx_vdm_m5_mesh_set_output_limits); the most primitives of a
+# driver without PRIMITIVES_FORM.
+MAX_VERTICES, MAX_PRIMITIVES, PLAIN_PRIMITIVES = 256, 512, 256
 # Output words of a vertex: the position's four, which every mesh function writes, then the user words its fragment
 # function reads (Apple's linker drops the others) and the per-primitive record's address word.
 POSITION_WORDS, MAX_WORDS = 4, 128
@@ -417,6 +473,7 @@ def check_limits(info):
             ("max vertices", info["max_vertices"], 1, MAX_VERTICES, 1),
             ("max primitives", info["max_primitives"], 1, MAX_PRIMITIVES, 1),
             ("output words a vertex", info["words"], POSITION_WORDS, MAX_WORDS, 1),
+            ("clip distances", info["clip"], 0, MAX_CLIP, 1),
             ("bytes of the mesh object", info["object_bytes"], 16, MAX_THREADGROUP_B, 16),
             ("bytes past the mesh object", info["field28"], 0, MAX_THREADGROUP_B, 4),
             ("bytes of a primitive's record", info["primitive_bytes"], 0, MAX_STORAGE_B, 4),
@@ -426,13 +483,17 @@ def check_limits(info):
                              + (f" in steps of {step})" if step > 1 else ")"))
     # The driver draws no point without a [[point_size]] output (agx_ppp_hal300_graphics_core_pack), whose size Metal leaves
     # undefined, and such a draw would fail its whole command buffer.
-    if info["topology"] not in TOPOLOGIES or info["topology"] == POINT:
-        raise ValueError(f"unsupported mesh topology {TOPOLOGIES.get(info['topology'], info['topology'])}"
-                         + (": without [[point_size]] a point has no size (mesh_tess.md)" if info["topology"] == POINT else ""))
+    if info["topology"] not in TOPOLOGIES:
+        raise ValueError(f"unsupported mesh topology {info['topology']}")
+    if info["topology"] == POINT and not info["point_size"]:
+        raise ValueError("unsupported mesh topology point: without [[point_size]] a point has no size (mesh_tess.md)")
+    if info["topology"] != POINT and info["point_size"]:
+        raise ValueError(f"unsupported mesh topology {TOPOLOGIES[info['topology']]} with [[point_size]]")
 
 
-def mesh_info(metadata, linker, chip=None):
-    """The mesh table and launch sizes of a mesh program, checked."""
+def mesh_info(metadata, linker, chip=None, layer=False):
+    """The mesh table and launch sizes of a mesh program, checked. ``layer``: the first of its clip distances is the
+    layer/viewport word of its vertices (indexed())."""
     m = Table(metadata).table(0)
     root = Table(linker)
     if _present(root) != {0, 9}:
@@ -449,7 +510,8 @@ def mesh_info(metadata, linker, chip=None):
     info = dict(max_vertices=_value(t, 1), max_primitives=_value(t, 2), topology=_value(t, 3),
                 words=_value(t, 4), object_bytes=_value(t, 6), primitive_bytes=_value(t, 8),
                 field10=_value(t, 10), field11=_value(t, 11), field25=_value(t, 25),
-                field28=_value(t, 28), shared=_value(m, 28), reads_grid=23 in _present(t),
+                field28=_value(t, 28), shared=_value(m, 28), reads_grid=23 in _present(t), point_size=bool(_value(t, 14)),
+                clip=_value(t, 15) - layer, layer=layer,
                 culls=bool(cull))
     check_limits(info)
     outputs = [(e.blob(4), _value(e, 2), _value(e, 3)) for e in t.tables(13) if e.blob(4)]
@@ -460,24 +522,44 @@ def _named(entries):
     return [(e.blob(4), _value(e, 2), _value(e, 3)) for e in entries if e.blob(4)]
 
 
+def check_outputs(info, forms):
+    """Refuse, by name, the built-in outputs of a mesh function that the requesting driver's mesh link has no place for."""
+    if info["max_primitives"] > PLAIN_PRIMITIVES and PRIMITIVES_FORM not in forms:
+        raise ValueError(f"unsupported mesh limits: {info['max_primitives']} max primitives (1 to {PLAIN_PRIMITIVES} for a driver "
+                         f"without {PRIMITIVES_FORM}, mesh_tess.md)")
+    if info["point_size"] and POINT_FORM not in forms:
+        raise ValueError(f"mesh points need a driver that takes {POINT_FORM}: [[point_size]] (mesh_tess.md)")
+    if info["clip"] and CLIP_FORM not in forms:
+        raise ValueError(f"mesh clip distances need a driver that takes {CLIP_FORM}: [[clip_distance]] (mesh_tess.md)")
+    if info["layer"] and LAYER_FORM not in forms:
+        raise ValueError(f"mesh layers and viewports need a driver that takes {LAYER_FORM}: [[render_target_array_index]] or "
+                         "[[viewport_array_index]] (mesh_tess.md)")
+
+
 PRIMITIVE_ID = 0xFF
+# The slot of [[point_coord]] (linkage.COORD), and its spec.
+COORD, POINT_COORD = (5, 0, 2), (0xFC, 1)
 # The slots of the rasterizer's barycentric weights (linkage.BARY and BARY_LINEAR), and the specs that go with them.
 WEIGHTS = {(8, 0, 2): (0xFE, 1), (8, 1, 2): (0xFD, 9)}
 
 
-def mesh_varyings(outputs, inputs, ordinals, cf, words):
+def mesh_varyings(outputs, inputs, ordinals, cf, words, point=False, clip=0, layer=False):
     """The mesh/fragment interface as a version-2 link blob (hk_isim_mesh.h).
 
     ``outputs`` and ``inputs`` are (name, offset in halfs, mode) of the mesh output list and the
-    fragment input list. Mode-3 entries are per-primitive record fields the fragment program loads
+    fragment input list (``cf`` None: there is no fragment function). Mode-3 entries are per-primitive record fields the fragment program loads
     from memory: they take no output word and no coefficient, but both sides must agree on them.
     Every other input is a UVS word read through a coefficient register: CF kind 1 index k is the
     input ``ordinals[k]``. CF kind 0 is W, kind 6 Z and kind 7 the rasterizer-generated primitive
     coefficient, which with the PPP mesh primitive address enabled holds the primitive's record
     word offset in its storage page (agx_nir_gen1_mesh.c load_primitive_record()).
 
-    Version 2: version, flags (2 W, 8 Z), UVS words, CF registers, binding count, then bindings
-    in CF order as (physical slot or 0xFF for the primitive coefficient, mode * 4 + width - 1).
+    ``point``: the word behind the user words is the point size; ``clip``: the clip distances behind both;
+    ``layer``: the layer/viewport word before them. The linker's lists name none of these.
+
+    Version 2: version, flags (1 point size, 2 W, 4 layer/viewport word, 8 Z, 16 clip distances), UVS words, CF registers, binding count, then bindings
+    in CF order as (physical slot or 0xFF for the primitive coefficient, mode * 4 + width - 1),
+    then the number of clip distances with flag 16.
     Physical slots rank the user words by their UVS offset (agx_assign_uvs() order), so the
     Apple-written output layout needs no relocation.
     """
@@ -498,12 +580,12 @@ def mesh_varyings(outputs, inputs, ordinals, cf, words):
     if modes != sorted(modes):
         raise ValueError("mesh outputs not partitioned by interpolation")
     physical = {e: j for j, e in enumerate(words_out)}
-    flags = 0
+    flags = int(point) | 4 * layer | 16 * bool(clip)
     count = 0
     entries = bytearray()
     widths, weights = {}, set()
     has_w = False
-    for kind, index, width, base in sorted(coefficients(cf), key=lambda item: item[3]):
+    for kind, index, width, base in sorted(coefficients(cf) if cf else [], key=lambda item: item[3]):
         if not 1 <= width <= 4 or base != count:
             raise ValueError("invalid coefficient range")
         count += width
@@ -515,6 +597,11 @@ def mesh_varyings(outputs, inputs, ordinals, cf, words):
         elif (kind, index, width) == (7, 0, 1) and PRIMITIVE_ID not in widths:
             widths[PRIMITIVE_ID] = 1
             entries.extend((PRIMITIVE_ID, 4))
+        elif (kind, index, width) == COORD and (kind, index) not in weights:
+            if not point:
+                raise ValueError("[[point_coord]] behind a mesh function that draws no points")
+            weights.add((kind, index))
+            entries.extend(POINT_COORD)
         elif (kind, index, width) in WEIGHTS and (kind, index) not in weights:
             weights.add((kind, index))
             entries.extend(WEIGHTS[kind, index, width])
@@ -528,32 +615,41 @@ def mesh_varyings(outputs, inputs, ordinals, cf, words):
             entries.extend((physical[e], e[2] * 4 + width - 1))
         else:
             raise ValueError("unsupported coefficient binding")
-    if count != cf.scalar(0) or set(widths) - {PRIMITIVE_ID} != set(used):
+    if cf and count != cf.scalar(0) or set(widths) - {PRIMITIVE_ID} != set(used):
         raise ValueError("incomplete coefficient interface")
     # The mesh writes every output word; a word the fragment does not read still takes its UVS
     # place, so its width comes from the next offset.
-    user = 0
+    user, end = 0, words - POSITION_WORDS - point - layer - clip
     for j, (name, offset, mode) in enumerate(words_out):
         if offset != 2 * user:
             raise ValueError("non-contiguous UVS layout")
-        nxt = words_out[j + 1][1] // 2 if j + 1 < len(words_out) else words - 4
+        nxt = words_out[j + 1][1] // 2 if j + 1 < len(words_out) else end
         width = nxt - user
         if not 1 <= width <= 4 or widths.get((name, offset, mode), width) != width:
             raise ValueError("unsupported output width")
         if (name, offset, mode) not in widths:
             raise ValueError("mesh output not read by the fragment program")
         user += width
-    if words != 4 + user:
+    if user != end:
         raise ValueError("mesh vertex size disagrees with linked outputs")
     header = bytes((2, flags, words, count, len(entries) // 2))
-    return header + bytes(entries)
+    return header + bytes(entries) + bytes([clip] * bool(clip))
 
 
 def mesh_linkage(directory, chip, info):
-    """Launch sizes, the version-2 link blob and whether the primitive address is linked."""
+    """Launch sizes, the version-2 link blob and whether the primitive address is linked.
+
+    Without a fragment function nothing reads an output, and Apple's linker leaves the position, the point size,
+    the layer/viewport word and the clip distances."""
     from linkage import coefficients as _c, launch
     root = Table((directory / f"{chip}.mesh.GPU_LD_MD").read_bytes())
     mesh_table = root.table(9)
+    ms = Table((directory / f"{chip}.mesh.GPU_METADATA").read_bytes()).table(0)
+    builtins = info["point_size"], info["clip"], info["layer"]
+    if not (directory / f"{chip}.fragment.GPU_METADATA").exists():
+        if _named(mesh_table.tables(13)) or info["primitive_bytes"] or info["words"] != POSITION_WORDS + sum(builtins):
+            raise ValueError("mesh outputs without a fragment function to read them")
+        return dict(ms=launch(ms), remap={}), mesh_varyings([], [], [], None, info["words"], *builtins), 0
     fs = Table((directory / f"{chip}.fragment.GPU_METADATA").read_bytes())
     fragment = Table((directory / f"{chip}.fragment.GPU_LD_MD").read_bytes()).table(5)
     cf = fs.table(2)
@@ -563,12 +659,11 @@ def mesh_linkage(directory, chip, info):
     outputs = _named(mesh_table.tables(13))
     inputs = _named(fragment.tables(3))
     ordinals = [unpack_from("<I", fragment.data, q)[0] for q in fragment.vector(2)]
-    blob = mesh_varyings(outputs, inputs, ordinals, cf, info["words"])
+    blob = mesh_varyings(outputs, inputs, ordinals, cf, info["words"], *builtins)
     names = [n for n, _, _ in outputs]
     address = PRIMITIVE_ADDRESS in names
     if address != bool(info["primitive_bytes"]):
         raise ValueError("per-primitive records without their address word")
-    ms = Table((directory / f"{chip}.mesh.GPU_METADATA").read_bytes()).table(0)
     return dict(ms=launch(ms), fs=launch(fs.table(0)), remap={}), blob, int(address)
 
 
@@ -608,45 +703,57 @@ def trailer(info, address, threads):
 
 def libraries(capture, pipeline):
     """{stage: library bytes} of a mesh request, the object's first (LIBRARIES)."""
-    sources = {"mesh": (capture / "1-vert.metallib").read_bytes(),
-               "fragment": (capture / "1-frag.metallib").read_bytes()}
+    sources = {"mesh": (capture / "1-vert.metallib").read_bytes()}
+    if "fragment_function" in pipeline:
+        sources["fragment"] = (capture / "1-frag.metallib").read_bytes()
     if "object_function" not in pipeline:
         return sources
     both = sources["mesh"]
     n = unpack_from("<I", both, 4)[0] if len(both) >= 8 else 0
     if both[:4] != LIBRARIES or not n or 8 + n >= len(both):
         raise ValueError("object pipeline request without both libraries")
-    return {"object": both[8 + n:], "mesh": both[8:8 + n], "fragment": sources["fragment"]}
+    return {"object": both[8 + n:], **sources, "mesh": both[8:8 + n]}
+
+
+def launches_objects(chip):
+    """Whether the chip launches Apple's object program itself, ahead of the mesh program. Its code then leaves the grid and
+    the payload in the record that the hardware launches from, which only the AGX3C code does in a form the driver can set up
+    (hk_m5_task_record()). On the other chips the function runs as a kernel (meshobject.py)."""
+    return isa_of(chip) == "agx3c"
 
 
 def check_object(chip, forms, threads=MAX_OBJECT_THREADS):
-    """Refuse, by name, an object function the requesting driver would not import: with a maximum of fewer ``threads``
-    than GRID_LANES for a driver without FEW_THREADS_FORM, and on a gen1 chip for a driver
-    without OBJECT_FORM (hk_isim_mesh.h isim_import_object_mesh)."""
-    if threads < GRID_LANES and FEW_THREADS_FORM not in forms:
+    """Refuse, by name, an object function the requesting driver would not import (hk_isim_mesh.h
+    isim_import_object_mesh): on a gen1 chip for a driver without KERNEL_OBJECT_FORM, and on G17S with a maximum of fewer
+    ``threads`` than GRID_LANES for a driver without FEW_THREADS_FORM."""
+    if not launches_objects(chip):
+        if KERNEL_OBJECT_FORM not in forms:
+            raise ValueError(f"object functions on this chip need a driver that takes {KERNEL_OBJECT_FORM} "
+                             "(it runs them as kernels, mesh_tess.md)")
+    elif threads < GRID_LANES and FEW_THREADS_FORM not in forms:
         raise ValueError(f"object threadgroups of fewer than {GRID_LANES} threads need a driver that takes "
                          f"{FEW_THREADS_FORM} (mesh_tess.md)")
-    if chip == "g17s":
-        return
-    if OBJECT_FORM not in forms:
-        raise ValueError(f"object functions on this chip need a driver that takes {OBJECT_FORM} "
-                         "(its hardware object stage, mesh_tess.md)")
 
 
-def object_slot(chip, payload):
-    """The payload slot of an object program with ``payload`` bytes, the child-grid record and the payload,
-    checked against the storage behind it on ``chip``: M5's task mesh storage, or on gen1 the one slot size
-    measured (GEN1_OBJECT_SLOT_B)."""
+def check_runs_once(info):
+    """Refuse, by name, a function of the hardware's object stage that stores to memory. That stage was measured to run each
+    threadgroup twice on an M5 (mesh_tess.md): a counter would count double, a list have each entry twice. ``info`` is what
+    recipes.stage() saw, whose "stores" the code and the AIR decide. An object function that runs as a kernel (kernel_section())
+    does not come here: each of its threadgroups runs once."""
+    if info.get("stores", any(e["flags"] for e in info["bindings"]["pointers"])):
+        raise ValueError("object function that stores to memory: the hardware's object stage may run a threadgroup twice "
+                         "(mesh_tess.md)")
+
+
+def object_slot(payload):
+    """The payload slot of a G17S object program with ``payload`` bytes: the child-grid record and the payload."""
     if payload > MAX_PAYLOAD_B:
         raise ValueError(f"object payload of {payload} bytes past Metal's {MAX_PAYLOAD_B}")
-    slot = GRID_RECORD_B + (payload + 3 & ~3)
-    if chip != "g17s" and slot > GEN1_OBJECT_SLOT_B:
-        raise ValueError(f"object payload slot of {slot} bytes past the {GEN1_OBJECT_SLOT_B} measured (mesh_tess.md)")
-    return slot
+    return GRID_RECORD_B + (payload + 3 & ~3)
 
 
-def object_info(metadata, linker, pipeline, chip, reads_grid=False):
-    """Payload bytes, threads and threadgroup bytes of an object program, checked. ``reads_grid``: its mesh function takes
+def object_info(metadata, linker, pipeline, reads_grid=False):
+    """Payload bytes, threads and threadgroup bytes of a G17S object program, checked. ``reads_grid``: its mesh function takes
     [[threadgroups_per_grid]]. The threadgroup bytes are
     GPU_METADATA field 28, 16-aligned: all the threadgroup memory the program uses, the store of the child grid
     that write_childcount publishes included (16 bytes in the suite's objects, whose functions declare none).
@@ -655,15 +762,15 @@ def object_info(metadata, linker, pipeline, chip, reads_grid=False):
     if _present(root) != {0, 8}:
         raise ValueError("unexpected object linker tables")
     t = root.table(8)
-    v = {f: _value(t, f) for f in _present(t)}
-    if not OBJECT_NEEDS <= set(v) <= OBJECT_FIELDS or v[0] != 8 or v[1] != 8 or v[3] not in (1, 2, 4, 8, 16):
+    v = {f: sorted(_present(t.table(f))) if f in (0, 1) else _value(t, f) for f in _present(t)}
+    if not OBJECT_NEEDS <= set(v) <= OBJECT_FIELDS or v[0] or v[1] or v[3] not in (1, 2, 4, 8, 16):
         raise ValueError(f"unsupported object table {v}")
     info = dict(payload=v.get(2, 0) - GRID_RECORD_B * reads_grid, threads=v.get(4, MAX_OBJECT_THREADS),
                 shared=(_value(Table(metadata).table(0), 28) + 15) & ~15)
     declared = pipeline.get("payload_memory_length", info["payload"])
     if info["payload"] < 0 or declared != info["payload"]:
         raise ValueError(f"object payload of {info['payload']} bytes in a pipeline that names {declared}")
-    object_slot(chip, info["payload"])
+    object_slot(info["payload"])
     if not 1 <= info["threads"] <= MAX_OBJECT_THREADS or info["shared"] > MAX_THREADGROUP_B:
         raise ValueError(f"object threadgroup of {info['threads']} threads and {info['shared']} bytes: 1 to "
                          f"{MAX_OBJECT_THREADS} threads and {MAX_THREADGROUP_B} bytes are imported")
@@ -672,23 +779,31 @@ def object_info(metadata, linker, pipeline, chip, reads_grid=False):
 
 def compile_mesh(chip, capture, out, mesa):
     """Compile request ``1`` of ``capture`` into ``out``; returns (pipeline, row)."""
+    from dynamic import accepted
     from relocate import isa, move, pixel_loader, pixel_scan
     path = capture / "1.txt"
     pipeline = descriptor(path)
     if "object_function" in pipeline:
-        from dynamic import accepted
         check_object(chip, accepted(capture / "1.accept")[0],
                      pipeline.get("max_total_threads_per_object_threadgroup", MAX_OBJECT_THREADS))
     sources = libraries(capture, pipeline)
     kinds = {"object": OBJECT_TYPE, "mesh": MESH_TYPE, "fragment": FRAGMENT_TYPE}
-    row = {"id": "1", "stages": {}}
+    row = {"id": "1", "stages": {}, "layer": False}
+    airs = {}
     for stage, data in sources.items():
         name = pipeline[f"{stage}_function"]
-        air = function_air(data, kinds[stage], name)
+        airs[stage] = function_air(data, kinds[stage], name)
         if stage == "mesh":
-            air = degenerate(out, air, chip, name)
+            # (the layers first: the object rewrite hands the mesh on to another function, which indexed() does not follow)
+            airs[stage], row["layer"] = indexed(out, degenerate(out, airs[stage], chip, name), name, layered(path))
+        row["stages"][stage] = {"function": name, "library_sha256": sha256(data).hexdigest(), "air": out / f"{stage}.air"}
+    if "object" in sources and not launches_objects(chip):
+        airs["mesh"], row["kernel"] = object_kernel(chip, out, airs, pipeline, mesa, accepted(capture / "1.accept"))
+        # What is left is a pipeline of a mesh function that reads its threadgroups_per_grid.
+        del sources["object"], airs["object"], row["stages"]["object"]
+        pipeline = {k: v for k, v in pipeline.items() if k not in OBJECT_KEYS}
+    for stage, air in airs.items():
         (out / f"{stage}.air").write_bytes(air)
-        row["stages"][stage] = {"function": name, "library_sha256": sha256(data).hexdigest()}
     script = {"pipelines": {"mesh_render_pipelines": [pipeline]}}
     (out / "pipeline.mtlp-json").write_text(json.dumps(script, indent=2) + "\n")
     tool(out, "metallib", *(f"{stage}.air" for stage in sources), "-o", "pipeline.metallib")
@@ -703,7 +818,7 @@ def compile_mesh(chip, capture, out, mesa):
     else:
         if "object" not in sources:
             raise ValueError("unexpected object program")
-    arch = "agx3c" if chip == "g17s" else "agx3b"
+    arch = isa_of(chip)
     decoder, buckets = isa(mesa, arch)
     grid = 23 in _present(Table(stage_sections(data, chip, "mesh")[1]["GPU_LD_MD"]).table(9))
     for stage, info in row["stages"].items():
@@ -730,9 +845,10 @@ def compile_mesh(chip, capture, out, mesa):
             from bindings import decode
             bindings = decode(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], stage, info["function"])
             if int(bindings["texture_read_mask"], 16) or int(bindings["sampler_mask"], 16):
-                raise ValueError("object textures and samplers are not imported yet")
+                from meshobject import BOUND
+                raise ValueError(BOUND)
             layout = {"staging_bytes": Table(metadata["GPU_METADATA"]).table(0).scalar(38),
-                      **object_info(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], pipeline, chip, grid)}
+                      **object_info(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], pipeline, grid)}
         else:
             from bindings import decode
             bindings = decode(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], stage, info["function"])
@@ -757,6 +873,46 @@ def compile_mesh(chip, capture, out, mesa):
     return pipeline, row
 
 
+def object_kernel(chip, out, airs, pipeline, mesa, accept):
+    """(mesh function's AIR module, kernel) of an object pipeline on a gen1 chip (meshobject.py): the object function as a
+    kernel, for kernel_section(). ``stores``: the function stores to device memory (recipes.vertex_writes()). Its AIR as the
+    app compiled it tells, as the kernel stores the grid and the payload to the task record too."""
+    import meshobject
+    from air_stores import stores
+    names = [pipeline[f"{stage}_function"] for stage in ("object", "mesh")]
+    module, mesh, record, payload = meshobject.pair(
+        out / "object", airs["object"], names[0], airs["mesh"], names[1], pipeline.get("payload_memory_length"), tool)
+    blob, code, counts = meshobject.compiled(chip, out / "object", module, names[0], pipeline.get(
+        "max_total_threads_per_object_threadgroup", 0), mesa, accept, tool)
+    if counts["shared"] > MAX_THREADGROUP_B:
+        raise ValueError(f"object threadgroup of {counts['shared']} bytes: {MAX_THREADGROUP_B} bytes are imported")
+    return mesh, dict(counts, recipe=blob, code=code, record=record, slot=meshobject.stride(payload),
+                      stores=stores((out / "object" / "object.ll").read_text()))
+
+
+def kernel_section(chip, kernel, first):
+    """(OBJ1 section, buffer slots) of object_kernel()'s kernel, whose buffers start at binding ``first``: as
+    object_section()'s, with meshobject.region() for the recipe and a task record's entry for the payload."""
+    from meshobject import region
+    recipe, slots = region(kernel["recipe"], kernel["buffers"], kernel["record"], kernel["arguments"], first)
+    section = object_frame(chip, recipe, kernel["code"], kernel["slot"], kernel["threads"], (kernel["shared"] + 15) & ~15)
+    if kernel["arguments"]:
+        # The offsets are the region's last words. object_memory() says what follows the section.
+        last = len(section) - (len(chip) + 4 + len(recipe))
+        count = len(kernel["arguments"])
+        for k, index in enumerate(kernel["arguments"]):
+            section += struct.pack("<2I", index, last + 4 * (count - k))
+        section += struct.pack("<I", count) + OBJECT_MEMORY_MAGIC
+    return section, slots
+
+
+def object_frame(chip, recipe, image, *words):
+    """An OBJ1 section: ``recipe`` and ``image`` as a driver blob and an image, then the five u32 words of its end."""
+    words += (len(recipe), len(image))
+    return (chip.encode("ascii") + struct.pack("<I", len(recipe)) + recipe + OBJECT_LINK + image
+            + OBJECT_MAGIC + struct.pack(f"<{len(words)}I", *words))
+
+
 def object_memory(section, arguments):
     """What stands behind the OBJ1 ``section`` of an object function whose threadgroup ``arguments`` are (index, uniform
     half) pairs: nothing without one, else where the recipe loads each one's offset (OBJECT_MEMORY_MAGIC)."""
@@ -771,34 +927,54 @@ def object_memory(section, arguments):
     return out + struct.pack("<I", len(arguments)) + OBJECT_MEMORY_MAGIC
 
 
-def object_section(out, chip, info, first, mesa, pipeline):
+def object_grid(bindings, forms):
+    """``bindings`` of an object program, with what it reads of OBJECT_GRID_SLOTS as loads instead of pointers: a driver
+    without OBJECT_GRID_FORM refuses both. Apple puts those pointers first in the table."""
+    pointers = bindings["pointers"]
+    grid = [e for e in pointers if e.get("slot") in OBJECT_GRID_SLOTS]
+    if not grid and not any(r.get("slot") in OBJECT_GRID_SLOTS for r in bindings["ranges"]):
+        return bindings
+    if OBJECT_GRID_FORM not in forms:
+        raise ValueError(f"an object function that reads the size of its grid needs a driver that takes {OBJECT_GRID_FORM} "
+                         "(mesh_tess.md)")
+    if grid != pointers[:len(grid)] or any(e["flags"] for e in grid) or any(
+            r.get("slot") in OBJECT_GRID_SLOTS for r in bindings["ranges"]):
+        raise ValueError("unsupported object grid layout")
+    loads = [dict(start_halfs=e["start_halfs"], size_halfs=4, mesh_grid=True, offset_bytes=OBJECT_GRID_SLOTS[e["slot"]])
+             for e in grid]
+    return bindings | {"pointers": pointers[len(grid):], "ranges": loads + bindings["ranges"]}
+
+
+def object_section(out, chip, info, first, mesa, pipeline, forms):
     """(OBJ1 section, buffer slots) of an object stage whose buffers start at binding ``first``.
 
     The section is the object stage's own vertex-only ISR1 recipe framed as a driver blob (chip,
     u32 bytes, recipe, OBJECT_LINK), its program image, then OBJECT_MAGIC and u32 payload bytes
     (the child-grid record and the payload), object threads, threadgroup bytes, recipe bytes and
     image bytes; object_memory() follows them."""
-    from dynamic import encode
-    from linkage import launch
+    from dynamic import arguments as heap_record, encode, preamble
+    from linkage import OBJECT_CONSTANT_FRAME, launch
     from recipes import stage as recipe_stage
+    # In place: what recipe_stage() finds out about the function has to reach the row (recipes.vertex_writes()).
+    info["bindings"] = object_grid(info["bindings"], forms)
     # The recipe loads the offset of a threadgroup argument as a literal zero, which the runtime writes.
     ranges = info["bindings"]["ranges"]
     arguments = [(r["threadgroup_offset"], r["start_halfs"]) for r in ranges if "threadgroup_offset" in r]
     plain = [dict(start_halfs=r["start_halfs"], size_halfs=2, literal_hex=bytes(4).hex()) if "threadgroup_offset" in r else r
              for r in ranges]
-    info = info | {"bindings": info["bindings"] | {"ranges": plain}}
+    info["bindings"] = info["bindings"] | {"ranges": plain}
     spec, image, bindings, masks, _ = recipe_stage(out, chip, "object", info, first, 0, {}, mesa, pipeline)
+    check_runs_once(info)
     if masks != (0, 0):
-        raise ValueError("object textures and samplers are not imported yet")
-    check_constant_program("object", spec, chip, frozenset())
-    sizes = launch(Table((out / f"{chip}.object.GPU_METADATA").read_bytes()).table(0))
+        from meshobject import BOUND
+        raise ValueError(BOUND)
+    sizes = launch(Table((out / f"{chip}.object.GPU_METADATA").read_bytes()).table(0), OBJECT_CONSTANT_FRAME)
     for field in ("gprs", "staging", "pre_gprs", "pre_staging", "scratch", "pre_scratch"):
         spec[field] = int(sizes.get(field, 0))
-    abi = encode([spec], [], [], 1, first + len(bindings), 0, 0, 0)
+    check_constant_program("object", spec, chip, forms)
+    abi = encode([spec], [], [], 1, first + len(bindings), 0, 0, 0, [*heap_record([spec]), *preamble([spec])])
     layout = info["layout"]
-    words = (object_slot(chip, layout["payload"]), layout["threads"], layout["shared"], len(abi), len(image))
-    section = (chip.encode("ascii") + struct.pack("<I", len(abi)) + abi + OBJECT_LINK + image
-               + OBJECT_MAGIC + struct.pack(f"<{len(words)}I", *words))
+    section = object_frame(chip, abi, image, object_slot(layout["payload"]), layout["threads"], layout["shared"])
     return section + object_memory(section, arguments), bindings
 
 
@@ -813,6 +989,13 @@ def core_colours(pipeline, layout):
             and pipeline["raster_sample_count"] in (1, 4))
 
 
+def check_colours(classes, forms):
+    """Refuse, by name, a mesh pipeline that stores no colour (``classes`` 0: recipes.Pixels) for a driver without
+    COLOURLESS_FORM, whose mesh import takes none."""
+    if not classes and COLOURLESS_FORM not in forms:
+        raise ValueError(f"a mesh pipeline that writes no colour needs a driver that takes {COLOURLESS_FORM} (mesh_tess.md)")
+
+
 def reply(chip, capture, mesa, digest):
     """The AGX1 reply to a mesh request (worker.py)."""
     import tempfile
@@ -824,38 +1007,48 @@ def reply(chip, capture, mesa, digest):
         out = Path(tmp)
         pipeline, row = compile_mesh(chip, capture, out, mesa)
         text, metadata = stage_sections((out / "pipeline.gpubin").read_bytes(), chip, "mesh")
-        info, _ = mesh_info(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], chip)
+        info, _ = mesh_info(metadata["GPU_METADATA"], metadata["GPU_LD_MD"], chip, row["layer"])
         if info["culls"] and CULL_FORM not in accept[0]:
             raise ValueError(f"mesh primitive_culled needs a driver that takes {CULL_FORM} "
                              "(its cull state)")
+        check_outputs(info, accept[0])
         sizes, link, address = mesh_linkage(out, chip, info)
-        if {0xFE, 0xFD} & set(link[5::2]):
+        if {0xFE, 0xFD} & set(link[5:5 + 2 * link[4]:2]):
             check_barycentric(accept)
+        fragment = "fragment_function" in pipeline
         threads = _value(Table(metadata["GPU_LD_MD"]).table(0), 31) or 1024
-        if imageblock_struct(out, chip, pipeline, False, accept) != (0, 0):
+        if fragment and imageblock_struct(out, chip, pipeline, False, accept) != (0, 0):
             raise ValueError("an explicit imageblock in the fragment function of a mesh pipeline is not imported "
                              "(mesh_tess.md)")
-        tiles = TILES in accept[1] and not core_colours(pipeline, row["stages"]["fragment"]["layout"])
+        tiles = TILES in accept[1] and not (fragment and core_colours(pipeline, row["stages"]["fragment"]["layout"]))
         slots, resources, specs, images = [], [], [], []
         stored = None
         objects = b""
         for index, (name, key) in enumerate((("mesh", "ms"), ("fragment", "fs"))):
+            if name == "fragment" and not fragment:
+                resources.append((0, 0))
+                images.append(b"")
+                continue
             spec, image, bindings, masks, lanes = recipe_stage(
                 out, chip, name, row["stages"][name], len(slots),
                 sum(x.bit_count() + y.bit_count() for x, y in resources), {}, mesa, pipeline, tiles=tiles)
+            for field in ("gprs", "staging", "pre_gprs", "pre_staging", "scratch", "pre_scratch"):
+                spec[field] = int(sizes[key].get(field, 0))
             if name == "mesh":
                 check_constant_program(name, spec, chip, accept[0])
             else:
                 stored = lanes
-            for field in ("gprs", "staging", "pre_gprs", "pre_staging", "scratch", "pre_scratch"):
-                spec[field] = int(sizes[key].get(field, 0))
             specs.append(spec)
             images.append(image)
             resources.append(masks)
             slots.extend((index, i) for i in bindings)
         pixels = pixel_state(out, chip, row, pipeline, stored, dynamic=True, tiles=tiles)
+        check_colours(pixels.classes, accept[0])
         if "object" in row["stages"]:
-            objects, bindings = object_section(out, chip, row["stages"]["object"], len(slots), mesa, pipeline)
+            objects, bindings = object_section(out, chip, row["stages"]["object"], len(slots), mesa, pipeline, accept[0])
+            slots.extend((2, i) for i in bindings)
+        elif "kernel" in row:
+            objects, bindings = kernel_section(chip, row["kernel"], len(slots))
             slots.extend((2, i) for i in bindings)
         abi = recipe(chip, accept, row, pipeline, specs, slots, pixels, [], tiles=tiles)
         driver = (chip.encode("ascii") + struct.pack("<I", len(abi)) + abi + link

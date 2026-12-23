@@ -25,6 +25,7 @@
 #import <string.h>
 #import <sys/stat.h>
 #import <mach/mach_time.h>
+#include "surf_work.h"
 
 extern xpc_connection_t x86_xpc_connection_create_mach_service(const char* name, dispatch_queue_t q, uint64_t flags)
 	__asm__("_xpc_connection_create_mach_service");
@@ -92,6 +93,8 @@ typedef struct Surf {
 static NSMutableDictionary<NSNumber*, NSValue*>* gByID;    // id -> Surf*
 static NSMutableDictionary<NSNumber*, NSNumber*>* gByPort; // port name -> id
 static uint32_t gNextID = 1;
+static uint32_t gLiving[SURF_WORK_N];  // surfaces in each place of the table of GPU work (surf_work.h)
+static surf_work* gWork;               // that table
 static bool gLog;
 
 #define LOG(...) do { if (gLog) fprintf(stderr, "iosurfaced: " __VA_ARGS__); } while (0)
@@ -128,6 +131,7 @@ static uint32_t align_row(uint64_t x) { return (uint32_t)((x + 255) & ~255ull); 
 static void surfFree(Surf* s) {
 	LOG("free surface %u\n", s->id);
 	[gByID removeObjectForKey:@(s->id)];
+	gLiving[s->id % SURF_WORK_N]--;
 	if (s->nsSrc) { dispatch_source_cancel(s->nsSrc); dispatch_release(s->nsSrc); }
 	if (s->port) {
 		[gByPort removeObjectForKey:@(s->port)];
@@ -210,8 +214,9 @@ static uint32_t surfCreate(CFDictionaryRef props, xpc_object_t clientShmem, Surf
 	// the kernel's IOSurface keeps the dictionary it was created with as a value (Metal's MTLSharedTextureHandle reads
 	// kMetalRegistryID from it to find the texture's device)
 	CFDictionarySetValue(s->values, CFSTR("CreationProperties"), props);
-	s->id = gNextID++;
-	if (gNextID == 0) gNextID = 1;
+	s->id = surf_work_new_id(gWork, gLiving, gNextID);
+	gNextID = s->id + 1;
+	gLiving[s->id % SURF_WORK_N]++;
 	s->st.id = s->id;
 	gByID[@(s->id)] = [NSValue valueWithPointer:s];
 	*out = s;
@@ -312,41 +317,85 @@ static void armNoSenders(Surf* s) {
 // x86Sim: implicit IOSurface GPU sync. On a Mac, IOSurfaceLock without kIOSurfaceLockAvoidSync waits until the GPU
 // work already submitted against the surface is done, so a CPU reader sees what the GPU wrote: CoreAnimation relies
 // on it (UIKit's drawViewHierarchyInRect:afterScreenUpdates: has backboardd render the window into an IOSurface,
-// then reads it in the app; backboardd does not wait for its command buffer). metalhostd (vkmtl.m) counts, per
-// surface, the committed command buffers that use a texture over it (IOSURF_PENDING_PATH, IOSURF_PENDING_N atomic
-// counters indexed by id % N); a Lock waits for that count to reach 0 (deferred reply, at most 1 s).
-#define IOSURF_PENDING_PATH "/private/tmp/x86sim-iosurface-pending"
-#define IOSURF_PENDING_N 65536
+// then reads it in the app; backboardd does not wait for its command buffer), and WebKit, which draws an image into a
+// surface and reads it for WebGL's texSubImage2D. surf_work.h counts that work. A Lock's reply waits until the work
+// from before it is done, without a limit once it is at the GPU: a reader let go early reads zeros or half a picture.
+// It waits a second at most for work that is not there yet, as its own thread may be the one to let that go on; and not
+// for newer work, nor for work that will never be done (the program that counted it has ended), nor for a peer that is
+// gone. All of it on the main queue, asking again every now and then: every other request is answered meanwhile.
 #define kIOSurfaceLockAvoidSync 2
-static _Atomic uint32_t* gPending;
-static void pendingInit(void) {
-	int fd = open(IOSURF_PENDING_PATH, O_RDWR | O_CREAT, 0666);
-	if (fd < 0) { fprintf(stderr, "iosurfaced: %s: %s (no implicit GPU sync)\n", IOSURF_PENDING_PATH, strerror(errno)); return; }
-	fchmod(fd, 0666);
-	// a new table: counts left by an earlier metalhostd belong to command buffers that will never complete
-	if (ftruncate(fd, 0) == 0 && ftruncate(fd, IOSURF_PENDING_N * sizeof(uint32_t)) == 0) {
-		void* m = mmap(NULL, IOSURF_PENDING_N * sizeof(uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-		if (m != MAP_FAILED) gPending = m;
-	}
-	close(fd);
+typedef struct lock_wait {
+	struct lock_wait* next;
+	xpc_connection_t peer;
+	xpc_object_t reply;
+	uint32_t sid;
+	surf_work_wait work;
+	bool gone;  // the peer is
+	bool told;
+	unsigned polls;
+	double since;
+} lock_wait;
+static surf_work* gWork;
+static int gWorkLocks[SURF_WORK_PROGRAMS];
+static lock_wait* gWaits;
+static double seconds(void) {
+	static mach_timebase_info_data_t tb;
+	if (!tb.denom) mach_timebase_info(&tb);
+	return (double)mach_absolute_time() * tb.numer / tb.denom / NSEC_PER_SEC;
 }
-/// reply to a Lock once the surface has no GPU work in flight (or after 1 s)
-static void lockReplyWhenIdle(xpc_connection_t peer, xpc_object_t reply, uint32_t sid, uint64_t deadline, int polls) {
-	uint32_t n = gPending ? atomic_load(&gPending[sid % IOSURF_PENDING_N]) : 0;
-	if (n && mach_absolute_time() < deadline) {
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_USEC), dispatch_get_main_queue(), ^{
-			lockReplyWhenIdle(peer, reply, sid, deadline, polls + 1);
-		});
+static void workInit(void) {
+	gWork = surf_work_map(SURF_WORK_PATH);
+	if (!gWork) { fprintf(stderr, "iosurfaced: %s: %s (no implicit GPU sync)\n", SURF_WORK_PATH, strerror(errno)); return; }
+	for (int p = 0; p < SURF_WORK_PROGRAMS; p++) {
+		gWorkLocks[p] = surf_work_lock_file(SURF_WORK_PATH, p);
+		if (gWorkLocks[p] < 0) fprintf(stderr, "iosurfaced: %s.%d: %s\n", SURF_WORK_PATH, p, strerror(errno));
+	}
+}
+static void lockPoll(lock_wait* w) {
+	double waited = seconds() - w->since;
+	bool over = w->gone || surf_work_over(gWork, w->sid, &w->work, waited);
+	if (!over && w->polls % 20 == 0) {
+		uint32_t n = surf_work_left(gWork, w->sid);
+		unsigned ended = surf_work_sweep(gWork, gWorkLocks);
+		uint32_t left = surf_work_left(gWork, w->sid);
+		if (ended && left < n) fprintf(stderr, "iosurfaced: lock of surface %u: %u command buffers of a program that has ended%s\n",
+			w->sid, n - left, ended & 1u << SURF_WORK_METALHOSTD ? " (metalhostd)" : " (backboardd)");
+		over = surf_work_over(gWork, w->sid, &w->work, waited);
+	}
+	if (!over) {
+		if (waited >= 1 && !w->told) {
+			w->told = true;
+			fprintf(stderr, "iosurfaced: lock of surface %u: GPU work still pending after 1 s (%u command buffers), waiting on\n",
+				w->sid, surf_work_left(gWork, w->sid));
+		}
+		w->polls++;
+		// a tenth more than it has waited: every 0.5 ms at first, every 20 ms in a long wait
+		double next = waited / 10 < 0.0005 ? 0.0005 : waited / 10 > 0.02 ? 0.02 : waited / 10;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(next * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ lockPoll(w); });
 		return;
 	}
-	if (n) fprintf(stderr, "iosurfaced: lock of surface %u: GPU work still pending after 1 s (%u command buffers)\n", sid, n);
-	else if (polls) LOG("lock of surface %u waited %d polls for the GPU\n", sid, polls);
-	Surf* s = surfFor(sid);
-	if (s) putState(reply, s);
-	xpc_dictionary_set_uint64(reply, "ErrorCode", s ? 0 : kIOReturnNotFound);
-	xpc_connection_send_message(peer, reply);
-	xpc_release(reply);
-	xpc_release(peer);
+	uint32_t before = w->gone ? 0 : surf_work_before(gWork, w->sid);
+	if (before > w->work.given_up) before = w->work.given_up;  // (the others are newer)
+	if (before) fprintf(stderr, "iosurfaced: lock of surface %u: answered after %.1f s, %u command buffers have not reached the GPU\n", w->sid, waited, before);
+	else if (w->told) fprintf(stderr, "iosurfaced: lock of surface %u: %s after %.1f s\n", w->sid, w->gone ? "its reader is gone" : "answered", waited);
+	else if (w->polls) LOG("lock of surface %u waited %u polls for the GPU\n", w->sid, w->polls);
+	if (!w->gone) {
+		Surf* s = surfFor(w->sid);
+		if (s) putState(w->reply, s);
+		xpc_dictionary_set_uint64(w->reply, "ErrorCode", s ? 0 : kIOReturnNotFound);
+		xpc_connection_send_message(w->peer, w->reply);
+	}
+	for (lock_wait** p = &gWaits; *p; p = &(*p)->next) if (*p == w) { *p = w->next; break; }
+	xpc_release(w->reply);
+	xpc_release(w->peer);
+	free(w);
+}
+/// takes `reply`: sends it once the GPU work in flight on the surface now is done
+static void lockWait(xpc_connection_t peer, xpc_object_t reply, uint32_t sid) {
+	lock_wait* w = calloc(1, sizeof(*w));
+	*w = (lock_wait){ .next = gWaits, .peer = xpc_retain(peer), .reply = reply, .sid = sid, .since = seconds() };
+	gWaits = w;
+	lockPoll(w);
 }
 
 static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
@@ -414,12 +463,8 @@ static void handle(xpc_connection_t peer, Refs* refs, xpc_object_t msg) {
 		if (!dropRef(refs, sid)) kr = kIOReturnNotFound;
 		break;
 	case 4:  // Lock
-		if (gPending && !(xpc_dictionary_get_uint64(msg, "Options") & kIOSurfaceLockAvoidSync) &&
-			atomic_load(&gPending[sid % IOSURF_PENDING_N])) {
-			mach_timebase_info_data_t tb; mach_timebase_info(&tb);
-			uint64_t deadline = mach_absolute_time() + NSEC_PER_SEC * tb.denom / tb.numer;
-			xpc_retain(peer);
-			lockReplyWhenIdle(peer, reply, sid, deadline, 0);   // takes the reply
+		if (gWork && !(xpc_dictionary_get_uint64(msg, "Options") & kIOSurfaceLockAvoidSync) && surf_work_left(gWork, sid)) {
+			lockWait(peer, reply, sid);
 			return;
 		}
 		break;
@@ -541,7 +586,7 @@ int main(int argc, char** argv) {
 	(void)argc; (void)argv;
 	setvbuf(stderr, NULL, _IOLBF, 0);
 	gLog = getenv("X86SIM_IOSURFACE_LOG") != NULL;
-	pendingInit();
+	workInit();
 	gByID = [NSMutableDictionary new];
 	gByPort = [NSMutableDictionary new];
 	// all state lives on the main queue: one serial queue for every peer
@@ -555,7 +600,8 @@ int main(int argc, char** argv) {
 		xpc_connection_set_event_handler(peer, ^(xpc_object_t m) {
 			if (xpc_get_type(m) == XPC_TYPE_DICTIONARY) { @autoreleasepool { handle(peer, refs, m); } return; }
 			if (m == XPC_ERROR_CONNECTION_INVALID) {
-				// the peer is gone: drop its references
+				// the peer is gone: its locks wait no more, drop its references
+				for (lock_wait* w = gWaits; w; w = w->next) if (w->peer == peer) w->gone = true;
 				int n = 0;
 				for (NSNumber* k in refs.allKeys) {
 					int c = [refs[k] intValue];

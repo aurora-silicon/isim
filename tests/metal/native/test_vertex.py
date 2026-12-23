@@ -9,7 +9,7 @@ import vertex
 
 def rld(sr, reg=0, slot=1, width=2):
     fields = [0] * 32
-    fields[2], fields[10], fields[12], fields[21] = reg, width, slot, sr
+    fields[2], fields[9], fields[10], fields[12], fields[21] = reg, 2, width, slot, sr
     return "rld", 4, fields
 
 
@@ -21,6 +21,19 @@ def branch(offset, name="b"):
 
 def plain(name="imadd", size=12):
     return name, size, [0] * 32
+
+
+def nop(*slots):
+    fields = [0] * 32
+    for slot in slots:
+        fields[1 + slot] = 1
+    return "nop", 2, fields
+
+
+def imm(reg, width=2, kind=2, name="ldimm", count=0):
+    fields = [0] * 32
+    fields[2], fields[9], fields[10], fields[12] = reg, kind, width, count
+    return name, 8, fields
 
 
 def program(*ops):
@@ -64,6 +77,51 @@ class GuardTests(unittest.TestCase):
         # A forward branch after the read, and a call into a helper behind main.
         ops = (rld(51), branch(14), plain("nop", 4), plain("end", 4), branch(10, "bl"), plain("end", 4))
         self.assertEqual(self.site(*ops), (4, 0, 1))
+
+    def test_after_the_padding(self):
+        # g15g: a NOP waits for the ID, three empty ones follow, then its first use.
+        pad = (nop(), nop(), nop())
+        for ops, site in (
+            ((rld(51), nop(1), *pad, plain(), plain("end", 4)), 12),
+            ((rld(51, reg=6, slot=2), rld(46, reg=4), nop(1, 2), *pad, plain(), plain("end", 4)), 16),
+            ((rld(51), nop(2), *pad, imm(2), nop(1), *pad, plain(), plain("end", 4)), 28),
+            # An instruction before it could use the ID: the bound has to come first.
+            ((rld(51), nop(2), *pad, plain("iadd"), nop(1), *pad, plain(), plain("end", 4)), 4),
+            # A wait without the padding is no reason to move, nor is padding for another result.
+            ((rld(51), nop(1), plain(), plain("end", 4)), 4),
+            ((rld(51), nop(1), nop(), nop(), plain(), plain("end", 4)), 4),
+            ((rld(51), nop(1), nop(), nop(2), nop(), plain(), plain("end", 4)), 4),
+            ((rld(51), nop(2), *pad, plain(), plain("end", 4)), 4),
+        ):
+            with self.subTest(site=site, ops=[op[0] for op in ops]):
+                self.assertEqual(self.site(*ops)[0], site)
+        self.assertEqual(self.site(rld(51, reg=6, slot=2), nop(2), *pad, plain("end", 4)), (12, 6, 2))
+
+    def test_padding_behind_a_write_of_the_register(self):
+        # The bound clamps what the register holds: nothing may replace the ID before it.
+        pad = (nop(1), nop(), nop(), nop(), plain(), plain("end", 4))
+        for op, moves in (
+            (imm(4), True), (imm(8), True), (imm(5, 1), True), (imm(8, 1, name="clr"), True),
+            (imm(6), False), (imm(6, 1), False), (imm(7, 1), False), (imm(5), False), (imm(6, name="clr"), False),
+            (rld(46, reg=4, slot=2), True), (rld(46, reg=6, slot=2), False), (rld(46, reg=7, slot=2, width=1), False),
+            # An output of the stage is no register. Any other destination is not known to spare it.
+            (imm(6, kind=5, count=2), True), (imm(20, kind=0), False), (imm(20, kind=4), False),
+            (imm(20, count=2), False), (imm(20, 3), False),
+        ):
+            with self.subTest(op=op[0], half=op[2][2], width=op[2][10], kind=op[2][9]):
+                site = self.site(rld(51, reg=6), op, *pad)[0]
+                self.assertEqual(site, 12 + op[1] if moves else 4)
+
+    def test_padding_behind_a_branch(self):
+        # The bound cannot go where a branch passes over it: it stays right after the read.
+        pad = (nop(), nop(), nop())
+        self.assertEqual(self.site(rld(51), branch(18), nop(1), *pad, plain("end", 4)), (4, 0, 1))
+        # A loop that jumps back between the read and the padding.
+        ops = (rld(51), imm(4, name="clr"), nop(1), *pad, branch(-12), plain("end", 4))
+        self.assertEqual(self.site(*ops), (4, 0, 1))
+        # One that jumps back to the padding's end stays behind the bound.
+        ops = (rld(51), nop(1), *pad, plain("iadd"), branch(-12), plain("end", 4))
+        self.assertEqual(self.site(*ops), (12, 0, 1))
 
 
 class LayoutTests(unittest.TestCase):

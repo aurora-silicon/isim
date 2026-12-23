@@ -349,7 +349,7 @@ def rewrite(text, name):
         raise ValueError(f"[[primitive_culled]] with {topology.removeprefix('air.')} topology has no zero-area form")
     corners = TOPOLOGY_CORNERS[topology]
     primitives = int(info[4].split()[1])
-    if not 1 <= primitives <= 256:
+    if not 1 <= primitives <= 512:
         raise ValueError("unexpected mesh primitive count")
     if info[2] not in meta:
         raise ValueError("unexpected mesh primitive metadata")

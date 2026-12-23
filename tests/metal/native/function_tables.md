@@ -194,7 +194,9 @@ its name.
   functions and more) move behind it, since a function offset is one from main
   (`ftab.render_layout`). Record FUNCTIONS (ISR2.md) carries the whole
   pointer table: the directory word takes the table's buffer, the table's
-  own word reads zero (index 0), every other context word that nothing reads
+  own word reads zero (index 0), the viewport depth ranges (source 35) take
+  code 244 where the fragment reads them (one that stores to a buffer tests
+  its depth itself, with `depthf` and `movmsk`), every other context word that nothing reads
   is zero; the constant program inputs from half 64 on (`live_high`); the
   callee offsets and the type 3/4 patches with Apple's addends.
 * **Several tables**: the record has no word that holds an index, and one

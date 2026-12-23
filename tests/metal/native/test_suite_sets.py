@@ -3,6 +3,7 @@ from concurrent.futures import ProcessPoolExecutor
 import contextlib
 import io
 from pathlib import Path
+import re
 import socket
 import subprocess
 import sys
@@ -17,8 +18,11 @@ import case  # noqa: E402
 
 LINE = "native AGX dispatch refused: "
 # What a refusal's line starts with.
-LINES = (LINE, "dispatchThreadsPerTile: ", "unsupported mesh ", "mesh outputs that are not imported: ",
-         "a draw under vertex amplification ", "a stage-in region set on the CPU, ")
+LINES = (LINE, "dispatchThreadsPerTile: ", "unsupported vertex writable pointer (", "unsupported mesh ", "mesh outputs that are not imported: ",
+         "a draw with Viewport ", "a draw under vertex amplification ", "an explicit imageblock of ", "draw: ",
+         "a stage-in region set on the CPU, ",
+         "unsupported fragment writable pointer (", "unsupported fragment cube texture write ", "a draw replayed for each view ", "object function that stores to memory",
+         "the pass keeps its colours in memory, not in the tile", "a tile function without a threadgroup barrier or threadgroup memory ")
 
 
 def built(at):
@@ -51,20 +55,43 @@ class SetTests(unittest.TestCase):
         self.assertEqual([name for name, checks, _ in rows if not checks], [])
         self.assertTrue(all(line.startswith(LINES) and not line.endswith(": ") for _, _, line in rows if line))
         refused = [name for name, _, line in rows if line]
-        self.assertEqual(refused, ["tile_refused_depth_barrier", "tile_refused_depth_draw", "tile_refused_stencil_barrier",
-                                   "tile_refused_stencil_draw", "rt_box_nonopaque", "mesh_refused_primitives", "mesh_refused_point",
-                                   "mesh_refused_point_size", "mesh_refused_clip_distance", "mesh_refused_viewport", "mesh_refused_layer",
-                                   "icb_refused_region",
+        self.assertEqual(refused, ["tile_refused_layers_struct", "tile_refused_layers_draw",
+                                   "tile_refused_depth_barrier", "tile_refused_depth_draw", "tile_refused_stencil_barrier",
+                                   "tile_refused_stencil_draw", "rt_box_nonopaque", "mesh_refused_point",
+                                   "mesh_refused_layers", "mesh_refused_layer_clip",
+                                   "mesh_refused_viewport_range", "viewport_refused_range",
                                    "amplify_refused_vertex_count", "amplify_refused_fragment_count", "amplify_refused_patch_id",
                                    "amplify_refused_mesh_id", "amplify_refused_mesh_count",
-                                   "amplify_refused_mesh_fragment_id", "amplify_refused_mesh_fragment_count"])
+                                   "amplify_refused_mesh_fragment_id", "amplify_refused_mesh_fragment_count",
+                                   "stores_texture_argument", "vertex_writes_discard", "vertex_writes_object_refused",
+                                   *(f"replay_refused_{name}" for name in ("vertex", "argument", "patch", "mesh", "object",
+                                                                           "zones_vertex", "zones_mesh")),
+                                   "image_writes_cube", "image_writes_cube_array",
+                                   *(f"tile_samples_{name}_{n}x" for name in ("resolve", "each", "masks", "plain", "colors", "store",
+                                                                              "index", "edges") for n in (2, 4)),
+                                   "tile_samples_wait_resolve_refused_2x", "tile_samples_wait_resolve_refused_4x",
+                                   "tile_layers_samples_2x", "tile_layers_samples_4x"])
 
     def test_the_sets_are_what_their_files_pin(self):
         for name, rows in (("default", self.default), ("extended", self.extended)):
             with self.subTest(name):
                 pins = build.pinned(name)
                 self.assertEqual([case for case, _ in pins], sorted(case for _, _, case in rows))
-                self.assertLessEqual({note for _, note in pins}, {"", "unrun"} if name == "extended" else {""})
+                words = {word for _, note in pins for word in note.split()}
+                self.assertEqual({w for w in words if not re.fullmatch(r"unrun|(not|only)-g1[567][gps]", w)}, set())
+                self.assertTrue(name == "extended" or not words)
+
+    def test_the_cases_of_one_chip(self):
+        # An M5 must refuse what the other chips draw (mesh.check_runs_once).
+        # And only an M5 keeps more than 8 bytes a sample in tile memory when a multisampled pass goes on (tile.md); the
+        # A18 Pro does not with two samples either.
+        resolve = "tile_samples_wait_resolve_"
+        for chip in ("g15s", "g16g", "g17p"):
+            self.assertEqual(build.others(chip), {"vertex_writes_object_refused", resolve + "4x",
+                                                  resolve + ("2x" if chip == "g17p" else "refused_2x")})
+        self.assertEqual(build.others("g17s"), {"vertex_writes_object", "replay_refused_object", resolve + "refused_2x",
+                                                resolve + "refused_4x"})
+        self.assertEqual(build.others(), build.others("g17s") | build.others("g16g") | build.others("g17p"))
         self.assertEqual(len(self.default), 633)   # what M5 rows are compared by
 
     def main(self, *args):
@@ -108,9 +135,12 @@ class RefusedRunner(unittest.TestCase):
 
     def test_only_a_refusal_by_name_passes(self):
         kernel, line = "echo 'mtlvk: direct AGX kernel k'\n", f"echo 'metal2vulkan: {LINE}why (a.b)'\n"
+        tile = "echo 'mtlvk: NATIVE REFUSAL: native AGX required, TILE_RPS_NEW 0x1 tile t failed: isim_import_render failed: "
         for what, script, want in (
                 ("refused by name", kernel + line + "exit 1", 0),
                 ("a tile function drawn", "echo 'mtlvk: direct AGX t/t (tile)'\n" + line + "exit 1", 0),
+                ("a tile pipeline not imported", tile + "not imported: " + LINE + "why (a.b)'\nexit 1", 0),
+                ("a tile pipeline the compiler refused", tile + "the compiler refused it: " + LINE + "why (a.b)'\nexit 1", 1),
                 ("a render pipeline alone", "echo 'mtlvk: direct AGX v/f'\n" + line + "exit 1", 1),
                 ("another reason", kernel + f"echo '{LINE}why (axb)'\nexit 1", 1),
                 ("an answer", kernel + "echo 'mtlvk selftest: PASS'\nexit 0", 1),

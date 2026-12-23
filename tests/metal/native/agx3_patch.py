@@ -10,6 +10,7 @@ instruction's size, so no branch moves.
 """
 from pathlib import Path
 
+from extract import isa_of
 from relocate import isa, instructions
 
 NOP = b"\x06\x00"
@@ -25,7 +26,7 @@ SR_SOURCE = 7
 
 
 def _arch(chip):
-    return "agx3c" if chip == "g17s" else "agx3b"
+    return isa_of(chip)
 
 
 def _form(decoder, name, ep):

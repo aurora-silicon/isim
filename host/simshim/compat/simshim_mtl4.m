@@ -47,6 +47,7 @@
 #include "vkmtl_sparse_shim.h"
 
 #include "simshim_mtl4_archive.h"
+#include "simshim_reflect.h"
 
 #pragma clang diagnostic ignored "-Wprotocol"
 #pragma clang diagnostic ignored "-Wunguarded-availability"
@@ -90,6 +91,23 @@ static NSError* m4_error(NSInteger code, NSString* what)
 	NSString* domain = @"MTL4CommandQueueErrorDomain";
 	id info = [CLS(NSDictionary) dictionaryWithObject:what forKey:@"NSLocalizedDescription"];
 	return [CLS(NSError) errorWithDomain:domain code:code userInfo:info];
+}
+
+// The error of a commit's feedback, from that of the MTLCommandBuffer that ran it: Metal 4 has a domain and codes of its
+// own (MTL4CommandQueueError)
+static NSError* m4_commit_error(NSError* e)
+{
+	if (!e) return nil;
+	NSInteger code = 6;  // Internal
+	switch ([e code]) {
+	case MTLCommandBufferErrorTimeout: code = 1; break;
+	case MTLCommandBufferErrorNotPermitted: code = 2; break;
+	case MTLCommandBufferErrorOutOfMemory: code = 3; break;
+	case MTLCommandBufferErrorAccessRevoked: code = 5; break;
+	}
+	NSMutableDictionary* info = [CLS(NSMutableDictionary) dictionaryWithDictionary:[e userInfo]];
+	[info setObject:e forKey:@"NSUnderlyingError"];
+	return [CLS(NSError) errorWithDomain:@"MTL4CommandQueueErrorDomain" code:code userInfo:info];
 }
 
 // A refusal of a call that returns an object: nil, the error, and a line on stderr
@@ -658,13 +676,26 @@ static id<MTLComputeCommandEncoder> rp_dispatch(X86SimMTL4Replay* r, X86SimMTL4T
 	return e;
 }
 
-// A Metal 3 render or mesh render pipeline descriptor (k_rp_desc) built
-static id<MTLRenderPipelineState> rp_build(id<MTLDevice> dev, id d, NSError** e)
+// The options of a Metal 3 pipeline that make the reflection an MTL4 pipeline descriptor asks for
+static MTLPipelineOption m4_reflection(MTL4PipelineDescriptor* d)
+{
+	return (MTLPipelineOption)([[d options] shaderReflection] & SHIM_REFLECTION_OPTIONS);
+}
+
+// A Metal 3 render or mesh render pipeline descriptor (k_rp_desc) built; its state keeps the reflection `o` asks for
+static id<MTLRenderPipelineState> rp_build(id<MTLDevice> dev, id d, MTLPipelineOption o, NSError** e)
 {
 	Class mesh = CLS(MTLMeshRenderPipelineDescriptor);
+	MTLRenderPipelineReflection* __autoreleasing refl = nil;
+	id<MTLRenderPipelineState> p;
 	if (mesh && [d isKindOfClass:mesh])
-		return [dev newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
-	return [dev newRenderPipelineStateWithDescriptor:d error:e];
+		p = [dev newRenderPipelineStateWithMeshDescriptor:d options:o reflection:o ? &refl : nil error:e];
+	else if (o)
+		p = [dev newRenderPipelineStateWithDescriptor:d options:o reflection:&refl error:e];
+	else
+		p = [dev newRenderPipelineStateWithDescriptor:d error:e];
+	shim_state_keep_reflection(p, refl);
+	return p;
 }
 
 // A Metal 4 render (or mesh render) pipeline built for the pass's depth / stencil formats. Tile pipelines have no
@@ -695,7 +726,7 @@ static id<MTLRenderPipelineState> rp_variant(X86SimMTL4Replay* r, id<MTLRenderPi
 			[c setDepthAttachmentPixelFormat:df];
 			[c setStencilAttachmentPixelFormat:sf];
 			NSError* e = nil;
-			q = rp_build(r->dev, c, &e);
+			q = rp_build(r->dev, c, MTLPipelineOptionNone, &e);
 			if (!q) {
 				rp_fail(r, m4_str("the render pipeline for depth format %lu / stencil format %lu did not build: %s",
 				                  (unsigned long)df, (unsigned long)sf, [[e description] UTF8String] ?: "no error"));
@@ -1106,10 +1137,16 @@ destinationBytesPerImage:(NSUInteger)bpi options:(MTLBlitOption)opt
 // ---------------------------------------------------------------------------------------------------------------
 // The render encoder
 
+// A type `d` answers where the Metal 3 class has no such property (simshim_tile.m)
+void shim_pass_visibility(MTLRenderPassDescriptor* d, NSUInteger type);
+
 static MTLRenderPassDescriptor* m3_pass(MTL4RenderPassDescriptor* d)
 {
-	if ([(id)d respondsToSelector:@selector(x86sim_metal3Descriptor)])
-		return [((id(*)(id, SEL))objc_msgSend)(d, @selector(x86sim_metal3Descriptor)) copy];
+	if ([(id)d respondsToSelector:@selector(x86sim_metal3Descriptor)]) {
+		MTLRenderPassDescriptor* p = [((id(*)(id, SEL))objc_msgSend)(d, @selector(x86sim_metal3Descriptor)) copy];
+		shim_pass_visibility(p, (NSUInteger)[d visibilityResultType]);
+		return p;
+	}
 	MTLRenderPassDescriptor* p = [CLS(MTLRenderPassDescriptor) renderPassDescriptor];
 	for (NSUInteger i = 0; i < 8; i++) {
 		MTLRenderPassColorAttachmentDescriptor* a = [d colorAttachments][i];
@@ -1140,6 +1177,9 @@ static MTLRenderPassDescriptor* m3_pass(MTL4RenderPassDescriptor* d)
 
 // The tile size of a pass, as a Metal 3 encoder answers it (simshim_tile.m)
 void shim_tile_size(MTLRenderPassDescriptor* d, NSUInteger* width, NSUInteger* height);
+
+// The Metal 3 encoder of a resumed pass is one pass with the encoder before it (simshim_carry.m)
+void shim_pass_resumes(id enc);
 
 static MTLStoreAction keep_store(MTLStoreAction a)
 {
@@ -1190,6 +1230,7 @@ static MTLStoreAction keep_store(MTLStoreAction a)
 		r->rdrew = NO;
 		for (int s = 0; s < ST_COUNT; s++) r->rapplied[s] = nil;
 		if (!r->enc) rp_fail(r, @"the Metal 3 command buffer made no render encoder for the pass");
+		else if (o & MTL4RenderEncoderOptionResuming) shim_pass_resumes(r->enc);
 	}];
 	return self;
 }
@@ -2254,7 +2295,7 @@ static void hook_present_of(id drawable);
 	if ([handlers count]) {
 		[cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
 			X86SimMTL4Feedback* f = [X86SimMTL4Feedback new];
-			f->_error = [c error];
+			f->_error = m4_commit_error([c error]);
 			f->_start = [c GPUStartTime];
 			f->_end = [c GPUEndTime];
 			for (id h in handlers) dispatch_async(fq, ^{ ((MTL4CommitFeedbackHandler)h)(f); });
@@ -2694,7 +2735,11 @@ static id<MTLComputePipelineState> m4_compute_pipeline(id<MTLDevice> dev, MTL4Co
 	if (lf) [c setLinkedFunctions:lf];
 	if (depth) [c setMaxCallStackDepth:depth];
 	if ([pre count]) [c setPreloadedLibraries:pre];
-	return [dev newComputePipelineStateWithDescriptor:c options:MTLPipelineOptionNone reflection:nil error:error];
+	MTLPipelineOption o = m4_reflection(d);
+	MTLComputePipelineReflection* __autoreleasing refl = nil;
+	id<MTLComputePipelineState> p = [dev newComputePipelineStateWithDescriptor:c options:o reflection:o ? &refl : nil error:error];
+	shim_state_keep_reflection(p, refl);
+	return p;
 }
 
 // MTL4RenderPipelineColorAttachmentDescriptorArray -> a Metal 3 render or mesh pipeline's colour attachments
@@ -2800,7 +2845,7 @@ static id<MTLRenderPipelineState> m4_mesh_pipeline(id<MTLDevice> dev, MTL4MeshRe
 	            !m4_no_dynamic([dyn meshLinkingDescriptor], "mesh", error) ||
 	            !m4_no_dynamic([dyn fragmentLinkingDescriptor], "fragment", error)))
 		return nil;
-	id<MTLRenderPipelineState> p = rp_build(dev, c, error);
+	id<MTLRenderPipelineState> p = rp_build(dev, c, m4_reflection(d), error);
 	if (p) objc_setAssociatedObject(p, k_rp_desc, c, OBJC_ASSOCIATION_RETAIN);
 	return p;
 }
@@ -2839,7 +2884,11 @@ static id<MTLRenderPipelineState> m4_tile_pipeline(id<MTLDevice> dev, MTL4TileRe
 		if (depth) [c setMaxCallStackDepth:depth];
 		if ([pre count]) [c setPreloadedLibraries:pre];
 	}
-	return [dev newRenderPipelineStateWithTileDescriptor:c options:MTLPipelineOptionNone reflection:nil error:error];
+	MTLPipelineOption o = m4_reflection(d);
+	MTLRenderPipelineReflection* __autoreleasing refl = nil;
+	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithTileDescriptor:c options:o reflection:o ? &refl : nil error:error];
+	shim_state_keep_reflection(p, refl);
+	return p;
 }
 
 static id<MTLRenderPipelineState> m4_render_pipeline(id<MTLDevice> dev, MTL4PipelineDescriptor* pd,
@@ -2889,7 +2938,7 @@ static id<MTLRenderPipelineState> m4_render_pipeline(id<MTLDevice> dev, MTL4Pipe
 	}
 	if (vlf) [c setVertexLinkedFunctions:vlf];
 	if (flf) [c setFragmentLinkedFunctions:flf];
-	id<MTLRenderPipelineState> p = [dev newRenderPipelineStateWithDescriptor:c error:error];
+	id<MTLRenderPipelineState> p = rp_build(dev, c, m4_reflection(d), error);
 	if (p) objc_setAssociatedObject(p, k_rp_desc, c, OBJC_ASSOCIATION_RETAIN);
 	return p;
 }
@@ -3320,7 +3369,8 @@ static uint32_t m4_gpu_subtype(id dev)
 	static const struct {
 		const char* name;
 		uint32_t sub;
-	} gpus[] = {{"applegpu_g15s", 419}, {"applegpu_g16g", 403}, {"applegpu_g17p", 323}, {"applegpu_g17s", 355}};
+	} gpus[] = {{"applegpu_g15g", 275}, {"applegpu_g15s", 419}, {"applegpu_g16g", 403},
+	            {"applegpu_g17p", 323}, {"applegpu_g17g", 339}, {"applegpu_g17s", 355}};
 	if (![dev respondsToSelector:@selector(architecture)]) return 0;
 	const char* n = [[[dev architecture] name] UTF8String];
 	for (size_t i = 0; n && i < sizeof gpus / sizeof *gpus; i++)

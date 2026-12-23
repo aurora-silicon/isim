@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# build.sh OUT_DIR: OUT_DIR/touchlat.app for the arm64 iOS simulator, on Linux (clang, ld64.lld, rcodesign).
+# build.sh OUT_DIR: OUT_DIR/touchlat.app and OUT_DIR/throws.dylib (throws.m) for the arm64 iOS simulator, on Linux (clang,
+# ld64.lld, rcodesign).
 # The UIKit headers come from XCODE_DEVELOPER, Xcode.app/Contents/Developer (default: xtool's darwin.xtoolsdk, as
 # tests/apps/x86etc2/build.sh finds it).
 set -euo pipefail
@@ -14,12 +15,15 @@ SDK=$dev/Platforms/iPhoneSimulator.platform/Developer/SDKs/iPhoneSimulator.sdk
 app=$1/touchlat.app
 rm -rf "$app"
 mkdir -p "$app"
-object=$(mktemp)
-trap 'rm -f "$object"' EXIT
-clang --target=arm64-apple-ios17.0-simulator -Xclang -target-feature -Xclang -pauth -isysroot "$SDK" -O1 -Wall -Wextra -fobjc-arc \
-	-c "$here/main.m" -o "$object"
-ld64.lld -arch arm64 -platform_version ios-simulator 17.0 27.3 -syslibroot "$SDK" -o "$app/touchlat" "$object" -lSystem -lobjc \
-	-framework Foundation -framework UIKit -framework QuartzCore -framework Metal -framework CoreGraphics
+objects=$(mktemp -d)
+trap 'rm -rf "$objects"' EXIT
+for source in main stress killed locks throws; do
+	clang --target=arm64-apple-ios17.0-simulator -Xclang -target-feature -Xclang -pauth -isysroot "$SDK" -O1 -Wall -Wextra -fobjc-arc \
+		-c "$here/$source.m" -o "$objects/$source.o"
+done
+link() { ld64.lld -arch arm64 -platform_version ios-simulator 17.0 27.3 -syslibroot "$SDK" "$@" -lSystem -lobjc -framework Foundation -framework Metal; }
+link -o "$app/touchlat" "$objects/main.o" "$objects/stress.o" "$objects/killed.o" "$objects/locks.o" -framework IOSurface -framework UIKit -framework QuartzCore -framework CoreGraphics
+link -dylib -install_name @rpath/throws.dylib -o "$1/throws.dylib" "$objects/throws.o"
 cat > "$app/Info.plist" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -38,4 +42,6 @@ cat > "$app/Info.plist" <<PL
 <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
 </dict></plist>
 PL
-PATH=$PATH:$HOME/.cargo/bin rcodesign sign "$app"
+export PATH=$PATH:$HOME/.cargo/bin
+rcodesign sign "$1/throws.dylib"
+rcodesign sign "$app"

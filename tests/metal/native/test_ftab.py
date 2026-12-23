@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import batch
 import compute
+import dynamic
 import ftab
 import relocate
 from agx3walk import Unavailable
@@ -177,6 +178,21 @@ class RenderContextTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing"):
             self.bind(entries=[e for e in self.ENTRIES if e[1] != 57])
 
+
+    def test_the_depth_ranges(self):
+        # A fragment that stores to a buffer does its own depth test, against the ranges of context slot 35.
+        from recipes import uses_info_heap
+        entries = self.ENTRIES + [(5, 35, 12)]
+        base = set(range(28, 32)) | set(range(76, 84))
+        bindings = self.bind(entries=entries, reads=base | {12, 13, 14, 15})
+        self.assertEqual((bindings[3], bindings[7], bindings[19]), (dynamic.DEPTH_RANGE, 1, 0))
+        self.assertFalse(uses_info_heap([], dict(bindings=bindings)))
+        # Unread, the word stays empty: no driver has to know the code then.
+        self.assertEqual(self.bind(entries=entries)[3], ftab.ZERO)
+        with self.assertRaisesRegex(ValueError, "unexpected use of the viewport depth ranges"):
+            self.bind(entries=entries, reads=base | {12}, indexed={80, 12})
+        with self.assertRaisesRegex(ValueError, "without a visible function table"):
+            self.bind(entries=entries, reads=base | {12}, tables=())
 
     def test_several_tables_name_their_own_buffers(self):
         bindings, words = self.both(tables=(0, 1), indexed={76, 80})

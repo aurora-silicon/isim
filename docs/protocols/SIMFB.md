@@ -19,19 +19,94 @@ anyway).
 - **Apple TV.** Its screen is the device type's `tvOut` display; simfb reports it as an external display (SFB type 1)
   with an sRGB mode, as Apple's tvOS simulator does (`SIMFB_DISPLAY_TYPE` overrides).
 - **Backpressure.** `SFBSwapchainSwapBegin` returns only once fewer than `SIMFB_MAX_INFLIGHT` of the
-  display's presents still wait for the GPU, waiting at most `SIMFB_BEGIN_WAIT_MS` (default 100; 0 in either turns
+  display's presents still wait for the GPU, waiting at most `SIMFB_BEGIN_WAIT_MS` (default 1000; 0 in either turns
   the wait off). Apple's render server cannot start a frame before a swapchain surface is free; without this the
-  render server queued more frames than a slow GPU could draw. The default is 1. It rises to 2 for a display
+  render server queued more frames than a slow GPU could draw. With 100 ms, the default before, that still happened to a
+  GPU that needs longer for a frame: newer presents replaced each one before its work was done, and the screen stood still.
+  In `present_test.c`, 5 s of frames that take 160 ms each: none shown and 2.3 s of work piled up; now 32 of 34 are
+  shown, the other two are the work in flight. The default limit is 1. It rises to 2 for a display
   while the release gate is enabled and every connected dma-buf viewer promises releases. A display with no
   dma-buf viewers stays at 1. An explicit limit always wins.
 - **Pacing.** A present whose GPU work is done is published at the next refresh slot after the previous publish
   (`SIMFB_HZ`, default 60; 0 publishes at once); a newer ready present replaces one still waiting (counted as
   superseded). This applies to the ring and to dma-buf viewers alike, so a display never gets more frames a second
   than its refresh rate, even when the render server renders more (it also renders transactions between its refresh
-  ticks). The slot grid follows the frames' phase: a present early by under a quarter period moves the grid by up to
-  an eighth of a period, so a steady stream at the refresh rate is published as it comes. Those moves come out of a
-  budget of a quarter period, refilled at a sixteenth of a period a second (whole again after a pause), so a stream a
-  little faster than the display is held to its slots too rather than published at its own rate.
+  ticks). The slot grid settles just behind the latest frames. A frame that comes after its slot is published at once
+  and moves the grid later, by a quarter of a period at most. When no frame has needed that room for 1 s, the grid goes
+  back in one step, to where the tightest of them has 3/16 of a period to spare. No frame waits for longer than a
+  refresh. The first frame after a pause (100 ms without one) is published at once and doesn't move the grid. The
+  phone's refresh tick doesn't follow what simfb publishes (measured on an M5: 120.003 a second while the grid moved),
+  so nothing else has to move. A stream faster than the display by a frame a second or more is held to the slots. An app
+  at 30 frames a second on 60 Hz waits for the grid as well, 4 ms on average, and is shown evenly for it: 1.4 % of its
+  frames stay too short or too long, instead of 6 % when each leaves at once. The rule is `host/simfb/simfb_pace.h`,
+  tested by `host/simfb/tests/pace_test.c`.
+
+  How much room to keep is a matter of missed refreshes against delay. The table is a simulation: the submits of five
+  recorded drags (two on an M5 Pro, three on an M3 Pro; one of them at 60 Hz) go through the rule to a display at each
+  of 128 places in the refresh. Presents that v14 had replaced are missing in the recordings and were put in where they
+  leave a gap. The GPU takes 0.5 to 1 ms and the viewer commits 20 to 70 us after it gets a frame. The columns are
+  missed refreshes a minute, added up over the five, and the time from submit to screen, its mean and 99th percentile:
+
+  | Rule | missed | mean ms | 99 % |
+  |---|---|---|---|
+  | v14's | 380.5 | 18.9 | 24.9 |
+  | room kept for 2 s, back by 1 ms a second at most | 26.6 | 19.9 | 24.4 |
+  | 0.5 s, 3/16 of a period | 35.1 | 18.9 | 22.8 |
+  | 1 s, 1/8 | 34.4 | 19.1 | 23.6 |
+  | **1 s, 3/16** | **30.8** | **19.4** | **23.9** |
+  | 1 s, 1/4 | 30.3 | 19.5 | 23.8 |
+  | 2 s, 3/16 | 26.9 | 19.8 | 24.1 |
+  | 4 s, 3/16 | 26.7 | 20.0 | 23.9 |
+
+  None of the rules tried gets below 25 there. A longer memory comes close to that, but lets every frame wait long after
+  the slow ones are over: at 60 Hz, after a second of slow frames, the second row's rule lets all wait 8 ms for 2 s
+  more, and gets back to its usual 3 ms after some 8 s. The marked one is back at its usual 4 ms after 1 s. In all 19
+  recordings, which older versions with less even frames are part of, v14's rule misses 2924, the second row's 943 and
+  the marked one 952, at 18.9, 21.2 and 20.8 ms. None of them has a pause of more than 80 ms, so what is said about
+  pauses rests on made-up streams.
+
+  On the M3 Pro some of the viewer's commits came up to 3.8 ms late in the drags used here. Most of the late ones in one
+  of them fell into the work of the tool that traced the run, and in the drag where the viewer had the minimum
+  utilisation that `isim view` gives it, 0.16 % came more than 0.5 ms late.
+
+- **The display's deadline.** A compositor shows in a refresh what a viewer committed some time before it. Slots that lie
+  right at that time lose frames: each slip shows one picture twice and the next not at all. From the viewer's SHOWNs
+  (below) simfb learns where the deadline lies (`host/simfb/simfb_glass.h`). Once it knows that to an eighth of a refresh,
+  the slots no longer count (`host/simfb/simfb_aim.h`): each frame is for one refresh, the one after the last frame's. It
+  leaves at once, or a quarter of a refresh after the deadline before its own if that is still to come, and has most of a
+  refresh left to get there. A frame that is too late goes to the next refresh, and so do all after it. When none has
+  needed that for 10 s they go back by one. So a phone whose frames come now just in time, now just too late, repeats one
+  picture, not one after the other. An app that draws fewer frames than the display shows gets the same time from ready to
+  shown for each. The slots of the grid count without a viewer or its reports, until the deadline is known, and where the
+  phone's rate doesn't divide the display's.
+
+  A display's refreshes are even, but the times a compositor tells of them needn't be. So simfb follows the even ones: each
+  time told moves them by a sixteenth of what it is off, at most by a 128th of a refresh, and eight in a row that are off by
+  as much move them all the way. Times that are off by more than a fifth of a refresh as a rule say nothing (any times would
+  be off by a quarter): then the slots count again.
+
+  The figures are a simulation: ten recorded drags at 120 Hz (seven on an M3 Pro, three on an M5 Pro), with the times each
+  frame was submitted and ready and those of late timers and viewers, against a display in each of 64 places of the refresh.
+  Refreshes without a new picture, a minute:
+
+  | Rule | mean | worst place | submit to screen, mean ms | 99 % |
+  |---|---|---|---|---|
+  | v14's slots | 17.6 | 721 | 18.4 | 22.1 |
+  | the grid, slots kept 0.75 ms clear of the deadline | 3.4 | 30 | 16.5 | 20.1 |
+  | **a refresh for each frame** | **1.4** | **7** | **18.3** | **20.2** |
+
+  The two recordings with the most left, 4 a minute, are those in which the phone submitted nothing for 12 refreshes a
+  minute. With 5 or 20 s in place of 10 the mean is 1.8 or 1.3 at 18.1 or 18.5 ms. In the best quarter
+  of the places for v14's slots, where they lie far from the deadline, the two are close: this rule misses between 0.6 a
+  minute fewer and 1.4 more, depending on the recording.
+
+  The recordings are from a virtual display, which tells even times. With made-up errors in what it tells, the mean and the
+  worst place are 1.5 and 30 with times up to 1.5 ms off either way, 1.3 and 7 with one in ten up to 4 ms late, and 6.1 and 253 without
+  any reports. Taken as they are told, the first two would give 139 and 611 and 40 and 219.
+- **Frame log.** `SIMFB_FRAME_LOG` names a file in the phone that gets a line for every present once its fate is known:
+  `published` or `replaced` (by a newer one), display, number, then when it was submitted, ready (its GPU work done), due
+  and sent, in ns on the phone's `mach_absolute_time` clock (0: never), and the sequence of the FRAME it became (0: none).
+  For measurements only: what a viewer records lacks the presents that were replaced.
 
 ## Zero-copy dma-buf scanout
 
@@ -43,6 +118,13 @@ A viewer can send HELLO (3) on connect with bit 0 of `f0` set. It then owes a RE
 `sid` and sequence when Wayland releases the buffer, the viewer destroys it or it skips the frame.
 This includes the cached frame sent on connect. A release older than the latest FRAME for that surface
 on that connection has no effect. Disconnecting clears the viewer's holds.
+
+A viewer whose compositor tells it when a frame was shown (`wp_presentation`) passes that on with SHOWN (5): the
+FRAME's `sid` and sequence, then the time from the FRAME (its `f1`) to the refresh that showed it (u64 at 16) and to the
+viewer's commit (u32 at 24), and the display's refresh period (u32 at 28), all in ns. They are durations, so no clock has
+to be shared. simfb counts them from the frame's slot, so a timer that runs late is part of both. The reports of one
+viewer count, the first that sends one, until it disconnects or sends none for 2 s. A single FRAME that is left out between
+two SHOWNs counts as replaced by the second before the display took it. An older simfb ignores them.
 
 Before submitting GPU writes, simfb waits for all such readers of the command buffer's render targets.
 `SIMFB_RELEASE_WAIT_MS` limits the whole commit's wait to 25 ms by default. A timeout lets that commit
@@ -94,8 +176,18 @@ slot records' seq is set to 0 first, so a reader still on one of them sees it re
 A still screen costs one frame of shared memory per display.
 
 **Watchdog copies.** A present whose GPU work has not completed after 1 s is copied anyway (statistics: watchdog);
-once that work completes, simfb copies the same present again if it is still the display's newest, so the ring does
-not keep a frame read before or while the GPU wrote it.
+once that work completes, simfb copies the same present again if it is still the display's newest, and sends it to the
+viewers again, so neither keeps a frame read before or while the GPU wrote it. The work is given up with that: no later
+present waits for it. Otherwise one command buffer that never completes would hold them all, and while the app goes on
+drawing, newer ones replace each of them long before its own second is over: the screen stood still. The second copy
+waits for what was committed since the display's previous present; if that is nothing (the same surface presented
+again), for what that one waits for. Work that was given up is left out only when there is newer work to wait for.
+Two limits remain. If every frame needs so much GPU work that a present waits for more than 1 s, viewers get unfinished
+frames only: each is copied after its second, and by the time its work completes a newer one has been submitted. That
+begins at 0.5 s of work a frame while two presents may wait (every viewer promises releases, as isim-view does), else at
+1 s. There is one count of command buffers for all displays: work that is stuck on one of them holds up the others, too,
+for that one second.
+`tests/metal/native/test_simfb_present.py` runs `simfb.c` itself with such command buffers, on any Linux host with clang.
 
 **Frame age and fresh frames.** A slot's seq and `time_ns` say which frame a reader got and when it was published:
 `x86sim screenshot --json` prints them (`seq`, `time_ns`, `age_ms`), the MCP `screenshot` puts them in its caption,

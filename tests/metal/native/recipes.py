@@ -13,7 +13,7 @@ import json
 from pathlib import Path
 import struct
 
-from batch import channels, compiler_pipeline, descriptor, dylib_script, render_script, shared_name
+from batch import channels, compiler_pipeline, descriptor, dylib_script, render_script, shared_name, whole_libraries
 from bindings import IMAGE_HEAP_INDEX, NULL_TEXTURE, PATCH_INDEX_BUFFER, SAMPLER_HEAP_INDEX, Table
 from dynamic import BLEND_CONSTANT
 from extract import CHIPS, check_preamble
@@ -74,14 +74,24 @@ def uses_info_heap(pointers, linked):
     # The linked fragment ABI has a fixed context including unused slots 47
     # and 51. ftab.render_context rejects reads of either, then emits ZERO
     # for both. Only inspect the pointer table that the driver will bind.
-    from dynamic import INFO_HEAP
+    from dynamic import DEPTH_RANGE, INFO_HEAP
     if linked:
-        if any(b != 255 and not 0 <= b < 31 for b in linked["bindings"]):
+        if any(b not in (DEPTH_RANGE, 255) and not 0 <= b < 31 for b in linked["bindings"]):
             raise ValueError("invalid linked fragment binding")
         return False
     # A dynamic library call's fixed context names slots 47 and 51 as well. stage()
     # writes zero for those words, so they are not reads of the heap either.
     return any(e.get("slot") == INFO_HEAP and "call" not in e for e in pointers)
+
+
+def check_writable(name, entry, writes):
+    """Refuse, by name, a writable pointer (flag 1) that stage NAME may not have. Every stage may store to a device
+    buffer (fragment_writes, vertex_writes); a fragment may write its textures (WRITES) too, through its image table.
+    Heap-mode image writes (slot 48) stay refused."""
+    from images import IMAGE_SLOT
+    flags, slot = entry["flags"], entry.get("slot")
+    if flags and not (flags == 1 and (entry.get("slot", 31) < 31 or name == "fragment" and slot == IMAGE_SLOT and writes)):
+        raise ValueError(f"unsupported {name} writable pointer (slot {slot} flags {flags:#x})")
 
 
 def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipeline, tiles=False):
@@ -188,17 +198,13 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
             raise ValueError("unexpected linked pointer table")
         if writes:
             raise ValueError("unsupported fragment texture writes with linked functions")
-        words = [ZERO if x == ZERO else binding(x) for x in linked["bindings"]]
+        from dynamic import DEPTH_RANGE
+        words = [x if x in (ZERO, DEPTH_RANGE) else binding(x) for x in linked["bindings"]]
         record = True  # encoded below, with the inputs from half 64 on
         pointers, base = [], 0
     for e in pointers:
         delta = e["start_halfs"] - base
-        # Flag 1: a writable pointer. A fragment may store to a device buffer
-        # (fragment_writes) and write textures through its image table; vertex
-        # stores and heap-mode image writes (slot 48) stay refused.
-        if e["flags"] and not (e["flags"] == 1 and name == "fragment"
-                               and (e.get("slot", 31) < 31 or (e.get("slot") == IMAGE_SLOT and writes))):
-            raise ValueError(f"unsupported {name} writable pointer (slot {e.get('slot')} flags {e['flags']:#x})")
+        check_writable(name, e, writes)
         if delta % 4 or delta // 4 >= MAX_POINTERS or delta // 4 < len(addresses):
             raise ValueError(f"unexpected graphics pointer (slot {e.get('slot')} at +{delta} halfs)")
         addresses.extend([255] * (delta // 4 - len(addresses)))
@@ -248,9 +254,11 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
                 else:
                     raise ValueError("image heap index for an unbound texture")
             op.update(binding=254, literal=sequence(codes))
-        elif r.get("mesh_grid") and name == "mesh" and r["size_halfs"] == 4:
+        elif r.get("mesh_grid") and name in ("mesh", "object") and r["size_halfs"] == 4:
             from dynamic import LOAD_MESH_GRID
             op.update(binding=LOAD_MESH_GRID)
+            if r.get("offset_bytes"):
+                op.update(offset=r["offset_bytes"])
         elif "heap_index" in r:
             # Heap mode: one byte per 32-bit word, the dense position of a
             # bound texture, 0x40 plus that of a bound sampler, or 255 for a
@@ -302,6 +310,15 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
         loads.append(initializer(op))
     if textures >> 32 or samplers >> 16:
         raise ValueError("unsupported graphics resources")
+    if mesa is not None:
+        from relocate import device_stores
+        info["stores"] = device_stores(chip, name, image, mesa)
+        if name in ("mesh", "object") and info["stores"]:
+            # The code may not show that a store is the compiler's own, of a primitive's record or the payload. What it
+            # compiled does.
+            from air_stores import stores
+            from tile_air import disassemble
+            info["stores"] = stores(disassemble(info["air"].with_name(f"{name}.stores"), info["air"].read_bytes()))
     if writes:
         if name != "fragment":
             raise ValueError(f"unsupported {name} texture writes")
@@ -309,7 +326,7 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
         if len(tables) != 1:
             raise ValueError("fragment texture writes without the image table (slot 50)")
         from images import scan
-        scan(chip, body, tables[0], textures, writes, mesa)
+        image_types = scan(chip, body, tables[0], textures, writes, mesa)
     ld = Table(prefix.with_suffix(".GPU_LD_MD").read_bytes()).table(0)
     constants = [f"UINT64_C({struct.unpack_from('<Q', ld.data, pos)[0]:#x})" for pos in ld.vector(4, 8)]
     live = b["constant_live_in_halfs"]
@@ -335,7 +352,7 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
     if record:
         spec.update(record_pointers=(linked["base"], len(linked["bindings"])), functions=record)
     if writes:
-        spec["images"] = writes  # record IMAGES
+        spec["images"], spec["image_types"] = writes, image_types  # record IMAGES
     if any(i >= 64 for i in live):
         # Record PREAMBLE: inputs past u63 (a dynamic library call record's pointer).
         spec["live_high"] = [sum(1 << i % 64 for i in live if i // 64 == w) for w in range(1, 8)]
@@ -348,20 +365,33 @@ def stage(directory, chip, name, info, first, resource_first, remap, mesa, pipel
 DEPTH_ANY, DEPTH_UNCHANGED = 0, 3
 
 
+def unnamed_stores(info):
+    """Whether a stage stores to memory only where its code shows it
+    (relocate.device_stores), as through a pointer in an argument buffer: no
+    buffer or texture that Apple's metadata names is written."""
+    return bool(info.get("stores")) and not any(e["flags"] for e in info["bindings"]["pointers"])
+
+
 def fragment_writes(info, metadata, writes_depth, tiled=False):
-    """PIXEL flags for Apple's fragment stores to device buffers and texture
-    writes (writable pointers), from the depth mode its metadata (GPU_LD_MD)
-    picks. Mode ANY tests late: WRITES_MEMORY, the driver's own mode for a
-    storing fragment. Mode UNCHANGED keeps the tests before the stores
+    """PIXEL flags for Apple's fragment stores to device buffers (writable
+    pointers, or stores the code alone shows: relocate.device_stores) and
+    texture writes (writable pointers), from the depth mode its metadata
+    (GPU_LD_MD) picks. Mode ANY tests late: WRITES_MEMORY, the driver's own
+    mode for a storing fragment. Mode UNCHANGED keeps the tests before the stores
     ([[early_fragment_tests]], or Apple's occlusion-query fragments):
     WRITES_MEMORY | EARLY_TESTS. The
     driver programs no conservative mode for a storing fragment, nor
     UNCHANGED for one that writes depth. Either flag set is good for a depth
     or stencil attachment. A tile program (`tiled`) has no fragment depth
     state (no root table 2; tile.md): its dispatch tests nothing, so a
-    storing one is WRITES_MEMORY."""
+    storing one is WRITES_MEMORY.
+
+    A store that no writable pointer shows refuses no fragment. One with a
+    conservative mode gets the flags that keep the tests the driver gives it
+    without any: late over a depth write, early otherwise."""
     from dynamic import EARLY_TESTS, WRITES_MEMORY
-    if not any(e["flags"] for e in info["bindings"]["pointers"]):
+    unnamed = unnamed_stores(info)
+    if not unnamed and not any(e["flags"] for e in info["bindings"]["pointers"]):
         return 0
     root = Table(metadata)
     if tiled:
@@ -369,18 +399,73 @@ def fragment_writes(info, metadata, writes_depth, tiled=False):
             raise ValueError("tile program with fragment depth state")
         return WRITES_MEMORY
     mode = root.table(2).scalar(4, 1)
-    if mode == DEPTH_ANY:
+    if mode == DEPTH_ANY or writes_depth and unnamed:
         return WRITES_MEMORY
-    if mode == DEPTH_UNCHANGED and not writes_depth:
+    if mode == DEPTH_UNCHANGED and not writes_depth or unnamed:
         return WRITES_MEMORY | EARLY_TESTS
     raise ValueError(f"unsupported fragment memory writes under depth mode {mode}")
 
 
-def zs_records(pipeline, layout, classes, release, flags=0):
+def owned_writes(writes, release, fs, accept):
+    """``writes`` of fragment_writes() as a driver with ``accept`` takes them.
+
+    One without OE takes no early tests with a fragment that owns every pixel
+    class, and WRITES_MEMORY alone would let hidden fragments store. So it
+    refuses the fragment, or draws one whose stores only the code shows without
+    a flag: nothing waits for those."""
+    from dynamic import EARLY_TESTS
+    if release or not writes & EARLY_TESTS or "OE" in accept[0]:
+        return writes
+    if unnamed_stores(fs):
+        return 0
+    raise ValueError("driver accepts no early tests before the stores of a fragment that owns every pixel class (OE)")
+
+
+def vertex_writes(row):
+    """PIXEL flags for the stores of a pipeline's vertex, mesh or object function to
+    device memory: writable pointers, or stores that only the code or the AIR
+    shows (stage).
+
+    A writable pointer of a mesh function says nothing: where the fragment
+    reads primitive data, Apple marks every device pointer of the function, one
+    it only reads too. What stage() found decides there. An object function that
+    runs as a kernel is no stage: mesh.object_kernel() says it."""
+    from dynamic import VERTEX_WRITES_MEMORY
+
+    def stores(name):
+        info = row["stages"][name]
+        marked = any(e["flags"] for e in info["bindings"]["pointers"])
+        return info.get("stores", marked) if name == "mesh" else info.get("stores") or marked
+
+    stored = row.get("kernel", {}).get("stores") or any(stores(s) for s in ("vertex", "mesh", "object") if s in row["stages"])
+    return VERTEX_WRITES_MEMORY if stored else 0
+
+
+def check_unrasterized_writes(row, pipeline):
+    """Refuse, by name, a pipeline without rasterization whose vertex function has a writable pointer, where the pass has
+    a depth or stencil attachment. The driver leaves rasterization on in the vertex program so that the function runs,
+    and on an M3 Pro (g15s) such a draw still wrote depth: what the pass drew behind it had holes (suite case
+    vertex_writes_discard). Without such an attachment there is nothing for it to change.
+
+    A store through a pointer in an argument buffer shows in no writable pointer. It is imported: the buffer gets its
+    words, and where the draw writes depth it can leave the same holes."""
+    if pipeline.get("rasterization_enabled", True) or not any(
+            pipeline.get(f"{kind}_attachment_pixel_format") for kind in ("depth", "stencil")):
+        return
+    for entry in row["stages"].get("vertex", {}).get("bindings", {}).get("pointers", ()):
+        if entry["flags"]:
+            raise ValueError(f"unsupported vertex writable pointer (slot {entry.get('slot')}) without rasterization, beside a depth "
+                             "or stencil attachment: the draw would still change it")
+
+
+def zs_records(pipeline, layout, classes, release, flags=0, tiled=False):
     """Records DEPTH and PIXEL (owner d): attachment formats, sample count and
     what Apple's fragment updates. ``layout`` is None for a vertex-only pass,
-    which writes nothing. Record PIXEL is sent only when CORE cannot say it.
-    ``flags`` are further PIXEL flags (owner c: ISIM_RECIPE_BLEND_CONSTANT)."""
+    which updates no attachment itself. Record PIXEL is sent only when CORE
+    cannot say it. ``flags`` are further PIXEL flags (owner c:
+    ISIM_RECIPE_BLEND_CONSTANT). A tile function (``tiled``) may store a colour
+    in several places, for different samples or on different paths: that makes
+    it no sample-rate fragment."""
     from dynamic import (ALPHA_TO_COVERAGE, ALPHA_TO_ONE, DEPTH, PIXEL, SAMPLES,
                          depth, pixel)
     records = []
@@ -399,7 +484,8 @@ def zs_records(pipeline, layout, classes, release, flags=0):
         if "pixel_writes" not in layout:
             raise ValueError("unsupported pixel protocol")
         for name in layout["pixel_writes"]:
-            flags |= PIXEL_WRITES.get(name, 0)
+            if not (tiled and name == "per_sample"):
+                flags |= PIXEL_WRITES.get(name, 0)
         if pipeline.get("alpha_to_coverage_enabled"):
             flags |= ALPHA_TO_COVERAGE
         if pipeline.get("alpha_to_one_enabled"):
@@ -409,11 +495,6 @@ def zs_records(pipeline, layout, classes, release, flags=0):
         if flags & 7 and release & 1:
             raise ValueError("depth or coverage update without its pixel class")
         if not release:
-            # It owns class 0 too, so the driver tests it late: Apple's early
-            # tests before its stores (EARLY_TESTS) cannot be kept.
-            from dynamic import EARLY_TESTS
-            if flags & EARLY_TESTS:
-                raise ValueError("fragment that owns every pixel class with early tests before its stores")
             flags |= PIXEL_OWNED
     if flags or samples not in (1, 4):
         records.append((PIXEL, pixel(samples, classes, release, flags)))
@@ -498,6 +579,7 @@ def recipe(chip, accept, row, pipeline, specs, slots, pixels, records, *, tiles,
     from dynamic import (MAX_BUFFERS, RECIPE_BLEND_CONSTANT, SAMPLING, TARGETS, TILES, arguments,
                          buffers_record, check_accepted, encode, isr1_colours)
     from tiles import block_bytes, block_slots
+    writes = owned_writes(writes, release, fs, accept)
     # CORE alone (the ISR1 form every deployed driver reads) when it can
     # name the slots; otherwise record TARGETS carries them whole and the
     # CORE colour slots stay empty.
@@ -528,8 +610,10 @@ def recipe(chip, accept, row, pipeline, specs, slots, pixels, records, *, tiles,
         records.append((TARGETS, targets_record(targets, masks)))
         core, core_masks = [], []
     blend = not stencil and f".binding = {BLEND_CONSTANT}" in specs[1]["loads"]
+    stores = vertex_writes(row)
+    check_unrasterized_writes(row, pipeline)
     records += zs_records(pipeline, None if stencil else fs["layout"], classes, release,
-                          (RECIPE_BLEND_CONSTANT if blend else 0) | writes)
+                          (RECIPE_BLEND_CONSTANT if blend else 0) | writes | stores, tiled)
     from sampling import record as sampling_record
     sampled = sampling_record(((s["compare"], s["one_d"], s["one_d_array"]) for s in specs),
                               "SW" in accept[0])
@@ -542,22 +626,26 @@ def recipe(chip, accept, row, pipeline, specs, slots, pixels, records, *, tiles,
     if tiled:
         import tile
         # Record DISPATCH: the pair draws only through isim_cmd_dispatch_tile.
-        tile.check_dispatch(accept, options.get("strip", False), chip)
+        tile.check_dispatch(accept, options.get("strip", False), chip, samples)
         records.append((tile.DISPATCH, tile.dispatch_record(options, row.get("tile_local"))))
     from dynamic import images_record
     records += images_record(specs)
     # Vertex descriptors travel in record VERTEX; CORE.packed stays 0.
     abi = encode(specs, core, core_masks, samples, min(len(slots), MAX_BUFFERS), classes,
                  release, 0, records)
-    if any(s.get("images") for s in specs):
-        from dynamic import check_texture_writes
-        check_texture_writes(accept)
+    for spec in specs:
+        if spec.get("images"):
+            from dynamic import check_texture_writes
+            check_texture_writes(accept, spec["image_types"])
     check_accepted(abi, accept)
     if writes:
         from dynamic import check_fragment_writes
         check_fragment_writes(accept, writes,
                               bool(pipeline.get("depth_attachment_pixel_format") or
                                    pipeline.get("stencil_attachment_pixel_format")))
+    if stores:
+        from dynamic import check_vertex_writes
+        check_vertex_writes(accept)
     from dynamic import check_load_data, check_loads
     check_loads(specs, accept)
     check_load_data(specs, accept)
@@ -572,6 +660,12 @@ def recipe(chip, accept, row, pipeline, specs, slots, pixels, records, *, tiles,
     if not stencil and not release:
         from dynamic import check_owned
         check_owned(accept)
+    from dynamic import check_kept_classes
+    check_kept_classes(accept, release)
+    from dynamic import check_table_inputs
+    check_table_inputs(accept, records)
+    from dynamic import check_constant_spills
+    check_constant_spills(accept, specs, records)
     return abi
 
 
@@ -589,11 +683,12 @@ def generate(chip, root, capture, selected, out, mesa=None, *, dynamic=False):
         kind, pipeline = descriptor(capture / f"{ident}.txt")
         saved = json.loads((directory / "pipeline.mtlp-json").read_text())
         # The compiler took the plain script or, for function constants, the specialized
-        # one, or with dynamic libraries or stages with one name one library per stage.
+        # one, or one library per stage: with dynamic libraries, for stages with one name, and for the
+        # application's own libraries (whole_libraries).
         scripts = [render_script(compiler_pipeline(pipeline), s) for s in (False, True)]
         if (capture / f"{ident}-dylib.metallibs").exists():
             scripts = [dylib_script(pipeline)]
-        elif shared_name(pipeline):
+        elif kind == "render" and (shared_name(pipeline) or whole_libraries(capture / f"{ident}.txt", pipeline)):
             scripts[0] = dylib_script(pipeline)
         # A tile request's render form (tile.py): its two compiles' scripts.
         tiled = (capture / f"{ident}.tile").exists()
@@ -613,7 +708,7 @@ def generate(chip, root, capture, selected, out, mesa=None, *, dynamic=False):
             linkage_info, marker = stencil_vertex(directory, chip)
         elif tiled:
             from linkage import tile_linkage
-            linkage_info, marker = tile_linkage(directory, chip)
+            linkage_info, marker = tile_linkage(directory, chip, bool(tile_options.get("layered")))
         else:
             linkage_info = linkage(directory, chip)
         slots, resources, stages = [], [], []
@@ -694,7 +789,7 @@ def generate(chip, root, capture, selected, out, mesa=None, *, dynamic=False):
                 if not dynamic:
                     raise ValueError("dynamic library calls require the live compiler")
                 spec["gprs"] = max(spec["gprs"], int(info["calls"]["gprs"]))
-            stages.append(initializer({k: v for k, v in spec.items() if k not in ("record_pointers", "images")}))
+            stages.append(initializer({k: v for k, v in spec.items() if k not in ("record_pointers", "images", "image_types")}))
             resources.append(masks)
             slots.extend((SLOTS[name], i) for i in bindings)
             specs.append(spec)
@@ -729,7 +824,10 @@ def generate(chip, root, capture, selected, out, mesa=None, *, dynamic=False):
                 payload += struct.pack("<II", textures, samplers)
             # Values above 128 are rejected by old runtimes. 0x84 marks
             # an explicit imageblock in addition to the four colour bytes.
-            payload += bytes([0x84 if struct_size or block else pixels.size, len(slots)])
+            # Bit 7 of the count: a tile function's stores that no buffer it names shows. The runtime refuses a dispatch
+            # over some partial tiles to the others (tile.md).
+            payload += bytes([0x84 if struct_size or block else pixels.size,
+                              len(slots) | (0x80 if tiled and unnamed_stores(row["stages"]["fragment"]) else 0)])
             for table, index in slots:
                 payload += bytes([table, index])
             for part in [driver, *images]:

@@ -3,6 +3,7 @@
 // turns it off), so a device without it is Apple's client (CLIENT). MTL4 classes are looked up by name: libsimshim
 // defines them, and the app still launches where nothing does.
 #import "mtlcov.h"
+#include <dlfcn.h>
 
 static id mc4_new(NSString* cls) {
 	Class c = NSClassFromString(cls);
@@ -164,6 +165,132 @@ MC_TEST(mtl4, timestamps, "MTL4CommandBuffer writeTimestampIntoHeap:atIndex:;"
 	MC_SKIPF(@"iOS before 26");
 }
 
+// A commit that fails says so in Metal 4's own domain and codes (MTL4CommandQueueError, MTL4CommandQueue.h), not in those of
+// an MTLCommandBuffer. What fails it: a copy out of a memoryless texture, which MTLResource.h disallows ("Blit operations").
+MC_TEST(mtl4, feedback_error, "MTL4CommitFeedback error") {
+	if (@available(iOS 26.0, *)) {
+		MC_CLIENT_CHECK([(id)dev respondsToSelector:@selector(newMTL4CommandQueue)], @"the device has no Metal 4 (X86SIM_METAL4=0)");
+		NSError* err = nil;
+		MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:16 height:16 mipmapped:NO];
+		d.storageMode = MTLStorageModeMemoryless;
+		d.usage = MTLTextureUsageRenderTarget;
+		id<MTLTexture> none = [dev newTextureWithDescriptor:d];
+		id<MTLBuffer> b = mc_buf(dev, 1024);
+		id<MTLResidencySet> s = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+		MC_NOTNIL(s, err);
+		[s addAllocation:b];
+		[s commit];
+		id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+		id<MTL4CommandAllocator> a = [dev newCommandAllocator];
+		[q addResidencySet:s];
+		for (int bad = 1; bad >= 0; bad--) { // and the queue goes on
+			id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+			[cb beginCommandBufferWithAllocator:a];
+			id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+			if (bad)
+				[ce copyFromTexture:none sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(16, 16, 1)
+				           toBuffer:b destinationOffset:0 destinationBytesPerRow:64 destinationBytesPerImage:1024];
+			else
+				[ce fillBuffer:b range:NSMakeRange(0, 1024) value:7];
+			[ce endEncoding];
+			[cb endCommandBuffer];
+			MTL4CommitOptions* o = mc4_new(@"MTL4CommitOptions");
+			dispatch_semaphore_t done = dispatch_semaphore_create(0);
+			__block NSError* e = nil;
+			[o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { e = f.error; dispatch_semaphore_signal(done); }];
+			id<MTL4CommandBuffer> cbs[1] = { cb };
+			[q commit:cbs count:1 options:o];
+			MC_CHECK(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)), @"no commit feedback within 5 s");
+			if (bad) {
+				MC_CHECK(e, @"it completed");
+				[detail appendFormat:@"%@ %ld: %@", e.domain, (long)e.code, e.localizedDescription];
+				// looked up as Metal 4's classes are: no simulator SDK's Metal lists it
+				NSErrorDomain const* domain = (NSErrorDomain const*)dlsym(RTLD_DEFAULT, "MTL4CommandQueueErrorDomain");
+				MC_CHECK(domain && [e.domain isEqual:*domain] && e.code >= MTL4CommandQueueErrorTimeout && e.code <= MTL4CommandQueueErrorInternal,
+					@": not one of Metal 4's errors");
+			} else {
+				MC_CHECK(!e && ((uint8_t*)b.contents)[1023] == 7, @": the next commit: %@", e);
+			}
+		}
+		return MC_PASS;
+	}
+	MC_SKIPF(@"iOS before 26");
+}
+
+static NSString* const FILLED = MC_MSL
+	"vertex float4 filled(uint v [[vertex_id]]) { return float4((v & 1) ? 3.0 : -1.0, (v & 2) ? 3.0 : -1.0, 0.5, 1); }\n"
+	"fragment float4 one() { return 1; }\n";
+
+// A pass suspended in one command buffer and resumed in the next: Apple's way to encode one pass on several threads
+// (MTL4RenderCommandEncoder.h). The first half draws 10 x 10 pixels at each of its offsets and the second one 4 x 4. Offset 8
+// is the first half's alone and 16 the second one's: Apple promises their samples exactly. Offsets 0 and 24 are set in both
+// halves, which Apple's page does not allow; an Apple M3 Max adds the two for the encoders of a parallel encoder, and so
+// does this. At 24 the second half draws nothing. Every word holds 7 before: a pass that resets drops it, one that
+// accumulates adds to it.
+static MCStatus occlusion_resumed(id<MTLDevice> dev, NSMutableString* detail, MTLVisibilityResultType type) API_AVAILABLE(ios(26.0)) {
+	MC_CLIENT_CHECK([(id)dev respondsToSelector:@selector(newMTL4CommandQueue)], @"the device has no Metal 4 (X86SIM_METAL4=0)");
+	NSError* err = nil;
+	id<MTLRenderPipelineState> p = mc_rps(dev, FILLED, @"filled", @"one", MTLPixelFormatRGBA8Unorm, &err);
+	MC_NOTNIL(p, err);
+	id<MTLTexture> rt = mc_tex(dev, MTLPixelFormatRGBA8Unorm, 16, 16, MTLTextureUsageRenderTarget);
+	id<MTLBuffer> vis = mc_buf(dev, 32);
+	uint64_t* v = vis.contents;
+	v[0] = v[1] = v[2] = v[3] = 7;
+	id<MTLResidencySet> s = [dev newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&err];
+	MC_NOTNIL(s, err);
+	[s addAllocation:rt];
+	[s addAllocation:vis];
+	[s commit];
+	id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+	[q addResidencySet:s];
+	id<MTL4CommandBuffer> cbs[2];
+	id<MTL4CommandAllocator> a[2];
+	for (int half = 0; half < 2; half++) {
+		a[half] = [dev newCommandAllocator];
+		cbs[half] = [dev newCommandBuffer];
+		[cbs[half] beginCommandBufferWithAllocator:a[half]];
+		MTL4RenderPassDescriptor* rp = mc4_new(@"MTL4RenderPassDescriptor");
+		rp.colorAttachments[0].texture = rt;
+		rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+		rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+		rp.visibilityResultBuffer = vis;
+		rp.visibilityResultType = type;
+		id<MTL4RenderCommandEncoder> re = [cbs[half] renderCommandEncoderWithDescriptor:rp
+			options:half ? MTL4RenderEncoderOptionResuming : MTL4RenderEncoderOptionSuspending];
+		[re setRenderPipelineState:p];
+		NSUInteger side = half ? 4 : 10, at[3] = { 0, half ? 16 : 8, 24 };
+		[re setScissorRect:(MTLScissorRect){ 0, 0, side, side }];
+		for (int i = 0; i < 3; i++) {
+			[re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:at[i]];
+			if (!half || i < 2) [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+		}
+		[re endEncoding];
+		[cbs[half] endCommandBuffer];
+	}
+	MTL4CommitOptions* o = mc4_new(@"MTL4CommitOptions");
+	dispatch_semaphore_t done = dispatch_semaphore_create(0);
+	__block NSError* e = nil;
+	[o addFeedbackHandler:^(id<MTL4CommitFeedback> f) { e = f.error; dispatch_semaphore_signal(done); }];
+	[q commit:cbs count:2 options:o];
+	MC_CHECK(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)), @"no commit feedback within 10 s");
+	MC_CHECK(!e, @"%@", e);
+	const uint64_t had = type == MTLVisibilityResultTypeAccumulate ? 7 : 0;
+	[detail appendFormat:@"first half %llu, second %llu, both %llu, both and nothing drawn %llu", v[1], v[2], v[0], v[3]];
+	MC_CHECK(v[1] == had + 100 && v[2] == had + 16, @": the halves' own are not %llu and %llu", had + 100, had + 16);
+	MC_CHECK(v[0] == had + 116 && v[3] == had + 100, @": those of both are not %llu and %llu", had + 116, had + 100);
+	return MC_PASS;
+}
+MC_TEST(mtl4, occlusion_resumed, "MTL4CommandBuffer renderCommandEncoderWithDescriptor:options:;"
+        "MTL4RenderPassDescriptor visibilityResultBuffer;MTL4RenderCommandEncoder setVisibilityResultMode:offset:") {
+	if (@available(iOS 26.0, *)) return occlusion_resumed(dev, detail, MTLVisibilityResultTypeReset);
+	MC_SKIPF(@"iOS before 26");
+}
+MC_TEST(mtl4, occlusion_resumed_accumulates, "MTL4CommandBuffer renderCommandEncoderWithDescriptor:options:;"
+        "MTL4RenderPassDescriptor visibilityResultType") {
+	if (@available(iOS 26.0, *)) return occlusion_resumed(dev, detail, MTLVisibilityResultTypeAccumulate);
+	MC_SKIPF(@"iOS before 26");
+}
+
 MC_TEST(mtl4, table_texture, "MTL4ArgumentTable setTexture:atIndex:;MTLTexture gpuResourceID") {
 	// A texture bound by its resource ID: the simulator's client answers 0 for gpuResourceID; libsimshim answers the
 	// texture's uniqueIdentifier and the replay binds the texture it names
@@ -213,6 +340,61 @@ MC_TEST(mtl4, table_texture, "MTL4ArgumentTable setTexture:atIndex:;MTLTexture g
 		const uint32_t* o = out.contents;
 		for (int i = 0; i < 16 * 4; i++)
 			MC_CHECK(o[i] == px[i], @"texel %d channel %d: %u, want %u", i / 4, i % 4, o[i], px[i]);
+		return MC_PASS;
+	}
+	MC_SKIPF(@"iOS before 26");
+}
+
+static NSString* const WHOLE = MC_MSL
+	"vertex float4 whole(uint v [[vertex_id]]) { return float4((v & 1) ? 3.0 : -1.0, (v & 2) ? 3.0 : -1.0, 0.5, 1); }\n"
+	"fragment float4 white() { return 1; }\n";
+
+// A pass of MTLVisibilityResultTypeAccumulate adds to what the buffer holds. libsimshim draws it as a Metal 3 pass, whose
+// descriptor has no such property in iOS 27.3. The count is exact all the same: the 7 there were and the pass's 100.
+MC_TEST(mtl4, visibility_accumulates, "MTL4RenderPassDescriptor visibilityResultType;"
+        "MTL4RenderPassDescriptor visibilityResultBuffer;MTL4RenderCommandEncoder setVisibilityResultMode:offset:") {
+	if (@available(iOS 26.0, *)) {
+		MC_CLIENT_CHECK([(id)dev respondsToSelector:@selector(newArgumentTableWithDescriptor:error:)],
+		                @"the device has no Metal 4 (X86SIM_METAL4=0)");
+		NSError* err = nil;
+		id<MTLRenderPipelineState> p = mc_rps(dev, WHOLE, @"whole", @"white", MTLPixelFormatRGBA8Unorm, &err);
+		MC_NOTNIL(p, err);
+		id<MTLTexture> rt = mc_tex(dev, MTLPixelFormatRGBA8Unorm, 16, 16, MTLTextureUsageRenderTarget);
+		id<MTLBuffer> vis = mc_buf(dev, 16);
+		uint64_t* v = vis.contents;
+		v[0] = v[1] = 7;
+		MTLResidencySetDescriptor* sd = [MTLResidencySetDescriptor new];
+		id<MTLResidencySet> s = [dev newResidencySetWithDescriptor:sd error:&err];
+		MC_NOTNIL(s, err);
+		[s addAllocation:rt];
+		[s addAllocation:vis];
+		[s commit];
+		id<MTL4CommandQueue> q = [dev newMTL4CommandQueue];
+		id<MTL4CommandAllocator> a = [dev newCommandAllocator];
+		id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
+		MC_CHECK(q && a && cb, @"queue %p allocator %p command buffer %p", q, a, cb);
+		[q addResidencySet:s];
+		[cb beginCommandBufferWithAllocator:a];
+		for (NSUInteger i = 0; i < 2; i++) {  // offset 0: a pass that resets; offset 8: one that accumulates
+			MTL4RenderPassDescriptor* rp = mc4_new(@"MTL4RenderPassDescriptor");
+			rp.colorAttachments[0].texture = rt;
+			rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+			rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+			rp.visibilityResultBuffer = vis;
+			rp.visibilityResultType = i ? MTLVisibilityResultTypeAccumulate : MTLVisibilityResultTypeReset;
+			id<MTL4RenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+			[re setRenderPipelineState:p];
+			[re setScissorRect:(MTLScissorRect){ 0, 0, 10, 10 }];
+			[re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * i];
+			[re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+			[re endEncoding];
+		}
+		[cb endCommandBuffer];
+		NSString* e = mc4_run(q, cb, NULL, NULL);
+		[q removeResidencySet:s];
+		MC_CHECK(!e, @"%@", e);
+		[detail appendFormat:@"reset %llu accumulated %llu", v[0], v[1]];
+		MC_CHECK(v[0] == 100 && v[1] == 107, @": want 100 and 107");
 		return MC_PASS;
 	}
 	MC_SKIPF(@"iOS before 26");

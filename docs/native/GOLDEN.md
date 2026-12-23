@@ -91,12 +91,12 @@ On another Mac it simply misses and recompiles, so it isn't part of the key.
 iconservicesagent draws every app icon on the GPU once (RenderBox, through Metal, so through mtlvk and Borealis or the
 translating path) and keeps the bitmaps in the icon store, with RenderBox's pipeline cache in `__METAL_CACHE__`. It
 keeps them across boots, and nothing in our stack tells it that the pixels behind them changed. So a store drawn
-by a render stack with a bug shows that bug on every later Home, whatever kit or mode boots the device, and a golden
-carries it into every device seeded from it. That happened on Neo: the store of its `agxtest` device, drawn into by
-kits since 12-16 06:55Z, held a Safari icon drawn as a plain blue circle (and streaked Settings-row icons), and every
-12-16 kit showed it in the dock, native and plain, while M3, M4 and M5 drew the compass (M3's device store had
-streaked Settings-row icons too). Neo's golden `24C64-6bc8564fd65e` was clean: its Safari bitmaps decode to the
-compass. With the store dropped the same kit drew the compass in both modes.
+by a render stack with a bug shows that bug on every later Home, whatever build or mode boots the device, and a golden
+carries it into every device seeded from it. That happened on a MacBook Neo: the store of one device, drawn into by
+several test builds, held a Safari icon drawn as a plain blue circle (and streaked Settings-row icons), and every later
+build showed it in the dock, native and plain, while an M3 Pro, an M4 and an M5 Pro drew the compass (a store on the
+M3 Pro had streaked Settings-row icons too). The golden on that MacBook Neo, `24C64-6bc8564fd65e`, was clean: its Safari
+bitmaps decode to the compass. With the store dropped the same build drew the compass in both modes.
 
 So the store is tied to the stack that drew it:
 - `<dev>/data/var/isim/icons.render` names the render stack that drew the store. Goldens carry it with `data/`.
@@ -106,9 +106,9 @@ So the store is tied to the stack that drew it:
 - `mkdev.py --icons <id> <dev>` keeps the store when the stamp matches, else drops every `com.apple.IconsCache` of the
   device's system group containers and stamps the id. A store with no stamp (every golden made before this) goes too.
 
-Cost: the first boot of a device with a new stack draws its icons again. On Neo (12-16, boot27e kit) that boot reached
+Cost: the first boot of a device with a new stack draws its icons again. On a MacBook Neo that boot reached
 home in 21.85 s, against 21.1–23.9 s for warm-store boots of the same device, and its Home shot had every icon. Boots
-with the same stack keep the store, so warm boots and a golden's first boot are unchanged. A kit or mode change now
+with the same stack keep the store, so warm boots and a golden's first boot are unchanged. A change of build or mode now
 shows that stack's own icons, so a Home shot is evidence for the stack that took it, not for whichever stack drew the
 store first.
 
