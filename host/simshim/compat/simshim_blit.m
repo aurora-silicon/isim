@@ -1,5 +1,7 @@
-// x86Sim: the simulator's own blit helper kernels, refused by name instead of an abort
-// (tests/metal/native/test_simshim_blit.py).
+// x86Sim: what a blit encoder must refuse: the simulator's own helper kernels, by name instead of an abort, and memoryless
+// textures (tests/metal/native/test_simshim_blit.py).
+//
+// The helper kernels
 //
 // MTLSimDriver (iOS 27.3) keeps PVRTC, EAC, ETC2, ASTC and extended range (XR10) textures decompressed
 // (+[MTLSimTexture getDecompressedFormat:]). -[MTLSimBlitCommandEncoder copyFromBuffer:sourceOffset:sourceBytesPerRow:
@@ -32,6 +34,15 @@
 // MTLSimBlitCommandEncoder's own method, the device's and the command buffer's methods (theirs or inherited), the
 // texture's decompressedPixelFormat and the encoder's commandBuffer, each of the type encoding written for
 // (blit_added). Otherwise a line says so and the runtime keeps its own. Nothing reads an environment switch.
+//
+// Memoryless textures
+//
+// Metal allows no blit of one (MTLResource.h: "Blit operations are disallowed"). A device records nothing for the call, a
+// copy from or to one or mipmaps of more than one level, runs the command buffer's other work and ends it with
+// MTLCommandBufferErrorInvalidResource where nothing else failed (metal2vulkan's probes memoryless_uses.m and
+// memoryless_more.m on an Apple M3 Max). mtlvk does the same, but MTLSimDriver tells metalhostd of a Private texture: the
+// copy ran, and its command buffer completed. Only the app's side knows, so the call ends here (ml_refused), and with
+// errorOptions EncoderExecutionStatus its encoder is the one at fault (simshim_carry.m shim_carry_fault).
 #import <Metal/Metal.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
@@ -178,10 +189,74 @@ static id bh_ready(id<MTLDevice> dev, int k)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// The three methods
+// The calls with a texture
 
 static SEL s_decompressed;  // -[MTLSimTexture decompressedPixelFormat]
 static SEL s_command_buffer;  // -[_MTLCommandEncoder commandBuffer] (no protocol has it)
+
+void shim_carry_fault(id cb);         // simshim_carry.m
+void shim_carry_fault_forget(id cb);  // simshim_carry.m
+
+// Whether a blit of `a` and `b` (either may be nil) ends here, as one of them is memoryless
+static BOOL ml_refused(id enc, id<MTLTexture> a, id<MTLTexture> b)
+{
+	if ([a storageMode] != MTLStorageModeMemoryless && [b storageMode] != MTLStorageModeMemoryless) return NO;
+	id cb = ((id (*)(id, SEL))objc_msgSend)(enc, s_command_buffer);
+	if (!cb) return NO;
+	if (!objc_getAssociatedObject(cb, &bh_key)) {
+		id info = [CLS(NSDictionary) dictionaryWithObject:@"Invalid Resource (isim: a blit uses a memoryless texture)"
+		                                           forKey:@"NSLocalizedDescription"];
+		id err = [CLS(NSError) errorWithDomain:@"MTLCommandBufferErrorDomain" code:MTLCommandBufferErrorInvalidResource userInfo:info];
+		objc_setAssociatedObject(cb, &bh_key, err, OBJC_ASSOCIATION_RETAIN);
+		shim_carry_fault(cb);
+	}
+	return YES;
+}
+
+static void (*ml_tt_orig)(id, SEL, id, id);
+static void ml_tt(id self, SEL _cmd, id a, id b)
+{
+	if (!ml_refused(self, a, b)) ml_tt_orig(self, _cmd, a, b);
+}
+static void (*ml_levels_orig)(id, SEL, id, NSUInteger, NSUInteger, id, NSUInteger, NSUInteger, NSUInteger, NSUInteger);
+static void ml_levels(id self, SEL _cmd, id a, NSUInteger as, NSUInteger al, id b, NSUInteger bs, NSUInteger bl, NSUInteger slices, NSUInteger levels)
+{
+	if (!ml_refused(self, a, b)) ml_levels_orig(self, _cmd, a, as, al, b, bs, bl, slices, levels);
+}
+static void (*ml_region_orig)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
+static void ml_region(id self, SEL _cmd, id a, NSUInteger as, NSUInteger al, MTLOrigin ao, MTLSize size, id b, NSUInteger bs, NSUInteger bl, MTLOrigin bo)
+{
+	if (!ml_refused(self, a, b)) ml_region_orig(self, _cmd, a, as, al, ao, size, b, bs, bl, bo);
+}
+static void (*ml_region_opt_orig)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin, MTLBlitOption);
+static void ml_region_opt(id self, SEL _cmd, id a, NSUInteger as, NSUInteger al, MTLOrigin ao, MTLSize size, id b, NSUInteger bs, NSUInteger bl,
+                          MTLOrigin bo, MTLBlitOption options)
+{
+	if (!ml_refused(self, a, b)) ml_region_opt_orig(self, _cmd, a, as, al, ao, size, b, bs, bl, bo, options);
+}
+static void (*ml_to_buffer_orig)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger);
+static void ml_to_buffer(id self, SEL _cmd, id a, NSUInteger as, NSUInteger al, MTLOrigin ao, MTLSize size, id b, NSUInteger offset, NSUInteger bpr,
+                         NSUInteger bpi)
+{
+	if (!ml_refused(self, a, nil)) ml_to_buffer_orig(self, _cmd, a, as, al, ao, size, b, offset, bpr, bpi);
+}
+static void (*ml_to_buffer_opt_orig)(id, SEL, id, NSUInteger, NSUInteger, MTLOrigin, MTLSize, id, NSUInteger, NSUInteger, NSUInteger, MTLBlitOption);
+static void ml_to_buffer_opt(id self, SEL _cmd, id a, NSUInteger as, NSUInteger al, MTLOrigin ao, MTLSize size, id b, NSUInteger offset, NSUInteger bpr,
+                             NSUInteger bpi, MTLBlitOption options)
+{
+	if (!ml_refused(self, a, nil)) ml_to_buffer_opt_orig(self, _cmd, a, as, al, ao, size, b, offset, bpr, bpi, options);
+}
+static void (*ml_from_buffer_orig)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin);
+static void ml_from_buffer(id self, SEL _cmd, id a, NSUInteger offset, NSUInteger bpr, NSUInteger bpi, MTLSize size, id b, NSUInteger bs, NSUInteger bl,
+                           MTLOrigin bo)
+{
+	if (!ml_refused(self, b, nil)) ml_from_buffer_orig(self, _cmd, a, offset, bpr, bpi, size, b, bs, bl, bo);
+}
+static void (*ml_mipmaps_orig)(id, SEL, id);
+static void ml_mipmaps(id self, SEL _cmd, id t)
+{
+	if ([t mipmapLevelCount] < 2 || !ml_refused(self, t, nil)) ml_mipmaps_orig(self, _cmd, t);
+}
 
 typedef void (*bh_copy_fn)(id, SEL, id, NSUInteger, NSUInteger, NSUInteger, MTLSize, id, NSUInteger, NSUInteger, MTLOrigin,
                            MTLBlitOption);
@@ -189,6 +264,7 @@ static bh_copy_fn bh_copy_orig;
 static void bh_copy(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger bpr, NSUInteger bpi, MTLSize size,
                     id<MTLTexture> texture, NSUInteger slice, NSUInteger level, MTLOrigin origin, MTLBlitOption options)
 {
+	if (ml_refused(self, texture, nil)) return;
 	int k = -1;
 	if (texture && [texture respondsToSelector:s_decompressed]) {
 		MTLPixelFormat f = [texture pixelFormat];
@@ -197,10 +273,14 @@ static void bh_copy(id self, SEL _cmd, id buffer, NSUInteger offset, NSUInteger 
 	if (k >= 0) {
 		id refused = bh_ready([texture device], k);
 		if (refused) {
-			// not encoded: its command buffer fails with the refusal (bh_done), the first one it met
+			// not encoded: its command buffer fails with the refusal (bh_done), the first one it met. A memoryless texture
+			// before it is no reason to keep: it is told where nothing else failed.
 			id cb = ((id (*)(id, SEL))objc_msgSend)(self, s_command_buffer);
-			if (cb && !objc_getAssociatedObject(cb, &bh_key))
+			id before = cb ? objc_getAssociatedObject(cb, &bh_key) : nil;
+			if (cb && (!before || [before code] == MTLCommandBufferErrorInvalidResource)) {
 				objc_setAssociatedObject(cb, &bh_key, refused, OBJC_ASSOCIATION_RETAIN);
+				shim_carry_fault_forget(cb);
+			}
 			return;
 		}
 	}
@@ -225,11 +305,16 @@ static id bh_cps(id self, SEL _cmd, id<MTLFunction> fn, NSError** error)
 	return bh_cps_orig(self, _cmd, fn, error);
 }
 
-// A command buffer one of whose copies was refused completes with that refusal
+// A command buffer one of whose copies was refused completes with that refusal. A memoryless texture is the reason only
+// where nothing else failed.
 static void (*bh_done_orig)(id, SEL, uint64_t, uint64_t, id);
 static void bh_done(id self, SEL _cmd, uint64_t start, uint64_t end, id error)
 {
 	id refused = objc_getAssociatedObject(self, &bh_key);
+	if (error && [refused code] == MTLCommandBufferErrorInvalidResource) {
+		refused = nil;
+		shim_carry_fault_forget(self);
+	}
 	bh_done_orig(self, _cmd, start, end, refused ? refused : error);
 }
 
@@ -289,6 +374,34 @@ static void put(Class c, const char* sel, IMP imp, IMP* orig)
 static const char k_copy[] = "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:"
                              "destinationSlice:destinationLevel:destinationOrigin:options:";
 
+// The other calls with a texture. Each is replaced alone, where the class has it with these types.
+#define REGION_SEL "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:"
+#define REGION "v@:@QQ{=QQQ}{=QQQ}@"
+static const struct {
+	const char *sel, *types;
+	IMP imp;
+	IMP* orig;
+} ml_calls[] = {
+	{ "copyFromTexture:toTexture:", "v@:@@", (IMP)ml_tt, (IMP*)&ml_tt_orig },
+	{ "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:", "v@:@QQ@QQQQ",
+	  (IMP)ml_levels, (IMP*)&ml_levels_orig },
+	{ REGION_SEL "toTexture:destinationSlice:destinationLevel:destinationOrigin:", REGION "QQ{=QQQ}", (IMP)ml_region, (IMP*)&ml_region_orig },
+	{ REGION_SEL "toTexture:destinationSlice:destinationLevel:destinationOrigin:options:", REGION "QQ{=QQQ}Q",
+	  (IMP)ml_region_opt, (IMP*)&ml_region_opt_orig },
+	{ REGION_SEL "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:", REGION "QQQ",
+	  (IMP)ml_to_buffer, (IMP*)&ml_to_buffer_orig },
+	{ REGION_SEL "toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:", REGION "QQQQ",
+	  (IMP)ml_to_buffer_opt, (IMP*)&ml_to_buffer_opt_orig },
+	{ "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:"
+	  "destinationOrigin:", "v@:@QQQ{=QQQ}@QQ{=QQQ}", (IMP)ml_from_buffer, (IMP*)&ml_from_buffer_orig },
+	{ "generateMipmapsForTexture:", "v@:@", (IMP)ml_mipmaps, (IMP*)&ml_mipmaps_orig },
+};
+static void ml_install(Class enc)
+{
+	for (size_t i = 0; i < sizeof ml_calls / sizeof *ml_calls; i++)
+		if (bh_method(enc, ml_calls[i].sel, ml_calls[i].types, 0)) put(enc, ml_calls[i].sel, ml_calls[i].imp, ml_calls[i].orig);
+}
+
 // Called for every image dyld adds, and again by shim_blit_load after each dlopen (simshim.c): dyld calls a dlopen's
 // add-image callbacks before the image's classes are registered, and Metal dlopens MTLSimDriver when the first device
 // is made (tests/metal/native/test_simshim_hooks.py)
@@ -316,6 +429,7 @@ static void blit_added(const struct mach_header* mh, intptr_t slide)
 	put(cb, "didCompleteWithStartTime:endTime:error:", (IMP)bh_done, (IMP*)&bh_done_orig);
 	bh_copy_orig = (bh_copy_fn)method_getImplementation(copy);
 	method_setImplementation(copy, (IMP)bh_copy);
+	ml_install(enc);
 }
 
 // after each dlopen (simshim.c shim_metal_dlopen): MTLSimDriver's classes are registered by then

@@ -238,20 +238,28 @@ MC_TEST(reflect, compute, "MTLDevice newComputePipelineStateWithFunction:options
 	return MC_PASS;
 }
 
-// bufferStructType "is nil unless you request buffer type information"
+// bufferStructType "is nil unless you request buffer type information". Asked first of a function that no other test uses and that has
+// another name in each run: Metal may keep, on disk too, what an earlier request for the same function brought. What it says after
+// such a request is told in the result, no more.
 MC_TEST(reflect, compute_binding_info_only, "MTLBufferBinding bufferStructType") {
 	NSError* err = nil;
-	id<MTLFunction> f = func(dev, KERNEL, @"all", &err);
+	NSString* name = [NSString stringWithFormat:@"all_%08x", arc4random()];
+	NSString* src = [KERNEL stringByReplacingOccurrencesOfString:@"void all(" withString:[NSString stringWithFormat:@"void %@(", name]];
+	id<MTLFunction> f = func(dev, src, name, &err);
 	MC_NOTNIL(f, err);
-	MTLComputePipelineReflection* r = nil;
-	id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f options:MTLPipelineOptionBindingInfo reflection:&r error:&err];
-	MC_NOTNIL(p, err);
-	MC_CHECK(r.bindings.count == 11, @"%lu bindings", (unsigned long)r.bindings.count);
-	for (id<MTLBinding> b in r.bindings) {
-		if (b.type != MTLBindingTypeBuffer || b.index) continue;
-		id<MTLBufferBinding> u = (id<MTLBufferBinding>)b;
-		MC_CHECK(u.bufferDataType == MTLDataTypeStruct && u.bufferDataSize == 176 && u.bufferAlignment == 16, @"%@", bindings(@[ u ]));
-		MC_CHECK(!u.bufferStructType, @"%@", struct_text(u.bufferStructType));
+	const MTLPipelineOption ask[] = { MTLPipelineOptionBindingInfo, ALL, MTLPipelineOptionBindingInfo };
+	for (int k = 0; k < 3; k++) {
+		MTLComputePipelineReflection* r = nil;
+		id<MTLComputePipelineState> p = [dev newComputePipelineStateWithFunction:f options:ask[k] reflection:&r error:&err];
+		MC_NOTNIL(p, err);
+		MC_CHECK(r.bindings.count == 11, @"%lu bindings", (unsigned long)r.bindings.count);
+		id<MTLBufferBinding> u = nil;
+		for (id<MTLBinding> b in r.bindings)
+			if (b.type == MTLBindingTypeBuffer && b.index == 0) u = (id<MTLBufferBinding>)b;
+		MC_CHECK(u.bufferDataType == MTLDataTypeStruct && u.bufferDataSize == 176 && u.bufferAlignment == 16, @"request %d: %@", k, u ? bindings(@[ u ]) : @"no buffer 0");
+		if (k == 0) MC_CHECK(!u.bufferStructType, @"%@", struct_text(u.bufferStructType));
+		if (k == 1) MC_CHECK(u.bufferStructType, @"asked for, but nil");
+		if (k == 2) [detail appendString:u.bufferStructType ? @"after a request for types too, binding info alone brings the type" : @"nil after a request for types too"];
 	}
 	return MC_PASS;
 }

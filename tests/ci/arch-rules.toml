@@ -22,6 +22,7 @@ allow = [
   "tests/arm64/gate/simcost.sh",                # a measurement script
   "tools/native/build.sh",                      # ds_scope: the native boot (shell, no Rust helper) moves darlingserver to its own scope
   "tools/native/lean/devprofile.py",            # cgroup_pids(): the native measuring tools' one reader (workload.py imports it)
+  "tools/native/test_mtlvk_watch.py",           # a test: mtlvk and its watch are in the phone's slice, each in a scope of its own
 ]
 
 [[rule]]
@@ -93,7 +94,7 @@ allow = [
   "tests/dev/devrig.py",               # docstring: why it is not in /tmp
   "tests/xctest-parity/parity.py",     # a prefix test on paths
   "tools/native/x86loop/x86loop.sh",   # names the machine-wide lock of build/mac-build-arm64-shims.sh, to take it for older trees
-  "tools/native/build.sh",             # Darling's own folder of links to sockets, /tmp/.x86sim-afu: a stop removes the phone's
+  "tools/native/build.sh",             # Darling's own folders of links to sockets, /tmp/.x86sim-afu*: a stop removes the phone's
   "tools/native/test_shutdown.py",     # tests that; its /tmp is a mktemp folder, mounted there in a namespace of its own
   # debt: small, short-lived, or a CI runner's
   "build/release/deps-ubuntu.sh",      # llvm.sh on a CI runner / container

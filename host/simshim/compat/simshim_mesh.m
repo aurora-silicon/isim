@@ -50,6 +50,7 @@
 #include <mach-o/getsect.h>
 #include "simshim_meshstream.h"
 #include "simshim_meshcc.h"
+void shim_rows_before_message(void);   // simshim_rows.c
 
 #pragma clang diagnostic ignored "-Wunguarded-availability"
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
@@ -181,6 +182,7 @@ static xpc_object_t ms_send(id dev, id op, const char** why)
 	xpc_object_t x = xpc_data_create_with_dispatch_data(body);
 	xpc_dictionary_set_value(msg, "command", x);
 	xpc_release(x);
+	shim_rows_before_message();
 	xpc_object_t reply = xpc_connection_send_message_with_reply_sync(conn, msg);
 	xpc_release(msg);
 	if (!reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {

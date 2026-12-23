@@ -90,13 +90,20 @@ def pipeline(data, chip, functions, launch=False):
     return children[-1], groups
 
 
-def leaf(obj, chip, name, variant, decoder, triangle=False, instancing=False):
+def numbered(kernel, after):
+    """What the program AFTER that many others behind the KERNEL has in field 1 of its linker table: the compiler numbers
+    the programs one process makes, the kernel before its leaf programs. A parked tool's fork does not start at 0
+    (compute.LINKER_FIELDS)."""
+    return value(Table(ftab.metadata(kernel, "GPU_LD_MD")).table(0), 1) + after
+
+
+def leaf(obj, chip, name, number, decoder, triangle=False, instancing=False):
     """A scratch-free static leaf with a pointer table followed by literals."""
     md = Table(ftab.metadata(obj, "GPU_METADATA")).table(0)
     ld = Table(ftab.metadata(obj, "GPU_LD_MD")).table(0)
     text, names, relocs = ftab.text_symbols(obj)
     if (ld.blob(2) != b"intersection-(user)" or ld.blob(7) != name.encode()
-            or value(ld, 1) != variant or value(ld, 6) != LEAF_ENTRY or value(ld, 29) != 1
+            or value(ld, 1) != number or value(ld, 6) != LEAF_ENTRY or value(ld, 29) != 1
             or relocs or names != {0: "_agc.main.constant_program", LEAF_ENTRY: "_agc.main"}):
         raise ValueError("unsupported intersection leaf identity")
     check_preamble(chip, "compute", text[:LEAF_ENTRY])
@@ -307,7 +314,8 @@ def layout(data, chip, stage, plan, mesa):
     # The launch entry is last and never a public function handle.
     variant = 3 if triangle else 1
     for i, (group, name) in enumerate(zip(groups, [*functions, launch])):
-        body, record = leaf(group[variant - 1], chip, name, len(group) * i + variant, decoder, triangle, instancing)
+        body, record = leaf(group[variant - 1], chip, name, numbered(obj, len(group) * i + variant), decoder, triangle,
+                            instancing)
         code += bytes(-len(code) % 64)
         offsets.append(len(code) - entry)
         code += body

@@ -321,6 +321,43 @@ pub fn selftest_abandon(device: &metal2vulkan_runtime::Device) -> super::Res<()>
     send(&mut s, EVENT_SET, &[theirs, 2]);
     let ended: Vec<_> = (0..HELD).map_while(|_| next(&rx, LONG)).collect();
     check(ended == (0..HELD).map(|cb| (3000 + cb, 4, 0)).collect::<Vec<_>>(), format!("{} of {HELD} done after the signal", ended.len()))?;
-    println!("abandoned queue: ok ({HELD} command buffers dropped, {HELD} held and done)");
+
+    // the connection ends: what waits for an event nobody can signal any more ends too, and lets go of its memory, whether it
+    // waits in the runtime or was put aside in the middle (hold.rs)
+    const DISPATCH: u32 = 1 << 5;
+    let (put_aside, icb) = (0x514u64, 0x521u64);
+    send(&mut s, QUEUE_NEW, &[put_aside]);
+    let mut w = Wr::default();
+    w.u64(icb);
+    for v in [DISPATCH, 1, 0, 0, 2, 0, 4, 0] {
+        w.u32(v);
+    }
+    w.u64(0);
+    let made = s.handle(ICB_NEW, &w.0, None).map(|r| Rd::new(&r).u32());
+    check(made == Some(0), format!("the indirect command buffer: {made:?}"))?;
+    let mut w = Wr::default();
+    w.u64(icb);
+    s.handle(ICB_GPU, &w.0, None);
+    s.flow.wake = Some(Arc::new(|| ()));
+    commit(&mut s, lives, 4000, &[(C_WAIT, never, 1)]);
+    commit(&mut s, lives, 4001, &[]);
+    let mut w = Wr::default();
+    w.u64(put_aside).u64(5000).u32(2).u32(0);
+    w.u32(C_WAIT).u32(16).u64(never).u64(1);
+    w.u32(C_ICB_BLIT_RESET).u32(24).u64(icb).u64(0).u64(4);
+    s.handle(CB_COMMIT, &w.0, None);
+    check(s.holds(), "a command buffer that waits for an event before indirect commands was not put aside".into())?;
+    let got = next(&rx, SHORT);
+    check(got.is_none(), format!("ended before the connection did: {got:?}"))?;
+    let flow = s.flow.clone();
+    drop(s);
+    let got = [next(&rx, LONG), next(&rx, LONG)];
+    check(got == [Some((4000, 5, 1)), Some((4001, 5, 1))], format!("what the connection left waiting: {got:?}"))?;
+    let end = std::time::Instant::now() + LONG;
+    while flow.waits(put_aside, &[]) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    check(!flow.waits(put_aside, &[]), "what the connection had put aside still waits in the runtime".into())?;
+    println!("abandoned queue: ok ({HELD} command buffers dropped, {HELD} held and done, a connection's end leaves none waiting)");
     Ok(())
 }

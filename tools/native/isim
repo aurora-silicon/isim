@@ -32,14 +32,16 @@
 #                   meanwhile (isim boot, view, resume) is left up
 #   status [--cpu]  up or down, processes, PSS, CPU (--cpu: a 1 s sample too), frames, boot times
 #   doctor [--du]   what this host has and lacks: Darling install and holder, user namespaces, runtime, golden, Vulkan
-#                   (ICD and device), whether the native build supports this GPU and its firmware, mtlvk, isim-view and
-#                   Wayland, free disk (--du: the work dir's size too), page size, systemd user manager, toolchain.
+#                   (ICD and device), whether the native build supports this GPU and its firmware, mtlvk, the native
+#                   compiler's server and libraries, isim-view and Wayland, free disk (--du: the work dir's size too),
+#                   page size, systemd user manager, toolchain.
 #                   --lab: a rule of our test lab too, every sound output at 0 % and muted; --lab --fix mutes them all
 #   help
 #
 # DEVICE: a name under $ISIM_WORK/devices (default iphone, or $ISIM_DEVICE) or a path. An x86sim device
 # (<x86sim data>/var/device-a64-<name>, as on the x86_64 reference) works too: boot / stop / suspend / resume go
-# through its x86sim CLI (ISIM_X86SIM, default <data>/x86sim.AppImage); the rest is the same.
+# through its x86sim CLI (ISIM_X86SIM, default <data>/x86sim.AppImage); prewarm is for native phones only; the rest is
+# the same.
 # Environment: ISIM_WORK (default ~/isim-native), ISIM_DEVICE, ISIM_JOBSET, ISIM_VIEW_BIN, and build.sh's. The native
 # compiler's settings come from $ISIM_WORK/native.env (native-env.sh).
 # Boots through isim have no time limit (ISIM_BOOT_TIMEOUT=0) and run in a systemd --user slice when the user
@@ -505,7 +507,7 @@ cmd_pbcopy() {
 	esac
 }
 cmd_suspend() {
-	if [ -n "$XDEV" ]; then exec xsim pause "$XDEV"; fi
+	if [ -n "$XDEV" ]; then xsim pause "$XDEV"; return; fi
 	local a
 	for a in "$@"; do
 		case $a in
@@ -520,7 +522,7 @@ cmd_suspend() {
 	build suspend
 }
 cmd_resume() {
-	if [ -n "$XDEV" ]; then exec xsim resume "$XDEV"; fi
+	if [ -n "$XDEV" ]; then xsim resume "$XDEV"; return; fi
 	want
 	frozen || { echo "isim: $NAME is not suspended"; return 0; }
 	# the thaw itself, without build.sh's memory report: this is the latency of `isim boot` on a parked device
@@ -534,7 +536,7 @@ cmd_resume() {
 	echo "isim: $NAME thawed in $(((NS - t0) / 1000000)) ms"
 }
 cmd_stop() {
-	if [ -n "$XDEV" ]; then exec xsim stop "$XDEV"; fi
+	if [ -n "$XDEV" ]; then xsim stop "$XDEV"; return; fi
 	local kill=0 a
 	[ "${ISIM_PARK_ON_STOP:-1}" != 0 ] || kill=1
 	for a in "$@"; do
@@ -583,6 +585,7 @@ cmd_prewarm() {
 		echo "isim: removed ${u##*/}"
 		return 0
 	fi
+	[ -z "$XDEV" ] || die "prewarm: not for an x86sim device (isim prewarm --no-login removes its login unit)"
 	if [ "$unit" = 1 ]; then
 		login_ready
 		rm -f "$DEV/.isim-no-login"
@@ -738,6 +741,8 @@ cmd_status() {
 		proc_use "/proc/$pid"
 		echo "  mtlvk: pid $pid, PSS $((PSS / 1024)) MB, CPU $((TICKS / 100)) s"
 	fi
+	# only once it has ended under this phone: what mtlvk-watch.sh did about it
+	if [ -z "$XDEV" ] && [ -r "$W/run/mtlvk.watch" ] && read -r line < "$W/run/mtlvk.watch"; then echo "  mtlvk watch: $line"; fi
 	if ring_info; then echo "  frames: ${RW}x$RH, seq $RSEQ, last published $RAGE s ago ($RING)"; fi
 	[ "$ST" != suspended ] || echo "  parked (frozen): isim boot thaws it"
 	[ -n "$XDEV" ] || { holder && echo "  holder: pid $HP" || true; }
@@ -868,6 +873,8 @@ cmd_doctor() {
 	f=${ISIM_MTLVK_BIN:-$N/../../linux/mtlvk/target/release/mtlvk}
 	[ -x "$f" ] && ok "mtlvk: $f" || warn "mtlvk: not built (tools/native/build.sh mtlvk; needed by ISIM_METAL devices)"
 	[ -z "${ISIM_AGX_SOCKET:-}" ] || { native_answers 0 && ok "native compiler: a server on $ISIM_AGX_SOCKET" || fail "native compiler: no server (docs/NATIVE.md, Native AGX)"; }
+	s=$(native_helpers) || s=
+	[ -z "$s" ] || warn "compiler libraries: $s"
 	f=${ISIM_VIEW_BIN:-$N/view/target/release/isim-view}
 	[ -x "$f" ] || f=$(command -v isim-view || echo "$W/bin/isim-view")
 	[ -x "$f" ] && ok "isim-view: $f" || warn "isim-view: not built (tools/native/build.sh viewer)"

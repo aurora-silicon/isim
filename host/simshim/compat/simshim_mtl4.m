@@ -1176,7 +1176,7 @@ static MTLRenderPassDescriptor* m3_pass(MTL4RenderPassDescriptor* d)
 }
 
 // The tile size of a pass, as a Metal 3 encoder answers it (simshim_tile.m)
-void shim_tile_size(MTLRenderPassDescriptor* d, NSUInteger* width, NSUInteger* height);
+BOOL shim_tile_size(id<MTLDevice> dev, MTLRenderPassDescriptor* d, NSUInteger* width, NSUInteger* height);
 
 // The Metal 3 encoder of a resumed pass is one pass with the encoder before it (simshim_carry.m)
 void shim_pass_resumes(id enc);
@@ -1218,7 +1218,7 @@ static MTLStoreAction keep_store(MTLStoreAction a)
 		if (o & MTL4RenderEncoderOptionSuspending) [ds[k] setStoreAction:keep_store([ds[k] storeAction])];
 		if (o & MTL4RenderEncoderOptionResuming) [ds[k] setLoadAction:MTLLoadActionLoad];
 	}
-	shim_tile_size(p, &_tileWidth, &_tileHeight);
+	shim_tile_size([cb device], p, &_tileWidth, &_tileHeight);
 	_beginAt = [cb->ops count];
 	[cb x86sim_add:^(X86SimMTL4Replay* r) {
 		if (r->err) return;

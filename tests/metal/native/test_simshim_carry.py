@@ -2,10 +2,18 @@
 (host/metalhostd/vkmtl_proto.h "x86Sim serializer carriers", vkmtl.m). Apple's MetalSerializer drops a compute
 encoder's dispatch type, raises for every attribute stride but MTLAttributeStrideStatic, has no
 barrierAfterQueueStages:beforeStages: and its deserializer drops render encoders' memory barriers; libsimshim carries
-them in calls the stream holds. The two sides share no header (libsimshim is built against the iOS SDK alone), so the constants
-are checked here. Source checks only: no toolchain needed."""
+them in calls the stream holds. The two sides share no header with these constants (libsimshim is built against the iOS SDK
+alone), so they are checked here. The times by which an app finds the record of its failed command buffer are both sides'
+vkmtl_failtime.h: vkmtl_failtime_test.c runs it at the clock rate of an x86 host and at a Mac's 24 MHz. Which encoder is at
+fault is vkmtl_fault.h's: vkmtl_fault_test.c has the throws and counts of a phone's log. metalhostd's side of the handshake is
+vkmtl_carry.h: vkmtl_carry_test.c is an app that writes to its buffer again; vkmtl_sparse_shim_test.c has one that does so to a
+sparse carrier (these need a C compiler).
+The rest are source checks."""
 import pathlib
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 from test_simshim_hooks import after_dlopen, body, sources
@@ -14,6 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[3]
 CARRY = ROOT / 'host/simshim/compat/simshim_carry.m'
 PROTO = ROOT / 'host/metalhostd/vkmtl_proto.h'
 VKMTL = ROOT / 'host/metalhostd/vkmtl.m'
+HOST = ROOT / 'host/metalhostd/vkmtl_carry.h'
 BUILD = ROOT / 'build/mac-build-arm64-shims.sh'
 MTLVK = ROOT / 'linux/mtlvk/src'
 
@@ -50,6 +59,7 @@ class SimshimCarry(unittest.TestCase):
         cls.carry = CARRY.read_text()
         cls.proto = PROTO.read_text()
         cls.vkmtl = VKMTL.read_text()
+        cls.host = HOST.read_text()
 
     def client(self, pattern):
         m = re.search(pattern, self.carry)
@@ -166,8 +176,8 @@ class SimshimCarry(unittest.TestCase):
         self.assertLess(end.index('[sub endEncoding]'), end.index('orig_pe_end(self, _cmd)'))
 
     def test_metalhostd_sends_queue_barriers_in_their_encoder(self):
-        hs = body({'v': self.vkmtl}, 'vk_carry_handshake')
-        self.assertIn('if (h->carried && g_vk_qbar) h->carried |= VKMTL_CARRY_QUEUE_BARRIER;', hs)
+        self.assertIn('if (gpu->queueBarrier) carried |= VKMTL_CARRY_QUEUE_BARRIER;', body({'h': self.host}, 'vkmtl_carry_answer'))
+        self.assertIn('.queueBarrier = g_vk_qbar,', body({'v': self.vkmtl}, 'vk_carry_handshake'))
         self.assertIn('g_vk_qbar = (features & VKMTL_FEATURE_QUEUE_BARRIER) != 0;', self.vkmtl)
         # a compute memory barrier takes a tagged half before anything else
         self.assertRegex(self.vkmtl, r'- \(void\)memoryBarrierWithScope:\(MTLBarrierScope\)s \{\n'
@@ -203,8 +213,8 @@ class SimshimCarry(unittest.TestCase):
         self.assertIn('[(id<MTLRenderCommandEncoder>)e updateFence:f afterStages:(MTLRenderStages)stages];',
                       body({'c': self.carry}, 'fence_carry'))
         # metalhostd: answered where mtlvk takes the render barrier; decoded in the render encoder, sent in its pass
-        self.assertIn('if (h->carried && g_vk_re_barrier) h->carried |= VKMTL_CARRY_RENDER_BARRIER;',
-                      body({'v': self.vkmtl}, 'vk_carry_handshake'))
+        self.assertIn('if (gpu->renderBarrier) carried |= VKMTL_CARRY_RENDER_BARRIER;', body({'h': self.host}, 'vkmtl_carry_answer'))
+        self.assertIn('.renderBarrier = g_vk_re_barrier,', body({'v': self.vkmtl}, 'vk_carry_handshake'))
         render = self.vkmtl.split('@implementation VKMTLRenderCommandEncoder\n', 1)[1].split('\n@end', 1)[0]
         fence = render.split('- (void)updateFence:(id<MTLFence>)f afterStages:(MTLRenderStages)s {', 1)[1].split('\n}', 1)[0]
         self.assertIn('(v & VKMTL_CARRY_FENCE_MASK) == VKMTL_CARRY_FENCE_QBAR', fence)
@@ -224,7 +234,7 @@ class SimshimCarry(unittest.TestCase):
         self.assertEqual(c_int(self.client(r'\bCARRY_AMPLIFY = (\d+)')), c_int(define(self.proto, 'VKMTL_CARRY_AMPLIFY')))
         self.assertIn('put(rc, "setVertexAmplificationCount:viewMappings:", (IMP)re_amplify, (IMP*)&orig_amp);',
                       body({'c': self.carry}, 'carry_added'))
-        self.assertIn('if (h->carried) h->carried |= VKMTL_CARRY_AMPLIFY', body({'v': self.vkmtl}, 'vk_carry_handshake'))
+        self.assertIn(' | VKMTL_CARRY_AMPLIFY | ', body({'h': self.host}, 'vkmtl_carry_answer'))
         self.assertIn('[self setVertexAmplificationCount:v & 0xff viewMappings:v & 0x100 ? _ampMap : NULL];', self.vkmtl)
 
     def test_a_parallel_encoders_later_encoders_say_so(self):
@@ -247,7 +257,7 @@ class SimshimCarry(unittest.TestCase):
         mtl4 = (ROOT / 'host/simshim/compat/simshim_mtl4.m').read_text()
         self.assertIn('else if (o & MTL4RenderEncoderOptionResuming) shim_pass_resumes(r->enc);', mtl4)
         # metalhostd: such an encoder's results go on from those of its parallel encoder's encoders before it, if one had any
-        self.assertIn('h->carried |= VKMTL_CARRY_AMPLIFY | VKMTL_CARRY_PARALLEL;', body({'v': self.vkmtl}, 'vk_carry_handshake'))
+        self.assertIn(' | VKMTL_CARRY_PARALLEL | ', body({'h': self.host}, 'vkmtl_carry_answer'))
         render = self.vkmtl.split('@implementation VKMTLRenderCommandEncoder\n', 1)[1].split('\n@end', 1)[0]
         self.assertRegex(render, r'else if \(v == VKMTL_CARRY_FENCE_PARALLEL && !_goesOn\) \{\s*_goesOn = YES;\s*\[_cb vkEncoderGoesOn\];')
         end = render.split('- (void)endEncoding {', 1)[1].split('\n}', 1)[0]
@@ -273,7 +283,9 @@ class SimshimCarry(unittest.TestCase):
         self.assertRegex(re.sub(r'//.*', '', self.proto), re.compile(fields, re.S))
         self.assertIn('typedef struct { uint32_t filled, reductionMode; float lodBias, lodMaxClamp; } carry_sampler;', self.carry)
         self.assertIn('CARRY_SAMPLER | CARRY_FAILURES)) carry_buf = b;', body({'c': self.carry}, 'carry_carried'))
-        self.assertIn('vk_carry_drop(self)', self.vkmtl)
+        dealloc = self.vkmtl.split('@implementation VKMTLBuffer\n', 1)[1].split('- (void)dealloc {', 1)[1].split('\n}', 1)[0]
+        self.assertLess(dealloc.index('if (_carryBuf) vkmtl_carry_drop(&g_carry, self);'), dealloc.index('munmap(_contents'))
+        self.assertLess(dealloc.index('vkmtl_carry_drop('), dealloc.index('_deallocator(_contents'))
 
     def test_queue_barrier_wire_numbers_agree_with_mtlvk(self):
         proto = (MTLVK / 'proto.rs').read_text()
@@ -320,9 +332,15 @@ class SimshimCarry(unittest.TestCase):
 
     def test_metalhostd_answers_and_decodes(self):
         self.assertRegex(self.vkmtl, r'- \(uint64_t\)gpuAddress\s*\{[^}]*\bvk_carry_handshake\(self\);')
-        hs = body({'v': self.vkmtl}, 'vk_carry_handshake')
-        self.assertIn('VKMTL_CARRY_DISPATCH_TYPE | VKMTL_CARRY_STRIDE', hs)
-        self.assertRegex(hs, r'__atomic_store_n\(&h->answered, 1, __ATOMIC_RELEASE\)')
+        self.assertIn('vkmtl_carry_answer(&g_carry, b, b->_contents, b->_length, t_client, &gpu, &b->_carryBuf)',
+                      body({'v': self.vkmtl}, 'vk_carry_handshake'))
+        self.assertEqual(len(re.findall(r'_carryBuf\s*=[^=]', self.vkmtl)), 0, 'only the handshake says which buffer asked')
+        # what vkmtl_carry_test.c cannot see: the app's words are read in one place
+        answer = body({'h': self.host}, 'vkmtl_carry_answer')
+        self.assertEqual(answer.count('vkmtl_copy_in(&h, contents, sizeof h);'), 1)
+        self.assertEqual(re.findall(r'\bto->(\w+) = |&to->(\w+), 1', answer),
+                         [('carried', ''), ('id', ''), ('workingSet', ''), ('maxBuffer', ''), ('offers', ''), ('', 'answered')])
+        self.assertEqual(answer.count('to->'), 6, 'the header is written, not read')
         # the carried dispatch type rewrites the encoder's VKMTL_C_CS_BEGIN payload, past {u32 kind, u32 size}
         self.assertIn('_beginAt = [_cb vkCommandsLength];', self.vkmtl)
         self.assertIn('[_cb vkPatchCommandsAt:_beginAt + 8 data:&v size:4]', self.vkmtl)
@@ -367,6 +385,7 @@ class SimshimCarry(unittest.TestCase):
                     out += [(kind, n.strip()) for n in names.split(',')]
             return out
         self.assertEqual(fields(self.carry, 'carry_failure'), fields(self.proto, 'vkmtl_carry_failure'))
+        self.assertEqual(fields((VKMTL.parent / 'vkmtl_failtime.h').read_text(), 'vkmtl_failtime_record'), fields(self.proto, 'vkmtl_carry_failure')[:3])
         size = {'uint64_t': 8, 'uint32_t': 4, 'char': 1}
         total = sum(size[k] * int((re.search(r'\[(\d+)\]', n) or [0, 1])[1]) for k, n in fields(self.carry, 'carry_failure'))
         self.assertEqual(total, 512)
@@ -377,28 +396,84 @@ class SimshimCarry(unittest.TestCase):
         done = self.vkmtl[self.vkmtl.index('- (void)finishWithStatus:'):]
         done = done[:done.index('\n}\n')]
         self.assertLess(done.index('vk_carry_failure_tell('), done.index('_status = st;'))
-        self.assertIn('if (!vkmtl_client_gone(_queue->_order.client)) vk_carry_failure_tell(', done, 'of an app that is gone nobody asks')
+        self.assertIn('if (!vkmtl_client_gone(_queue->_order.client)) vk_carry_failure_tell(_queue->_order.client, ', done,
+                      'of an app that is gone nobody asks')
         self.assertLess(done.index('vk_carry_failure_tell('), done.index('for (MTLCommandBufferHandler h in done)'))
         # a record in the making reads as none: 0 first, its number last
-        tell = self.vkmtl[self.vkmtl.index('static void vk_carry_failure_tell('):]
-        tell = tell[:tell.index('\n}\n')]
-        self.assertLess(tell.index('__atomic_store_n(&to->seq, 0,'), tell.index('memcpy(&to->start'))
-        self.assertLess(tell.index('memcpy(&to->start'), tell.index('__atomic_store_n(&to->seq, f.seq,'))
+        tell, told = body({'v': self.vkmtl}, 'vk_carry_failure_tell'), body({'h': self.host}, 'vkmtl_carry_tell')
+        self.assertLess(told.index('__atomic_store_n(&to->seq, 0,'), told.index('memcpy(&to->start'))
+        self.assertLess(told.index('memcpy(&to->start'), told.index('__atomic_store_n(&to->seq, seq,'))
         # metalhostd says that it writes them, without which no client looks for one
-        self.assertIn('if (h->id && b->_length >= VKMTL_CARRY_BUFFER_LENGTH) h->carried |= VKMTL_CARRY_FAILURES;',
-                      body({'v': self.vkmtl}, 'vk_carry_handshake'))
+        self.assertIn('if (id && length >= VKMTL_CARRY_BUFFER_LENGTH) carried |= VKMTL_CARRY_FAILURES;',
+                      body({'h': self.host}, 'vkmtl_carry_answer'))
+        # an app is told of its own and of no other's (vkmtl_carry_test.c)
+        self.assertLess(tell.index('if (!client) {'), tell.index('memcpy(f.text, why, n);'))
+        self.assertRegex(tell, r'if \(vkmtl_carry_tell\(&g_carry, client, &f, &asked\)\) return;[^}]*VKLOG\("pid %d is not told why ',
+                         'a record that reaches nobody is said')
+        # the client has the times in mach ticks: 24 MHz on a Mac, where a record in ns is never found
+        self.assertIn('.start = vkmtl_failtime_ticks(start, rate), .end = vkmtl_failtime_ticks(end, rate)', tell)
+        self.assertIn('vkmtl_failtime_rate(tb.numer, tb.denom)', body({'v': self.vkmtl}, 'vk_tick_rate'))
+        self.assertIn('vkmtl_failtime_apart(&last, vk_tick_rate(), t0, t1)', body({'v': self.vkmtl}, 'vk_failed_apart'))
+        find = body({'c': self.carry}, 'failure_find')
+        self.assertIn('vkmtl_failtime_find((const char*)[carry_buf contents] + kFailureAt, kFailures, sizeof *f, start, end, f)', find)
+        for side in (tell, body({'c': self.carry}, 'failure_find'), body({'c': self.carry}, 'cb_done')):
+            self.assertNotRegex(side, r'1e9|1000000000')
+        self.assertEqual(len(re.findall(r' vkmtl_failtime\.h vkmtl_fault\.h ', BUILD.read_text())), 2, 'both builds take the headers along')
         # work that a flush waits for is not the command's that comes after it (failed.rs has the test of what it is then)
-        flush = (MTLVK / 'conn/icbgpu.rs').read_text().split('fn icb_flush(', 1)[1].split('\n    }\n', 1)[0]
-        order = ['std::mem::replace(&mut self.at_command, failed::NO_COMMAND)', 'done.commit()', 'failed::on_gpu(done.error(), invalid_at)',
-                 'return Err(', 'self.at_command = at;']
-        at = [flush.index(s) for s in order]
-        self.assertEqual(at, sorted(at))
+        def in_order(file, function, *order):
+            text = (MTLVK / file).read_text().split('fn %s(' % function, 1)[1].split('\n    }\n', 1)[0]
+            for s in order:
+                self.assertIn(s, text, function)
+            at = [text.index(s) for s in order]
+            self.assertEqual(at, sorted(at), function)
+        in_order('conn/icbgpu.rs', 'icb_flush', 'std::mem::replace(&mut self.at_command, failed::NO_COMMAND)', 'work.commit()',
+                 'self.part_ended(&work, invalid_at)?;', 'self.at_command = at;')
+        in_order('conn/icbgpu.rs', 'part_ended', 'return Ok(());', 'failed::on_gpu(work.error(), invalid_at)',
+                 '(self.failed_code, self.at_command) = (code, command);', 'Err(')
+        # nor where the flush was not waited for and the command buffer goes on later (conn/hold.rs)
+        in_order('conn/hold.rs', 'go_on', '(self.at_command, self.failed_code, self.given_up) = (failed::NO_COMMAND, ',
+                 'self.part_ended(&part.work, recording.invalid_at)', 'self.record(')
+        in_order('conn.rs', 'record', 'for n in next..count {', 'self.at_command = n;', 'self.icb_flush(', 'next: n, count', 'self.hold(')
         # an encoder that goes on is its predecessor again, open for the commands that come
         goes_on = self.vkmtl.split('- (void)vkEncoderGoesOn {', 1)[1].split('\n}', 1)[0]
         self.assertRegex(goes_on, r'_nencs--;\s*_encs\[_nencs - 1\]\.end = VK_NO_COMMAND;')
         # every encoder's begin has its end
         self.assertEqual(self.vkmtl.count('vkEncoderBegins];'), 4)
         self.assertEqual(self.vkmtl.count('vkEncoderEnds];'), 4)
+
+    def test_the_encoder_at_fault_is_vkmtl_faults(self):
+        # what the header decides vkmtl_fault_test.c runs; here, that both sides ask it, and at every place
+        raised, seg = body({'v': self.vkmtl}, 'vk_raised'), body({'v': self.vkmtl}, 'vk_segments')
+        self.assertIn('if (t_replayed) vkmtl_fault_raised(&t_raised, (const void*)e, [t_replayed vkOpenEncoder]);', raised)
+        self.assertIn('e = g_raised_next(e);', raised, "CoreFoundation's own is called too")
+        self.assertIn('in:vkmtl_fault_caught(&t_raised, (const void*)e)];', seg)
+        self.assertLess(seg.index('vkmtl_fault_forget(&t_raised);'), seg.index('g_segments(self'))
+        self.assertLess(seg.index('cb->_cut = YES;'), seg.index('[cb vkRefuse:'))
+        self.assertEqual(self.vkmtl.count('_cut = '), 1, 'nothing else ends a replay')
+        self.assertRegex(self.vkmtl, r'vk_carry_failure_tell\(_queue->_order\.client, t0, t1, code, in,\s*vkmtl_fault_count\(_nencs, _cut\), why\);')
+        # an exception that is swallowed within a replay is forgotten
+        for name in ('vk_xi_obj', 'vk_nil_set'):
+            catch = body({'v': self.vkmtl}, name).split('@catch', 1)[1]
+            self.assertIn('vkmtl_fault_forget(&t_raised);', catch, name)
+        self.assertEqual(self.vkmtl.count('@catch'), 4, 'a new one: does the replay go on after it?')
+        self.assertIn('vkmtl_fault_pick(v[0], v[1], (uint32_t)[infos count])', body({'c': self.carry}, 'cb_infos'))
+        self.assertLess(seg.index('t_replayed = cb;'), seg.index('g_segments(self'))
+        self.assertEqual(seg.count('t_replayed = outer;'), 2, 'on both ways out')
+        self.assertIn('g_raised_next = objc_setExceptionPreprocessor(vk_raised);', body({'v': self.vkmtl}, 'vk_segments_hook'))
+        self.assertEqual(self.vkmtl.count('objc_setExceptionPreprocessor('), 1)
+        self.assertIn('- (void)vkRefuse:(const char*)why { [self vkRefuse:why in:[self vkOpenEncoder]]; }', self.vkmtl)
+
+    @unittest.skipUnless(shutil.which('cc'), 'no host C compiler')
+    def test_what_both_sides_work_out_alike(self):
+        """an app finds its own record at every clock rate, and the encoder at fault is the one an exception was raised in"""
+        for name in ('vkmtl_failtime_test', 'vkmtl_fault_test', 'vkmtl_carry_test', 'vkmtl_sparse_shim_test'):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                subprocess.run(['cc', '-std=gnu11', '-O1', '-g', '-Wall', '-Werror', '-fsanitize=address,undefined', '-o', d + '/test',
+                                VKMTL.parent / (name + '.c'), '-lpthread'], check=True)
+                r = subprocess.run([d + '/test'], capture_output=True, text=True, timeout=60)
+                passed = 'vkmtl_sparse_shim: all passed\n' if 'sparse' in name else name + ': PASS\n'
+                self.assertEqual((r.returncode, r.stdout), (0, passed), r.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

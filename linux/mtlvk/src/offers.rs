@@ -1,6 +1,8 @@
 //! What the GPU offers beyond the floor, for the queries an app asks a device before it uses a feature
 //! (`supportsBCTextureCompression` and the like): HELLO's last word, OFFERS_* of proto.rs. Each bit is read from Vulkan's
 //! own queries of the device in use, never from its name, so a GPU without a feature answers without it by itself.
+use std::sync::OnceLock;
+
 use ash::vk;
 use metal2vulkan_runtime::Device;
 
@@ -42,6 +44,8 @@ struct Queries<'a> {
     features: &'a dyn Fn(vk::Format) -> vk::FormatFeatureFlags,
     /// the sample counts of a 2D colour attachment
     samples: &'a dyn Fn(vk::Format) -> vk::SampleCountFlags,
+    /// the bytes of tile memory of a pass with several samples a pixel (`tile_memory`)
+    tile_memory: u32,
 }
 
 impl Queries<'_> {
@@ -58,6 +62,8 @@ impl Queries<'_> {
             // InterpolateAtOffset and the others need sampleRateShading
             | on(OFFERS_PULL_MODEL, self.core.sample_rate_shading == vk::TRUE)
             | on(OFFERS_MSAA32, FLOAT32.iter().chain(&INT32).all(four))
+            | on(OFFERS_TILE_48K, self.tile_memory >= 48 << 10)
+            | on(OFFERS_TILE_64K, self.tile_memory >= 64 << 10)
     }
 }
 
@@ -103,6 +109,18 @@ fn barycentric(native: bool, accept: Option<&[u8]>, extension: bool) -> bool {
     }
 }
 
+/// The bytes of tile memory that a pass with several samples a pixel has, 32, 48 or 64 KB: the native driver's answer for
+/// this GPU and kernel, and 32 KB where it gives none. A client reads the same number from HELLO's word (simshim_features.h
+/// `shim_tile_memory`), so the tile size it tells an app is the one conn/tile.rs works out.
+pub fn tile_memory(device: &Device) -> u32 {
+    static MEMORY: OnceLock<u32> = OnceLock::new();
+    *MEMORY.get_or_init(|| tile_step(device.native_tile_memory()))
+}
+
+fn tile_step(memory: Option<u32>) -> u32 {
+    [64 << 10, 48 << 10].into_iter().find(|&step| memory >= Some(step)).unwrap_or(32 << 10)
+}
+
 fn read(device: &Device) -> u32 {
     let raw = device.raw();
     let (vk, gpu) = (raw.instance, raw.physical_device);
@@ -120,6 +138,7 @@ fn read(device: &Device) -> u32 {
             unsafe { vk.get_physical_device_image_format_properties(gpu, f, vk::ImageType::TYPE_2D, vk::ImageTiling::OPTIMAL, usage, vk::ImageCreateFlags::empty()) }
                 .map_or(vk::SampleCountFlags::empty(), |p| p.sample_counts)
         },
+        tile_memory: tile_memory(device),
     }
     .word()
 }
@@ -138,6 +157,7 @@ mod tests {
             barycentric,
             features: &|f| if Some(f) == unfiltered { F::SAMPLED_IMAGE } else { F::SAMPLED_IMAGE | F::SAMPLED_IMAGE_FILTER_LINEAR },
             samples: &|f| if Some(f) == single { vk::SampleCountFlags::TYPE_1 } else { vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4 },
+            tile_memory: 32 << 10,
         }
         .word()
     }
@@ -174,6 +194,27 @@ mod tests {
         }
         for f in FLOAT32.into_iter().chain(INT32) {
             assert_eq!(of(true, true, true, None, Some(f)), ALL & !OFFERS_MSAA32, "{}", f.as_raw());
+        }
+    }
+
+    /// a driver without the answer, or with less than a step, gets the step below; no step is past what the driver has
+    #[test]
+    fn the_tile_memory_of_the_word_is_the_drivers() {
+        for (memory, step, bits) in [
+            (None, 32, 0),
+            (Some(0), 32, 0),
+            (Some(32 << 10), 32, 0),
+            (Some((48 << 10) - 1), 32, 0),
+            (Some(48 << 10), 48, OFFERS_TILE_48K),
+            (Some(64 << 10), 64, OFFERS_TILE_48K | OFFERS_TILE_64K),
+            (Some(96 << 10), 64, OFFERS_TILE_48K | OFFERS_TILE_64K),
+        ] {
+            let tile_memory = tile_step(memory);
+            assert_eq!(tile_memory, step << 10, "{memory:?}");
+            let none = &|_| vk::FormatFeatureFlags::empty();
+            let one = &|_| vk::SampleCountFlags::TYPE_1;
+            let queries = Queries { core: Default::default(), barycentric: false, features: none, samples: one, tile_memory };
+            assert_eq!(queries.word(), OFFERS_QUERY_LOD | bits, "{memory:?}");
         }
     }
 

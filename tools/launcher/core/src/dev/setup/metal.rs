@@ -41,6 +41,8 @@ const NATIVE_CONFIG: &str = "- plugin: native
 const SHIM_C: &str = include_str!("../../../../../../build/metal-shim.c");
 /// Parks a tool after start-up so oncc.py runs each request in a fork of it (tests/metal/native/oncc.py)
 const ZYGOTE_C: &str = include_str!("../../../../../../build/oncc-zygote.c");
+/// What [`build_shim`] makes, and from what
+const SHIMS: [(&str, &str); 2] = [("libmetalshim.dylib", SHIM_C), ("liboncczygote.dylib", ZYGOTE_C)];
 const DVIEW: &str = "/Volumes/SystemRoot";
 
 pub fn metal_dir() -> PathBuf {
@@ -214,8 +216,38 @@ fn macos_sdk() -> Option<PathBuf> {
 /// Compiles `build/metal-shim.c` into `<dst>/libmetalshim.dylib` and `build/oncc-zygote.c` into
 /// `<dst>/liboncczygote.dylib` (macOS ARCH) using clang + ld64.lld + MacOSX.sdk.
 pub fn build_shim(dst: &Path, arch: &str, say: Say) -> Result<()> {
-    build_dylib(dst, arch, SHIM_C, "libmetalshim.dylib", say)?;
-    build_dylib(dst, arch, ZYGOTE_C, "liboncczygote.dylib", say)
+    for (name, source) in SHIMS {
+        build_dylib(dst, arch, source, name, say)?;
+        // only now: a build that was interrupted is made again
+        std::fs::write(shim_source(dst, name), source)?;
+    }
+    Ok(())
+}
+
+/// The source that the dylib NAME in DIR was built from
+fn shim_source(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.source"))
+}
+
+/// Whether DIR has the dylibs of [`build_shim`] as this version makes them: a toolchain that an older version installed
+/// has that version's
+fn has_current_shims(dir: &Path) -> bool {
+    SHIMS.iter().all(|(name, source)| dir.join(name).is_file() && std::fs::read(shim_source(dir, name)).is_ok_and(|s| s == source.as_bytes()))
+}
+
+/// Brings the dylibs of the installed toolchain DIR to this version with BUILD. Where that fails, for want of a
+/// MacOSX.sdk say, an older version's stay: the compiler works with them, only without what is new. The first one is all
+/// it needs, and all that a toolchain from before the second one has.
+fn renew_shims(dir: &Path, build: impl FnOnce(Say) -> Result<()>, say: Say) -> Result<()> {
+    if has_current_shims(dir) {
+        return Ok(());
+    }
+    say("== metal: build shim");
+    match build(&mut *say) {
+        Err(e) if dir.join(SHIMS[0].0).is_file() => say(&format!("metal: {e:#}. The libraries of an older version stay; run this again to renew them")),
+        other => other?,
+    }
+    Ok(())
 }
 
 fn build_dylib(dst: &Path, arch: &str, source: &str, name: &str, say: Say) -> Result<()> {
@@ -223,7 +255,7 @@ fn build_dylib(dst: &Path, arch: &str, source: &str, name: &str, say: Say) -> Re
     let sdk = macos_sdk().context("no MacOSX.sdk found (run x86sim dev setup sdks, or dev setup sdk with an Xcode.xip)")?;
     let src = dst.join(format!(".{name}.c"));
     std::fs::write(&src, source)?;
-    let out = dst.join(name);
+    let (out, new) = (dst.join(name), dst.join(format!(".{name}.new")));
     let mut c = tc_command("clang");
     c.arg("-fuse-ld=lld");
     let ld = sdk_bundle().join("toolset/bin/ld64.lld");
@@ -232,12 +264,19 @@ fn build_dylib(dst: &Path, arch: &str, source: &str, name: &str, say: Say) -> Re
     }
     c.args(["-isysroot"])
         .arg(&sdk)
-        .args(["-target", target, "-dynamiclib", "-O1", "-Wno-unused-command-line-argument", "-o"])
+        .args(["-target", target, "-dynamiclib", "-install_name"])
         .arg(&out)
+        .args(["-O1", "-Wno-unused-command-line-argument", "-o"])
+        .arg(&new)
         .arg(&src);
     let rc = stream(c, say);
     let _ = std::fs::remove_file(&src);
-    anyhow::ensure!(rc? == 0 && out.is_file(), "compiling {name} failed");
+    // the one that is there stays until the new one is whole: a compile that fails removes what it was to write
+    if !(rc? == 0 && new.is_file()) {
+        let _ = std::fs::remove_file(&new);
+        bail!("compiling {name} failed");
+    }
+    std::fs::rename(&new, &out)?;
     Ok(())
 }
 
@@ -293,10 +332,7 @@ pub fn install(build: Option<&str>, native: bool, arch: Option<&str>, say: Say) 
 
     let upgrade = has_metal_bin(&dest);
     if upgrade {
-        if !dest.join("libmetalshim.dylib").is_file() || !dest.join("liboncczygote.dylib").is_file() {
-            say("== metal: build shim");
-            build_shim(&dest, arch, say)?;
-        }
+        renew_shims(&dest, |say| build_shim(&dest, arch, say), say)?;
         if !native || has_native_files(&dest) {
             if native {
                 configure_native(&dest)?;
@@ -932,6 +968,46 @@ mod tests {
         for path in config.lines().filter_map(|s| s.strip_prefix("  path: ")) {
             assert!(t.0.join(path).is_file());
         }
+    }
+
+    #[test]
+    fn shims_of_another_version_are_built_again() {
+        let dir = std::env::temp_dir().join(format!("isim-shims-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, _) in SHIMS {
+            assert!(!has_current_shims(&dir)); // missing
+            std::fs::write(dir.join(name), "dylib").unwrap();
+        }
+        assert!(!has_current_shims(&dir)); // from a version that left no source
+        for (name, source) in SHIMS {
+            std::fs::write(shim_source(&dir, name), source).unwrap();
+        }
+        assert!(has_current_shims(&dir));
+        std::fs::write(shim_source(&dir, "liboncczygote.dylib"), "older").unwrap();
+        assert!(!has_current_shims(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn older_shims_stay_where_new_ones_cannot_be_built() {
+        fn fails(_: Say) -> Result<()> {
+            bail!("no SDK")
+        }
+        let dir = std::env::temp_dir().join(format!("isim-shims-stay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(renew_shims(&dir, fails, &mut |_| {}).is_err()); // nothing to go on with
+        for (name, _) in SHIMS {
+            std::fs::write(dir.join(name), "older").unwrap(); // the first one alone will do
+            let mut said = String::new();
+            renew_shims(&dir, fails, &mut |s| said += s).unwrap();
+            assert!(said.contains("no SDK") && said.contains("stay"));
+        }
+        for (name, source) in SHIMS {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"older");
+            std::fs::write(shim_source(&dir, name), source).unwrap();
+        }
+        renew_shims(&dir, |_| unreachable!(), &mut |_| {}).unwrap(); // this version's: no build
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

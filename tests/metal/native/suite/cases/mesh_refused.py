@@ -16,17 +16,17 @@ using M = mesh<V, %(type)s, 3, %(count)s, topology::%(topology)s>;
     V v; v.pos = float4(t == 1 ? 3 : -1, t == 2 ? 3 : -1, 0.5, 1); %(vset)s m.set_vertex(t, v); m.set_index(t, t);
     if (t == 0) { %(pset)s m.set_primitive_count(1); } }
 """
-OUTPUTS = "mesh outputs that are not imported: "
+OUTPUTS = "mesh outputs that are not imported: [[render_target_array_index]] or [[viewport_array_index]] here (mesh_tess.md): "
 PRIMITIVE = "struct P { uint n [[%s]]; };"
 SCENES = {
     "point": ("points without [[point_size]]", dict(topology="point"), "unsupported mesh topology point"),
     "layers": ("86 triangles that may each have a [[render_target_array_index]] of its own",
                dict(count="86", primitive=PRIMITIVE % "render_target_array_index", type="P", vset="P p; p.n = t; m.set_primitive(t, p);"),
-               OUTPUTS + "[[render_target_array_index]]"),
+               OUTPUTS + "layers that may differ between the primitives of a threadgroup take 3 x 86 vertices, and the hardware holds 256"),
     "layer_clip": ("eight clip distances and a [[viewport_array_index]]",
                    dict(field="float clip [[clip_distance]] [8];", vset="for (uint k = 0; k < 8; k++) v.clip[k] = 1;",
                         primitive=PRIMITIVE % "viewport_array_index", type="P", pset="P p; p.n = 0; m.set_primitive(0, p);"),
-                   OUTPUTS + "[[render_target_array_index]]"),
+                   OUTPUTS + "no output word is left beside 8 clip distances"),
     "viewport_range": ("[[viewport_array_index]] 1, whose viewport's depth range ends at 1.5",
                        dict(primitive=PRIMITIVE % "viewport_array_index", type="P", pset="P p; p.n = 1; m.set_primitive(0, p);"),
                        "a draw with Viewport is not built", True),

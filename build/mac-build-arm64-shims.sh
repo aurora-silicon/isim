@@ -7,6 +7,7 @@
 # metalhostd (+vkmtl), iosurfaced, mtlprobe, spawnprobe (tools/native/lean/arm64), openurl, simbridge, netconfig, fpsim2host, nisimhost, bluetoothsim, fseventsd, mmhost, pairsimhost. Output under host/<name>/arm64/ (mksimdevice picks
 # them up).
 # Usage: build/mac-build-arm64-shims.sh [simshim swiftmetal metalfx simax simnet simmotion simcam simbg simaudio simfb indigohid simhid metalhostd iosurfaced mtlprobe openurl netconfig fpsim2host nisimhost bluetoothsim fseventsd mmhost pairsimhost simswt xcrt ideagent coremlc simbridge]
+# metalhostd, simshim: build/lost_texts.py ends the build where the compiler has left out a check with its message.
 # Platforms 1: X86SIM_PLATFORM=tvos|watchos builds the same for the tvOS / watchOS simulator (dyld_sim takes only
 # Mach-Os of its own platform) into host/<name>/arm64-tvos|arm64-watchos (default ios: host/<name>/arm64).
 set -e
@@ -48,11 +49,11 @@ for w in $what; do case $w in
 simshim)
 	# MTLIO's LZFSE: Apple's open-source reference lzfse (BSD-3-Clause, its LICENSE beside it), the arm64jit copy
 	LZFSE="lzfse_decode lzfse_decode_base lzfse_encode lzfse_encode_base lzfse_fse lzvn_decode_base lzvn_encode_base"
-	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c simshim_haptics.c simshim_arkit.c simshim_ringtone.c simshim_nfc.c simshim_touchtrace.c simshim_residency.c simshim_respond.c simshim_respond.h simshim_sizes.c simshim_mtl4.m simshim_mtl4_types.m simshim_mtl4_archive.c simshim_mtl4_archive.h simshim_link.m simshim_carry.m simshim_blit.m simshim_reflect.m simshim_reflect.h simshim_present.m simshim_present.h simshim_coverage.m simshim_coverage.h simshim_tile.m simshim_tilestream.h simshim_mesh.m simshim_meshstream.h simshim_meshcc.h simshim_a64.h simshim_real.h simshim_userapp.h simshim_features.h simshim_etc.h simshim_icb.m simshim_icbwire.h simshim_mtlio.m simshim_mtlio_codec.c simshim_mtlio_codec.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h -C "$X/linux/arm64jit/third_party" lzfse -C "$X/host/metalhostd" vkmtl_ibcarry.h vkmtl_sparse_carrier.h vkmtl_sparse_shim.h |
+	tar cf - -C "$X/host/simshim/compat" simshim.c simshim_net.c simshim_abort.c simshim_xct.c simshim_haptics.c simshim_arkit.c simshim_ringtone.c simshim_nfc.c simshim_touchtrace.c simshim_residency.c simshim_respond.c simshim_respond.h simshim_sizes.c simshim_pipelines.m simshim_lane.h simshim_rows.c simshim_rows.h simshim_mtl4.m simshim_mtl4_types.m simshim_mtl4_archive.c simshim_mtl4_archive.h simshim_link.m simshim_carry.m simshim_blit.m simshim_reflect.m simshim_reflect.h simshim_present.m simshim_present.h simshim_coverage.m simshim_coverage.h simshim_tile.m simshim_tilestream.h simshim_mesh.m simshim_meshstream.h simshim_meshcc.h simshim_a64.h simshim_real.h simshim_userapp.h simshim_features.h simshim_etc.h simshim_icb.m simshim_icbwire.h simshim_mtlio.m simshim_mtlio_codec.c simshim_mtlio_codec.h -C "$X/host/simshim/diag" oslogdiag.m diagpath.h -C "$X/linux/arm64jit/third_party" lzfse -C "$X/host/metalhostd" vkmtl_copy.h vkmtl_failtime.h vkmtl_fault.h vkmtl_ibcarry.h vkmtl_sparse_carrier.h vkmtl_sparse_shim.h |
 	build a64sh "$X/host/simshim/arm64$SUF/compat/libsimshim.dylib" "
 		$CC -O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations -fno-objc-arc -c -o tile.o simshim_tile.m &&
 		cc() { $CC -O1 -Wall -Wno-unused-variable -Wno-deprecated-declarations \"\$@\"; } &&
-		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -o haptics.o simshim_haptics.c && cc -c -o arkit.o simshim_arkit.c && cc -c -o ringtone.o simshim_ringtone.c && cc -c -o nfc.o simshim_nfc.c && cc -c -o touchtrace.o simshim_touchtrace.c && cc -c -o residency.o simshim_residency.c && cc -c -o respond.o simshim_respond.c && cc -c -o sizes.o simshim_sizes.c && cc -c -o mtl4archive.o simshim_mtl4_archive.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
+		cc -c -o simshim.o simshim.c && cc -c -o simshim_net.o simshim_net.c && cc -c -o abort.o simshim_abort.c && cc -c -o xct.o simshim_xct.c && cc -c -o haptics.o simshim_haptics.c && cc -c -o arkit.o simshim_arkit.c && cc -c -o ringtone.o simshim_ringtone.c && cc -c -o nfc.o simshim_nfc.c && cc -c -o touchtrace.o simshim_touchtrace.c && cc -c -o residency.o simshim_residency.c && cc -c -o respond.o simshim_respond.c && cc -c -o sizes.o simshim_sizes.c && cc -fobjc-arc -c -o pipelines.o simshim_pipelines.m && cc -c -o rows.o simshim_rows.c && cc -c -o mtl4archive.o simshim_mtl4_archive.c && cc -c -DSIMSHIM_OSLOG -o oslog.o oslogdiag.m &&
 		cc -fobjc-arc -c -o mtl4types.o simshim_mtl4_types.m && cc -fobjc-arc -Wno-objc-protocol-property-synthesis -c -o mtl4.o simshim_mtl4.m && cc -fobjc-arc -c -o present.o simshim_present.m && cc -fobjc-arc -c -o coverage.o simshim_coverage.m && cc -fno-objc-arc -c -o mesh.o simshim_mesh.m && cc -fno-objc-arc -c -o icb.o simshim_icb.m &&
 		cc -fobjc-arc -c -o mtlio.o simshim_mtlio.m && cc -fvisibility=hidden -c -o mtlio_codec.o simshim_mtlio_codec.c &&
 		cc -fobjc-arc -Wno-objc-protocol-property-synthesis -c -o link.o simshim_link.m &&
@@ -64,8 +65,16 @@ simshim)
 			tile.o \
 			-Wl,-U,'_OBJC_CLASS_\$_MTLAccelerationStructureDescriptor' -Wl,-U,'_OBJC_METACLASS_\$_MTLAccelerationStructureDescriptor' \
 			-Wl,-U,'_OBJC_CLASS_\$_MTLType' -Wl,-U,'_OBJC_METACLASS_\$_MTLType' \
-			-o libsimshim.dylib simshim.o simshim_net.o oslog.o abort.o xct.o haptics.o arkit.o ringtone.o nfc.o touchtrace.o residency.o respond.o sizes.o mtl4archive.o mtl4types.o mtl4.o present.o coverage.o mesh.o icb.o mtlio.o mtlio_codec.o link.o carry.o blit.o reflect.o \
-			$(printf '%s.o ' $LZFSE)" ;;
+			-o libsimshim.dylib simshim.o simshim_net.o oslog.o abort.o xct.o haptics.o arkit.o ringtone.o nfc.o touchtrace.o residency.o respond.o sizes.o pipelines.o rows.o mtl4archive.o mtl4types.o mtl4.o present.o coverage.o mesh.o icb.o mtlio.o mtlio_codec.o link.o carry.o blit.o reflect.o \
+			$(printf '%s.o ' $LZFSE) &&
+		(for f in *.c *.m; do
+			case \$f in
+			oslogdiag.m) a=-DSIMSHIM_OSLOG ;;
+			simshim_pipelines.m | simshim_mtl4.m | simshim_mtl4_types.m | simshim_present.m | simshim_coverage.m | simshim_mtlio.m | simshim_link.m | simshim_carry.m) a=-fobjc-arc ;;
+			*) a= ;;
+			esac
+			cc \$a -E -o \${f%.*}.i \$f || exit 1
+		done) && python3 $X/build/lost_texts.py libsimshim.dylib *.i" ;;
 swiftmetal)
 	# the part of Swift's Metal overlay a device SDK's libswiftMetal has and the runtime's lacks (the MTL4 / MTLTensor
 	# functions and a few more), for apps the launcher converts: host/simshim/swiftmetal/build.sh, Swift built with the
@@ -149,10 +158,13 @@ metalhostd)
 	# arm64 sim target. Runs under the A64 JIT; talks to native mtlvk.
 	# Each object under a fixed name: one clang call for both sources names its objects at random, and their paths
 	# reach the debug map and the UUID, so no two builds were the same.
-	tar cf - -C "$X/host/metalhostd" vkmtl.m vkmtl_proto.h vkmtl_reach.h vkmtl_link.h vkmtl_places.h vkmtl_runs.h vkmtl_client.h vkmtl_ibcarry.h vkmtl_sparse_carrier.h vkmtl_sparse_shim.h metalhostd.m -C "$X/host/simshim/compat" simshim_icbwire.h simshim_meshstream.h simshim_tilestream.h simshim_features.h -C "$X/host/iosurfaced" surf_work.h | build_exe a64mtl "$X/host/metalhostd/arm64$SUF/metalhostd" "\
+	tar cf - -C "$X/host/metalhostd" vkmtl.m vkmtl_proto.h vkmtl_reach.h vkmtl_link.h vkmtl_places.h vkmtl_runs.h vkmtl_client.h vkmtl_copy.h vkmtl_carry.h vkmtl_failtime.h vkmtl_fault.h vkmtl_ibcarry.h vkmtl_sparse_carrier.h vkmtl_sparse_shim.h metalhostd.m -C "$X/host/simshim/compat" simshim_icbwire.h simshim_meshstream.h simshim_tilestream.h simshim_features.h -C "$X/host/iosurfaced" surf_work.h | build_exe a64mtl "$X/host/metalhostd/arm64$SUF/metalhostd" "\
 		$CC -O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new -fno-objc-arc -c -o metalhostd.o metalhostd.m && \
 		$CC -O1 -g -Wall -Wno-deprecated-declarations -Wno-unguarded-availability-new -fno-objc-arc -c -o vkmtl.o vkmtl.m && \
-		$CC -framework Foundation -framework Metal -framework IOSurface -lobjc -o metalhostd metalhostd.o vkmtl.o" ;;
+		$CC -framework Foundation -framework Metal -framework IOSurface -lobjc -o metalhostd metalhostd.o vkmtl.o && \
+		$CC -O1 -Wno-deprecated-declarations -fno-objc-arc -E -o metalhostd.i metalhostd.m && \
+		$CC -O1 -Wno-deprecated-declarations -fno-objc-arc -E -o vkmtl.i vkmtl.m && \
+		python3 $X/build/lost_texts.py metalhostd *.i" ;;
 iosurfaced)
 	# Foundation + IOKit (IOCFSerialize), not IOSurface.framework.
 	tar cf - -C "$X/host/iosurfaced" iosurfaced.m surf_work.h | build_exe a64ios "$X/host/iosurfaced/arm64$SUF/iosurfaced" "\

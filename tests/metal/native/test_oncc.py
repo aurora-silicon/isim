@@ -1,5 +1,6 @@
 """CPU tests of the on-device compiler worker: the socket protocol, cache and refusals, with no Darling or Apple tools."""
 import contextlib
+import errno
 from hashlib import sha256
 import io
 import os
@@ -104,6 +105,8 @@ class OnccTests(unittest.TestCase):
         events = []
 
         class Shell:
+            hung = False
+
             def __init__(self, darling, env, **_):
                 self.up = True
                 events.append("shell")
@@ -164,6 +167,8 @@ class OnccTests(unittest.TestCase):
         events = []
 
         class Shell:
+            hung = False
+
             def __init__(self, darling, env, **_):
                 self.up = True
 
@@ -277,6 +282,13 @@ class OnccTests(unittest.TestCase):
             before = len(runs)
             tool(2, "metal", "-c", "in", "-o", "a"), tool(2, "metal", "-c", "in", "-o", "a")
             self.assertEqual(len(runs), before + 2)
+            # where only new processes may run a tool, what a fork may have written is not taken, and is replaced
+            (dirs[2] / "in").write_text("again")
+            first = tool(2, "metallib", "in", "-o", "a")
+            with oncc.new_processes():
+                second = tool(2, "metallib", "in", "-o", "a")
+            self.assertNotEqual(first, second)
+            self.assertEqual(tool(2, "metallib", "in", "-o", "a"), second)
 
     def test_the_cache_is_bounded_over_every_version(self):
         root, keys = self.root / "cache", [sha256(b"%d" % i).digest() for i in range(12)]
@@ -312,7 +324,7 @@ class OnccTests(unittest.TestCase):
         for d in (tools, mesa, tc / "bin", tc / "lib/applegpu-nt"):
             d.mkdir(parents=True)
         names = ("asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib",
-                 "libmetalshim.dylib", "lib/applegpu-nt/a.metallib")
+                 "libmetalshim.dylib", "liboncczygote.dylib", "lib/applegpu-nt/a.metallib")
         for name in names:
             (tc / name).write_bytes(name.encode())
 
@@ -430,11 +442,11 @@ class OnccTests(unittest.TestCase):
         for name in ("libmetalshim.dylib", "liboncczygote.dylib", "bin/metallib", "bin/applegpu-nt"):
             (tc / name).write_bytes(b"")
         log = self.root / "darling.log"
-        # `darling shell /bin/bash --noprofile --norc -c CMD` with a fake tool: a parked one answers "rc -1", then
-        # writes its output in each request directory; a shell answers every command line.
+        # `darling shell /bin/bash --noprofile --norc -c CMD` with a fake tool: a parked one writes the output of its
+        # run ahead, answers "rc -1", then writes its output in each request directory; a shell answers every line.
         fake = self.root / "darling.py"
         fake.write_text(f"ROOT = {str(self.root) + os.sep!r}\n" + r"""
-import os, shlex, sys
+import os, shlex, subprocess, sys, time
 log = open(sys.argv[1], "a")
 if sys.argv[2] == "shutdown":
     log.write("shutdown\n")
@@ -442,6 +454,11 @@ if sys.argv[2] == "shutdown":
 # as Darling's first boot of a missing prefix (only this test's own): it is set up, and launchctl opens its job
 # overrides database with O_CREAT
 prefix = os.environ.get("DPREFIX", "")
+def told(name):  # what a test wrote for this fake: how a run ahead ends, a tool's exit status in a fork, or in a new process
+    try:
+        return open(os.path.join(ROOT, "told-" + name)).read()
+    except FileNotFoundError:
+        return ""
 if prefix.startswith(ROOT) and not os.path.exists(prefix):
     os.makedirs(os.path.join(prefix, "private/var/db/launchd.db/com.apple.launchd"))
     open(os.path.join(prefix, "private/var/db/launchd.db/com.apple.launchd/overrides.plist"), "w").close()
@@ -450,24 +467,49 @@ if "ONCC_ZYGOTE_PARK=" in cmd:
     setup, tool = cmd.split(" exec ", 1)
     env = dict(w.split("=", 1) for w in shlex.split(setup.split("&&", 1)[1]) if "=" in w)
     words = shlex.split(tool)
-    log.write(f"park {os.path.basename(words[0])} {env['ONCC_ZYGOTE_PARK']} {env['ONCC_ZYGOTE_ERR']}\n")
+    ahead, mode = env.get("ONCC_ZYGOTE_WARM", "").replace("/Volumes/SystemRoot", "", 1), told("ahead")
+    log.write(f"park {os.path.basename(words[0])} {env['ONCC_ZYGOTE_PARK']} {env['ONCC_ZYGOTE_ERR']}{' warm' * bool(ahead)}\n")
     log.flush()
+    if ahead and mode == "exits":
+        sys.exit(254)
+    if ahead and mode != "writes nothing":
+        script, library = (open(os.path.join(ahead, n), "rb").read() for n in env["ONCC_ZYGOTE_PARK"].split(":"))
+        assert b'"compute_function":"k"' in script and library.startswith(b"forked \xde\xc0\x17\x0b"), (script, library)
+        open(os.path.join(ahead, words[words.index("-o") + 1]), "wb").write(b"object")
     print("rc -1", flush=True)
     for line in sys.stdin:
         where = line.rstrip("\n").replace("/Volumes/SystemRoot", "", 1)
         data = b"".join(open(os.path.join(where, n), "rb").read() for n in env["ONCC_ZYGOTE_PARK"].split(":"))
         open(os.path.join(where, words[words.index("-o") + 1]), "wb").write(b"forked " + data)
-        log.write(f"fork {os.path.basename(where)}\n")
+        log.write(f"fork {os.path.basename(where).split('.')[0]}\n")
         log.flush()
-        print("rc 0", flush=True)
+        rc = told(os.path.basename(words[0])) or "0"
+        if rc == "hangs":  # in the container: out of reach of a signal to this process, whose pipes it has too
+            subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read(); open(sys.argv[1], 'a').write('ended\\n')",
+                              sys.argv[1]], start_new_session=True)
+            time.sleep(600)
+        if rc == "1":
+            open(os.path.join(where, env["ONCC_ZYGOTE_ERR"]), "w").write("error: no fork likes it")
+        print("rc " + rc, flush=True)
 else:
     for line in sys.stdin:
         rc = 0
         if line.startswith("[ -f /Volumes/SystemRoot/"):
             rc = int(not os.path.isfile(shlex.split(line)[2].replace("/Volumes/SystemRoot", "", 1)))
         else:
-            log.write("version\n" if line.rstrip().endswith("--version") else "spawn\n")
+            tool = not line.rstrip().endswith("--version")
+            log.write("spawn\n" if tool else "version\n")
             log.flush()
+            if tool and (rc := int(told("new") or 0)):
+                open(shlex.split(line)[-1].replace("2>/Volumes/SystemRoot", "", 1), "w").write("error: no tool likes it")
+            elif tool and told("bad"):  # a linker that writes a library, and a compiler that does not take the one told
+                words = [w.replace("/Volumes/SystemRoot", "", 1) for w in shlex.split(line)]
+                output = os.path.join(words[1], "pipeline.metallib")
+                if os.path.basename(words[words.index("exec") + 1]) == "metallib":
+                    open(output, "w").write("linked")
+                elif open(output).read() == told("bad"):
+                    rc = 1
+                    open(words[-1][2:], "w").write("error: bad library")
         print(f"rc {rc}", flush=True)
 """)
         return tc, fake, log
@@ -491,15 +533,341 @@ else:
         pool.tool(self.root, "metallib", "-o", "x")
         self.assertEqual((dirs[0] / "out.gpubin").read_bytes(), b"forked script-alib")
         self.assertEqual((dirs[1] / "out.gpubin").read_bytes(), b"forked script-blib")
+        # applegpu-nt compiles an empty kernel before it parks, in a library this toolchain's metallib makes once
         self.assertEqual(log.read_text().splitlines(), [
-            "version", "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err",
+            "version", "park metallib compute.air .metallib.err", "fork warm",
+            "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err warm",
             "fork a", "fork b", "spawn"])
+        self.assertEqual([p.name for p in (self.root / "work/parked").iterdir()], ["tmp"])
         pool.rest()
         pool.tool(dirs[0], "applegpu-nt", "-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
         # a rest stops the parked tool with the container; the next request parks it again
-        self.assertEqual(log.read_text().splitlines()[5:], [
-            "shutdown", "version", "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err",
+        self.assertEqual(log.read_text().splitlines()[7:], [
+            "shutdown", "version", "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err warm",
             "fork a"])
+
+    def forking(self):
+        """A pool with fake tools: (pool, its log as a function, a compile in a directory of that name)."""
+        tc, fake, log = self.fake_darling()
+        (self.root / "work").mkdir(mode=0o700)
+        pool = oncc.Darling([sys.executable, str(fake), str(log)], tc, 2, 10, self.root / "work", park=True)
+        self.addCleanup(pool.close)
+
+        def compile_in(name):
+            d = self.root / name
+            d.mkdir()
+            (d / "pipeline.mtlp-json").write_bytes(b"script")
+            (d / "pipeline.metallib").write_bytes(b"lib")
+            pool.tool(d, "applegpu-nt", "-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
+            return (d / "out.gpubin").read_bytes() if (d / "out.gpubin").exists() else None
+
+        return pool, lambda: log.read_text().splitlines(), compile_in
+
+    def test_a_tool_that_cannot_compile_ahead_parks_without(self):
+        parks = "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err"
+        for name, answer, warm in (("ahead", "exits", [parks + " warm"]), ("ahead", "writes nothing", [parks + " warm"]),
+                                   ("metallib", "1", [])):
+            with self.subTest(name=name, answer=answer), TemporaryDirectory(dir=self.root) as root, \
+                    unittest.mock.patch.object(self, "root", Path(root)):
+                (self.root / f"told-{name}").write_text(answer)
+                pool, log, compile_in = self.forking()
+                self.assertEqual(compile_in("a"), b"forked scriptlib")
+                lines = ["version", "park metallib compute.air .metallib.err", "fork warm", *warm, parks, "fork a"]
+                self.assertEqual(log(), lines)
+                pool.unpark()  # it is not tried again for the next tool that parks
+                self.assertEqual(compile_in("b"), b"forked scriptlib")
+                lines += [parks, "fork b"]
+                self.assertEqual(log(), lines)
+                with unittest.mock.patch.object(oncc, "WARM_AGAIN", 0):  # but once more after a while
+                    pool.unpark()
+                    self.assertEqual(compile_in("c"), b"forked scriptlib")
+                    lines += [*(warm or ["park metallib compute.air .metallib.err", "fork warm"]), parks, "fork c"]
+                    self.assertEqual(log(), lines)
+                    pool.unpark()
+                    self.assertEqual(compile_in("d"), b"forked scriptlib")
+                    self.assertEqual(log(), [*lines, parks, "fork d"])
+                self.assertFalse(pool.unparked)
+                pool.close()
+
+    def test_a_compile_ahead_that_failed_once_is_made_later(self):
+        parks = "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err"
+        pool, log, compile_in = self.forking()
+        (self.root / "told-ahead").write_text("exits")
+        compile_in("a")
+        (self.root / "told-ahead").unlink()
+        with unittest.mock.patch.object(oncc, "WARM_AGAIN", 0):
+            for name in ("b", "c"):
+                pool.unpark()
+                compile_in(name)
+                self.assertEqual(log()[-2:], [parks + " warm", f"fork {name}"])
+        # tools that park side by side and fail together have failed once
+        pool.cold, begun = [], time.monotonic()
+        pool.failed_warm(begun)
+        pool.failed_warm(begun)
+        self.assertEqual(len(pool.cold), 1)
+
+    def test_tools_that_parked_without_a_compile_are_parked_again(self):
+        # The compile fails when the server starts, and the tools that most pipelines use then all park without it.
+        parks = "park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err"
+        args, inputs = ("-N", *oncc.WARM_INPUTS, "-o", "out.gpubin"), oncc.WARM_INPUTS
+
+        def started():
+            pool, log, compile_in = self.forking()
+            (self.root / "told-ahead").write_text("exits")
+            self.assertEqual(pool.prepark([("applegpu-nt", args, inputs, 2)]), 2)
+            slots = pool.pool(("applegpu-nt", args))
+
+            def after(name):
+                """The tools' log of a compile, and of what follows it."""
+                before = len(log())
+                self.assertEqual(compile_in(name), b"forked scriptlib")
+                for zygote in sorted([slots.get(timeout=20) for _ in range(2)], key=lambda z: z not in first):
+                    slots.put(zygote)  # as when it is not waited for: a new tool is the next one used
+                return log()[before:]
+
+            first = [*slots.queue]
+            return pool, slots, first, after
+
+        with TemporaryDirectory(dir=self.root) as root, unittest.mock.patch.object(self, "root", Path(root)):
+            pool, slots, first, after = started()
+            (self.root / "told-ahead").unlink()
+            self.assertEqual(after("a"), ["fork a"])  # WARM_AGAIN is not over
+            with unittest.mock.patch.object(oncc, "WARM_AGAIN", 0):
+                self.assertEqual(after("b"), ["fork b", parks + " warm"])  # once the request has its answer
+                self.assertEqual(after("c"), ["fork c"])
+                warm = slots.get()  # the other tool, which a request uses only beside another one
+                self.assertNotIn(warm, first)
+                failing = unittest.mock.patch.object(pool, "park", side_effect=oncc.Temporary("compiler shell exited"))
+                with failing as park:
+                    cold = slots.queue[-1]
+                    failures = pool.cold[:]
+                    self.assertIn(cold, first)
+                    d = self.root / "d"
+                    d.mkdir()
+                    for name in inputs:
+                        (d / name).write_bytes(b"x")
+                    for _ in range(2):
+                        pool.tool(d, "applegpu-nt", *args)
+                        self.assertIs(slots.get(timeout=20), cold)  # none parks: this one works, and stays
+                        slots.put(cold)
+                    self.assertEqual((park.call_count, pool.cold), (1, failures))
+                slots.put(warm)
+            pool.close()
+
+        # A second failure is the last one: nothing is parked again after it.
+        with TemporaryDirectory(dir=self.root) as root, unittest.mock.patch.object(self, "root", Path(root)):
+            pool, _, _, after = started()
+            with unittest.mock.patch.object(oncc, "WARM_AGAIN", 0):
+                self.assertEqual(after("a"), ["fork a", parks + " warm", parks])
+                self.assertEqual(len(pool.cold), 2)
+                self.assertEqual(after("b"), ["fork b"])
+                self.assertEqual(after("c"), ["fork c"])
+            pool.close()
+
+    def test_one_tool_at_a_time_is_parked_again(self):
+        # Parking may take long under load. The other tools serve the requests that come meanwhile.
+        args = ("-N", *oncc.WARM_INPUTS, "-o", "out.gpubin")
+        pool, log, compile_in = self.forking()
+        (self.root / "told-ahead").write_text("exits")
+        self.assertEqual(pool.prepark([("applegpu-nt", args, oncc.WARM_INPUTS, 2)]), 2)
+        (self.root / "told-ahead").unlink()
+        slots = pool.pool(("applegpu-nt", args))
+        first, parking, go = [*slots.queue], [], threading.Event()
+
+        def settled():
+            """Both tools, once they are back. One that may be replaced is the next one used."""
+            back = sorted([slots.get(timeout=20) for _ in range(2)], key=lambda z: bool(z.unwarmed))
+            for zygote in back:
+                slots.put(zygote)
+            return back
+
+        def slow(name, *_):
+            parking.append(name)
+            go.wait(60)
+            raise oncc.Temporary("the tool did not park")
+
+        def compile_all():
+            for name in "abc":
+                compile_in(name)
+
+        with unittest.mock.patch.object(oncc, "WARM_AGAIN", 0):
+            with unittest.mock.patch.object(pool, "park", slow):
+                compiles = threading.Thread(target=compile_all, daemon=True)
+                compiles.start()
+                compiles.join(10)
+                waits = compiles.is_alive()
+                go.set()
+                compiles.join(20)
+                back = settled()
+            self.assertFalse(waits)
+            self.assertEqual((parking, {*back}), (["applegpu-nt"], {*first}))
+            self.assertEqual([line for line in log() if line.startswith("fork ")][-3:], ["fork a", "fork b", "fork c"])
+            # its turn comes after that one, also when that came to nothing
+            compile_in("d")
+            self.assertEqual(len({*settled()} & {*first}), 1)
+
+    def test_a_fork_that_crashes_is_run_again_in_a_new_process(self):
+        # A fork has the state of its parked tool, a new process has not: a crash says nothing about the pipeline yet.
+        pool, log, compile_in = self.forking()
+        (self.root / "told-applegpu-nt").write_text("139")
+        compile_in("a")
+        self.assertEqual(log()[-2:], ["fork a", "spawn"])
+        (self.root / "told-applegpu-nt").write_text("254")  # no fork at all: as before, the request is tried again
+        with self.assertRaises(oncc.Temporary):
+            compile_in("b")
+        (self.root / "told-applegpu-nt").write_text("1")
+        with self.assertRaises(ValueError):
+            compile_in("c")
+        self.assertEqual(log()[-2:], ["fork b", "fork c"])
+
+    def test_a_shell_that_owes_an_answer_is_not_used_again(self):
+        # Reading its answer failed, though it has not ended. The next run in it would take that answer for its own.
+        read, owing = os.read, []
+
+        def fails_once(fd, size):
+            if fd in owing:
+                owing.remove(fd)
+                raise OSError(errno.EIO, "not now")
+            return read(fd, size)
+
+        for park in (True, False):
+            with self.subTest(park=park), TemporaryDirectory(dir=self.root) as root, \
+                    unittest.mock.patch.object(self, "root", Path(root)):
+                pool, log, compile_in = self.forking()
+                if not park:
+                    pool.zygote = None
+                compile_in("a")
+                slots = pool.pool(("applegpu-nt", ("-N", *oncc.WARM_INPUTS, "-o", "out.gpubin"))) if park else pool.idle
+                process, = [shell for shell in (slots.get(), slots.get()) if shell]
+                if park:
+                    slots.put(None)
+                slots.put(process)  # the next one to be used
+                owing.append(process.proc.stdout.fileno())
+                with unittest.mock.patch.object(os, "read", fails_once), self.assertRaises(oncc.TEMPORARY) as failed:
+                    compile_in("b")
+                self.assertEqual(owing, [])
+                (self.root / ("told-applegpu-nt" if park else "told-new")).write_text("1")
+                with self.assertRaisesRegex(ValueError, "error: no (fork|tool) likes it"):  # not the 0 that "b" got
+                    compile_in("c")
+                self.assertFalse(process.alive())
+                self.assertRegex(str(failed.exception), "^compiler shell lost: .*not now")
+                pool.close()
+
+    def test_the_time_limit_ends_a_fork_that_hangs(self):
+        pool, log, compile_in = self.forking()
+        compile_in("a")
+        (self.root / "told-applegpu-nt").write_text("hangs")
+        pool.timeout, start = 1, time.monotonic()
+        with self.assertRaisesRegex(oncc.Temporary, "timed out after 1 s"):
+            compile_in("b")
+        while log()[-1] != "ended":  # its stdin is closed
+            self.assertLess(time.monotonic() - start, 60)
+            time.sleep(0.01)
+        (self.root / "told-applegpu-nt").unlink()
+        pool.timeout = 10
+        self.assertEqual(compile_in("c"), b"forked scriptlib")  # in a new parked tool
+
+    def test_the_time_limit_ends_a_new_process_that_hangs(self):
+        # The container's shell is out of reach of a signal to our end of it: here it has a session of its own.
+        tc = self.root / "tc-hangs"
+        (tc / "bin").mkdir(parents=True)
+        for name in ("libmetalshim.dylib", "bin/metallib"):
+            (tc / name).write_bytes(b"")
+        (tc / "bin/applegpu-nt").write_text("""#!/bin/bash
+[ "$1" != hangs ] || { sleep 600 & echo $$ $! > pids; mv pids told; wait; }
+""")
+        (tc / "bin/applegpu-nt").chmod(0o755)
+        darling = [sys.executable, "-c", "import subprocess, sys; subprocess.run(sys.argv[2:], start_new_session=True)"]
+
+        def running(pid):
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+            except OSError:
+                return False
+
+        with unittest.mock.patch.object(oncc, "DVIEW", ""), unittest.mock.patch.object(oncc, "log") as said:
+            pool = oncc.Darling(darling, tc, 1, 20, park=False)
+            self.addCleanup(pool.close)
+            pool.tool(self.root, "applegpu-nt", "works")
+            pool.timeout = 2
+            with self.assertRaisesRegex(oncc.Temporary, "timed out after 2 s"):
+                pool.tool(self.root, "applegpu-nt", "hangs")
+            pids, end = (self.root / "told").read_text().split(), time.monotonic() + 20
+            self.assertEqual(len(pids), 2)
+            while any(map(running, pids)):
+                self.assertLess(time.monotonic(), end)
+                time.sleep(0.01)
+            self.assertEqual(said.call_args.args, ("a tool that took too long was ended",))
+            pool.timeout = 20
+            pool.tool(self.root, "applegpu-nt", "works")  # in a new shell
+
+    def test_only_new_processes_refuse_a_pipeline(self):
+        # Every fork fails as for a bad pipeline. The state of its parked tool may be why.
+        def compile_pair(capture, digest):
+            for name in ("pipeline.mtlp-json", "pipeline.metallib"):
+                (capture.parent / name).write_bytes(b"input")
+            compiler.darling.tool(capture.parent, "applegpu-nt", "-N", "pipeline.mtlp-json", "pipeline.metallib",
+                                  "-o", "out.gpubin")
+            return b"AGX1" + digest + b"reply"
+
+        def send(text, fork, new):
+            (self.root / "told-applegpu-nt").write_text(fork)
+            (self.root / "told-new").write_text(new)
+            before = len(log.read_text().splitlines())
+            reply = ask(path, b"".join(pack("<I", len(v)) + v for v in (text, b"state", b"vs", b"fs")))
+            lines = [line.split()[0] for line in log.read_text().splitlines()[before:] if line != "fork warm"]
+            return reply[-5:] if reply.startswith(b"AGX1") else reply, [w for w in lines if w in ("fork", "spawn")]
+
+        compiler, folder, path, log = self.in_memory(compile_pair)
+        with unittest.mock.patch.object(oncc, "BACKOFF", (0,)):
+            self.assertEqual(send(b"good", "0", "0"), (b"reply", ["fork"]))
+            self.assertEqual(compiler.memory, folder)
+            self.assertEqual(send(b"in memory", "1", "0"), (b"reply", ["fork", "spawn"]))
+            self.assertIsNone(compiler.memory)
+            self.assertEqual(send(b"on disk", "1", "0"), (b"reply", ["fork", "spawn"]))
+            self.assertEqual((compiler.stats["refused"], compiler.stats["retried"]), (0, 0))
+            self.assertEqual(send(b"no fork at all", "254", "0"), (b"reply", ["fork", "spawn"]))
+            self.assertEqual((compiler.stats["refused"], compiler.stats["retried"], compiler.refusals), (0, 1, {}))
+            refused = oncc.REFUSAL + b"ValueError: error: no tool likes it"
+            self.assertEqual(send(b"bad", "1", "1"), (refused, ["fork", "spawn"]))
+            self.assertEqual(len(compiler.refusals), 1)
+            self.assertEqual(send(b"good again", "0", "0"), (b"reply", ["fork"]))
+
+    def test_a_library_from_memory_refuses_no_pipeline(self):
+        # A fork wrote it, for another pipeline, and it may be why this one is refused. applegpu-nt does not park here:
+        # no tool of this compile runs in a fork.
+        args = ("-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
+
+        def compile_pair(capture, digest):
+            (capture.parent / "compute.air").write_bytes(b"air")
+            (capture.parent / "pipeline.mtlp-json").write_bytes(b"script")
+            compiler.darling.tool(capture.parent, "metallib", "compute.air", "-o", "pipeline.metallib")
+            compiler.darling.tool(capture.parent, "applegpu-nt", *args)
+            return b"AGX1" + digest + b"reply"
+
+        def send(text):
+            before = len(log.read_text().splitlines())
+            reply = ask(path, b"".join(pack("<I", len(v)) + v for v in (text, b"state", b"vs", b"fs")))
+            lines = [line.split()[0] for line in log.read_text().splitlines()[before:]]
+            return reply[-5:] if reply.startswith(b"AGX1") else reply, [w for w in lines if w in ("fork", "spawn")]
+
+        compiler, _, path, log = self.in_memory(compile_pair)
+        compiler.leave_memory()
+        compiler.darling.unparked.add(("applegpu-nt", args))
+        with unittest.mock.patch.object(oncc, "BACKOFF", (0,)):
+            self.assertEqual(send(b"one"), (b"reply", ["fork", "spawn"]))
+            self.assertEqual([*compiler.darling.kept.values()], [b"forked air"])
+            (self.root / "told-bad").write_text("forked air")
+            # refused with that library, then made by two new processes
+            self.assertEqual(send(b"two"), (b"reply", ["spawn"] * 3))
+            self.assertEqual((compiler.stats["refused"], compiler.stats["retried"], compiler.refusals), (0, 0, {}))
+            self.assertEqual(send(b"three"), (b"reply", ["spawn"]))  # the library in memory is the new process's now
+            # a bad pipeline is compiled twice, no more, and then remembered
+            (self.root / "told-new").write_text("1")
+            refused = oncc.REFUSAL + b"ValueError: error: no tool likes it"
+            self.assertEqual(send(b"bad"), (refused, ["spawn"] * 2))
+            self.assertEqual(send(b"bad"), (refused, []))
+            self.assertEqual(len(compiler.refusals), 1)
 
     def test_generators_overlap_their_python_and_the_server_runs_their_tools(self):
         tc = self.root / "tc"
@@ -680,7 +1048,8 @@ for line in sys.stdin:
         args = ("-N", "pipeline.mtlp-json", "pipeline.metallib", "-o", "out.gpubin")
         self.assertEqual(pool.prepark([("applegpu-nt", args, ("pipeline.mtlp-json", "pipeline.metallib"), 5)]), 2)
         lines = log.read_text().splitlines()
-        self.assertEqual(lines, ["version"] + ["park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err"] * 2)
+        self.assertEqual(lines, ["version", "park metallib compute.air .metallib.err", "fork warm"] +
+                         ["park applegpu-nt pipeline.mtlp-json:pipeline.metallib .applegpu-nt.err warm"] * 2)
         # filled: a second prepark parks nothing
         self.assertEqual(pool.prepark([("applegpu-nt", args, ("pipeline.mtlp-json", "pipeline.metallib"), 2)]), 0)
         d = self.root / "a"
@@ -689,7 +1058,7 @@ for line in sys.stdin:
         (d / "pipeline.metallib").write_bytes(b"lib")
         pool.tool(d, "applegpu-nt", *args)
         self.assertEqual((d / "out.gpubin").read_bytes(), b"forked scriptlib")
-        self.assertEqual(log.read_text().splitlines()[3:], ["fork a"])
+        self.assertEqual(log.read_text().splitlines()[5:], ["fork a"])
 
     def test_idle_jobs_are_disabled_in_the_own_prefix_and_it_boots_again(self):
         tc, fake, log = self.fake_darling()
@@ -888,8 +1257,9 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         with unittest.mock.patch.dict(os.environ, XDG_RUNTIME_DIR="."):
             self.assertIsNone(oncc.memory_top())
 
-    def serve(self, name):
-        """A server process on the socket NAME with its folder in memory in self.root/"runtime", and no compiler."""
+    def serve(self, name, blind=False):
+        """A server process on the socket NAME with its folder in memory in self.root/"runtime", and no compiler. BLIND:
+        Darling does not see its folder on disk. self.said is what it logged until it was ready."""
         code = """if True:
             import argparse, os, sys, threading
             from pathlib import Path
@@ -904,21 +1274,24 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
                     self.work, self.moving, self.stats = args.work, threading.Lock(), {}
                     self.darling, self.generators = Mock(), Mock(retired=0)
                     self.darling.backend.summary.return_value = {}
+                    self.darling.sees = lambda folder: folder != args.work or sys.argv[3] == "False"
 
             oncc.Compiler = Compiler
             root = Path(sys.argv[2]).parent
             oncc.serve(argparse.Namespace(socket=Path(sys.argv[2]), work=root / "work", memory=oncc.memory_top(), jobs=1,
-                                          chip="g17s", timeout=5, pidfile=None, idle=0, rest=0))
+                                          chip="g17s", timeout=5, pidfile=None, idle=0, rest=0, toolchain=root))
         """
         process = subprocess.Popen(
-            [sys.executable, "-B", "-c", code, str(Path(oncc.__file__).resolve().parent), str(self.root / name)],
+            [sys.executable, "-B", "-c", code, str(Path(oncc.__file__).resolve().parent), str(self.root / name), str(blind)],
             env=dict(os.environ, XDG_RUNTIME_DIR=str(self.root / "runtime")), stderr=subprocess.PIPE, text=True)
         self.addCleanup(process.stderr.close)
         self.addCleanup(process.wait)
         self.addCleanup(process.kill)
+        self.said = []
         for line in process.stderr:
             if "oncc: ready on" in line:
                 return process
+            self.said.append(line)
         self.fail("the server ended before it was ready")
 
     def test_servers_leave_nothing_in_memory(self):
@@ -949,6 +1322,17 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
             self.assertEqual(process.wait(10), 0)
         self.assertEqual(folders(), set())
         self.assertTrue((self.root / "work").is_dir())
+
+    def test_a_server_names_its_toolchain(self):
+        # tools/native/native-env.sh compares the libraries in it with this version's
+        name = self.root / "a.toolchain"
+        name.symlink_to("/left/by/a/killed/server")
+        process = self.serve("a")
+        self.assertEqual(os.readlink(name), str(self.root.resolve()))
+        self.assertFalse(os.path.lexists(self.root / "a.cache"))  # this one has no cache
+        process.terminate()
+        self.assertEqual(process.wait(10), 0)
+        self.assertFalse(os.path.lexists(name))
 
     def test_a_folder_in_memory_that_nobody_locks(self):
         # A server that ended or still is between making its folder and locking it, or one that takes no lock at all.
@@ -1027,6 +1411,112 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         self.assertTrue(compiler.darling.sees(self.root))
         with unittest.mock.patch.object(oncc, "dview", return_value="/Volumes/SystemRoot/elsewhere"):
             self.assertFalse(compiler.darling.sees(self.root))
+        for rc in (2, 254):  # a shell that cannot fork answers 254, and that says nothing about the folder
+            with (unittest.mock.patch.object(oncc.Shell, "run", return_value=rc),
+                  self.assertRaisesRegex(oncc.Temporary, f"could not look .{rc}.")):
+                compiler.darling.sees(self.root)
+
+    def test_a_folder_on_disk_that_darling_does_not_see_is_named_in_the_log(self):
+        # Every compile then stays in memory.
+        compiler, folder, path, _ = self.in_memory(lambda capture, digest: b"AGX1" + digest + b"reply")
+        logged = []
+        with unittest.mock.patch.object(oncc, "log", lambda *args: logged.append(" ".join(map(str, args)))):
+            compiler.check_work()
+            self.assertEqual(logged, [])
+            with unittest.mock.patch.object(oncc, "dview", return_value="/Volumes/SystemRoot/elsewhere"):
+                compiler.check_work()
+            self.assertEqual(len(logged), 1)
+            self.assertRegex(logged[0], f"^Darling does not see {compiler.work}: every compile stays in memory, ")
+            # The server goes on, in memory.
+            self.assertEqual(compiler.memory, folder)
+            self.assertEqual(ask(path, self.request)[-5:], b"reply")
+            logged.clear()
+            # A shell that is lost says nothing about the folder.
+            with unittest.mock.patch.object(oncc.Darling, "sees", side_effect=oncc.Temporary("compiler shell exited")):
+                compiler.check_work()
+            self.assertEqual(logged, [f"cannot tell whether Darling sees {compiler.work}: compiler shell exited"])
+            # Without a folder in memory, every compile is there.
+            compiler.leave_memory()
+            logged.clear()
+            with unittest.mock.patch.object(oncc, "dview", return_value="/Volumes/SystemRoot/elsewhere"):
+                compiler.check_work()
+            self.assertEqual(len(logged), 1)
+            self.assertRegex(logged[0], f"^Darling does not see {compiler.work}: no pipeline can be compiled")
+
+    def test_a_server_whose_folder_on_disk_darling_does_not_see_starts(self):
+        (self.root / "runtime").mkdir(mode=0o700)
+        self.serve("a")
+        self.assertEqual(self.said, [])
+        self.serve("b", blind=True)
+        self.assertEqual(len(self.said), 1)
+        self.assertRegex(self.said[0], f"^oncc: Darling does not see {self.root / 'work'}: every compile stays in ")
+
+    def test_without_the_folder_on_disk_the_second_compile_is_in_memory(self):
+        seen, folders, failures = [], [], {}
+
+        def compile_pair(capture, digest):
+            text, d = (capture / "1.txt").read_bytes(), capture.parent
+            seen.append((text, d.parent == folder, getattr(oncc.FORKS, "off", False)))
+            if d.parent != folder:
+                raise oncc.Temporary("applegpu-nt failed (1) and did not say why")  # it cannot change to that directory
+            # nothing of the compile before it is there
+            self.assertEqual([p.name for p in d.iterdir()], ["capture"])
+            self.assertFalse(folders and folders[-1].exists())
+            self.assertNotIn(d, folders)
+            folders.append(d)
+            (d / "out.gpubin").write_bytes(b"left")
+            fails = failures[text].pop(0) if failures[text] else None
+            if fails == "tool":
+                (self.root / "told-new").write_text("1")
+                try:
+                    compiler.darling.tool(d, "applegpu-nt", "-N")
+                finally:
+                    (self.root / "told-new").unlink()
+            elif fails:
+                raise fails
+            return b"AGX1" + digest + b"reply"
+
+        def send(text, *fails):
+            seen.clear()
+            failures[text] = [*fails]
+            reply = ask(path, b"".join(pack("<I", len(v)) + v for v in (text, b"state", b"vs", b"fs")))
+            self.assertLessEqual({t for t, *_ in seen}, {text})
+            return reply[-5:] if reply.startswith(b"AGX1") else reply, [where for _, *where in seen]
+
+        compiler, folder, path, _ = self.in_memory(compile_pair)
+        logged = self.logs()
+        with unittest.mock.patch.object(oncc, "dview", return_value="/Volumes/SystemRoot/elsewhere"):
+            compiler.check_work()
+        ours, fork, new = ValueError("cannot take it"), [True, False], [True, True]
+        with (unittest.mock.patch.object(oncc, "BACKOFF", (0, 0)),
+              unittest.mock.patch.object(oncc, "roomy", lambda folder, size=0: room)):
+            # Memory that has no room for a moment is still the only folder there is.
+            for count, room in enumerate((True, False), 1):
+                with self.subTest(room=room):
+                    name = b"%d " % room
+                    self.assertEqual(send(name + b"good"), (b"reply", [fork]))
+                    self.assertEqual(send(name + b"refused once", "tool"), (b"reply", [fork, new]))
+                    self.assertIn("by new processes in memory, but was refused before: error: no tool likes it",
+                                  "\n".join(logged))
+                    self.assertEqual(send(name + b"refused by us once", ours), (b"reply", [fork, new]))
+                    self.assertEqual(send(name + b"crashes once", oncc.Temporary("crashed")), (b"reply", [fork, new]))
+                    self.assertEqual((compiler.memory, len(compiler.refusals)), (folder, count - 1))
+                    # refused twice by a tool: at once, with the reason, but not for good
+                    said = (oncc.REFUSAL + b"Exhausted: refused in memory alone, where there may have been no room: "
+                            b"ValueError: error: no tool likes it")
+                    self.assertEqual(send(name + b"bad", "tool", "tool"), (said, [fork, new]))
+                    self.assertEqual(len(compiler.refusals), count - 1)
+                    self.assertEqual(send(name + b"bad"), (b"reply", [fork]))
+                    # by our own code the second time: for good, whatever the first compile ended with
+                    said = oncc.REFUSAL + b"ValueError: cannot take it"
+                    self.assertEqual(send(name + b"unsupported", "tool", ours), (said, [fork, new]))
+                    self.assertEqual(send(name + b"unsupported"), (said, []))
+                    self.assertEqual(len(compiler.refusals), count)
+        self.assertEqual((compiler.stats["retried"], compiler.stats["refused"]), (2, 6))
+        # the log says once that memory was short and is still used
+        self.assertEqual([line for line in logged if "full" in line],
+                         [f"{folder} is gone, or was full or nearly full, but Darling does not see {compiler.work}: "
+                          "the compiles' files stay in memory"])
 
     def test_memory_that_goes_away_refuses_no_pipeline(self):
         # The runtime directory ends with the user's last session. The tool then fails as for a bad pipeline.
@@ -1053,9 +1543,11 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         self.assertEqual(seen, [folder, folder, compiler.work, compiler.work])
         self.assertEqual(compiler.stats["refused"], 0)
         self.assertEqual(compiler.darling.zdir, compiler.work / "parked")
-        # Darling starts (version) to say whether it sees the folder. One tool parks in memory, later one on disk.
+        # Darling starts (version) to say whether it sees the folder. One tool parks in memory (metallib before it, for
+        # the library of its run ahead). The compile that failed there is repeated by a new process, the next one parks a
+        # tool on disk.
         self.assertEqual([l.split()[0] for l in log.read_text().splitlines()],
-                         ["version", "park", "fork", "fork", "park", "fork", "fork"])
+                         ["version", "park", "fork", "park", "fork", "fork", "spawn", "park", "fork"])
 
     def test_room_for_a_compile(self):
         def statvfs(folder):
@@ -1118,7 +1610,7 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
                     self.assertTrue(send(text).endswith(b"reply"))
         # what the tool said is on record: the server leaves memory for it
         self.assertEqual([line.split(" ", 1)[1] for line in logged if "refused" in line],
-                         ["compiled on disk, but was refused in memory: cannot take one"])
+                         ["compiled by new processes on disk, but was refused before: cannot take one"])
         self.assertEqual(seen[2:], [(b"one", folder), (b"one", compiler.work), (b"two", compiler.work)])
         self.assertEqual((len(compiler.refusals), compiler.memory), (1, None))
 
@@ -1360,6 +1852,33 @@ if sys.argv[2] == "shell" and (left := int(open(FAILS).read())):
         self.assertEqual(lines, [f"refused {name}: ValueError: unsupported"]
                          + [f"refused {name} from memory: ValueError: unsupported"] * 2)
         self.assertEqual((compiler.stats["refused"], compiler.stats["remembered"]), (3, 2))
+
+    def test_requests_that_join_a_compile_that_failed_for_now_are_not_refused_for_good(self):
+        compiled, release = [], threading.Event()
+
+        def compile_pair(capture, digest):
+            compiled.append(digest)
+            if len(compiled) > 2:
+                return b"AGX1" + digest + b"reply"
+            release.wait(10)
+            raise oncc.Temporary("compiler shell exited")
+
+        path, compiler = self.server(compile_pair)
+        replies = []
+        with unittest.mock.patch.object(oncc, "BACKOFF", (0,)):
+            threads = [threading.Thread(target=lambda: replies.append(ask(path, self.request))) for _ in range(3)]
+            for t in threads:
+                t.start()
+            while compiler.stats["requests"] < 3:
+                threading.Event().wait(0.01)
+            threading.Event().wait(0.2)  # the other two reach the compile under way
+            release.set()
+            for t in threads:
+                t.join()
+            # all three alike: with these words mtlvk and the client ask again
+            said = oncc.REFUSAL + b"Exhausted: temporary failure 2 times: Temporary: compiler shell exited"
+            self.assertEqual((replies, len(compiled), compiler.refusals), ([said] * 3, 2, {}))
+            self.assertEqual(ask(path, self.request)[-5:], b"reply")
 
     def test_a_refusal_says_why_on_one_line(self):
         reasons = [ValueError("unsupported compute imageblock\n  at slot 3"), ValueError("x" * 5000),

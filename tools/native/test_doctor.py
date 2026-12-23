@@ -1,10 +1,30 @@
 """isim doctor's lines on the GPU and what --lab adds on the sound: the real isim against a stand-in vulkaninfo, gpuchip.py
 and sound server, with no GPU and never the host's own sound.
 python3 -B -m unittest test_doctor"""
-import os, shutil, subprocess, tempfile, unittest
+import os, re, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+
+def toolchain(data, isim):
+    """Apple's Metal toolchain in the data folder DATA as `dev setup metal` leaves it, and the checkout ISIM's source of
+    the libraries it builds. Which these are is read from the setup itself. Returns the toolchain and their names."""
+    setup = (HERE / "../launcher/core/src/dev/setup/metal.rs").read_text()
+    source = dict(re.findall(r'^const (\w+): &str = include_str!\("(?:\.\./)+(build/[\w.-]+)"\);', setup, re.M))
+    made = re.findall(r'\("([\w.]+)", (\w+)\)', re.search(r"^const SHIMS:.*?;$", setup, re.M | re.S)[0].partition("=")[2])
+    home = data / "omarchy-apple-dev/metal"
+    tc = home / "metal-27B47"
+    tc.mkdir(parents=True)
+    (home / "current").symlink_to(tc.name)
+    (isim / "build").mkdir()
+    for library, const in made:
+        shutil.copy(HERE / "../.." / source[const], isim / "build")
+        (tc / library).write_text("dylib")
+        shutil.copy(HERE / "../.." / source[const], tc / f"{library}.source")
+    return tc, [library for library, _ in made]
+
+
 # `vulkaninfo --summary` of one device, as version 1.4.363 prints it
 DEVICE = """GPU{index}:
 	apiVersion         = 1.4.370
@@ -198,6 +218,49 @@ class Doctor(unittest.TestCase):
         self.chip.write_text("import no_such_module\n")  # a broken install is not an unsupported chip
         word, said = self.doctor(M3_PRO)["native build"]
         self.assertEqual((word, "support" in said), ("warn", False))
+
+    def test_it_says_when_the_compilers_libraries_are_not_this_versions(self):
+        tc, libraries = toolchain(self.root / "data", self.root / "isim")
+        self.assertEqual(len(libraries), 2)
+        env = {"ISIM_AGX_SOCKET": str(self.root / "none.sock"), "XDG_DATA_HOME": str(self.root / "data")}
+
+        def said(**more):
+            return self.doctor(M3_PRO, **env | more).get("compiler libraries")
+        self.assertIsNone(said())  # as this version makes them
+        command = f"(cd {self.root}/isim && tools/native/build.sh launcher && cli/x86sim dev setup metal --native)"
+        for library in libraries:
+            mark, text = tc / f"{library}.source", (tc / f"{library}.source").read_text()
+            for change, what in ((lambda: mark.write_text("// older\n" + text), "from another isim version"),
+                                 (mark.unlink, "from another isim version"),  # v15 and before left no mark
+                                 ((tc / library).unlink, "missing")):
+                change()
+                word, line = said()
+                self.assertEqual(word, "warn")
+                self.assertIn(f"its helper libraries are {what}. To renew them: {command}, then restart", line)
+            (tc / library).write_text("dylib")
+            mark.write_text(text)
+            self.assertIsNone(said())
+        (self.root / "none.sock.toolchain").symlink_to(tc.with_name("metal-gone"))  # of a server that was killed
+        self.assertIsNone(said())
+
+    def test_only_a_toolchain_that_the_setup_can_renew_is_looked_at(self):
+        tc, (library, _) = toolchain(self.root / "data", self.root / "isim")
+        (tc / library).unlink()
+        env = {"ISIM_AGX_SOCKET": str(self.root / "s"), "XDG_DATA_HOME": str(self.root / "data")}
+        self.assertIn("compiler libraries", self.doctor(M3_PRO, **env))
+        self.assertNotIn("compiler libraries", self.doctor(M3_PRO, XDG_DATA_HOME=env["XDG_DATA_HOME"]))  # not native
+        names = self.root / "s.toolchain"  # the server's word on what it uses
+        names.symlink_to(tc)
+        self.assertIn("compiler libraries", self.doctor(M3_PRO, **env))
+        names.unlink()
+        names.symlink_to(self.root / "another/toolchain")  # a killed server's, and gone: it says nothing about ours
+        self.assertIn("compiler libraries", self.doctor(M3_PRO, **env))
+        (self.root / "another/toolchain").mkdir(parents=True)
+        self.assertNotIn("compiler libraries", self.doctor(M3_PRO, **env))
+        names.unlink()
+        self.assertNotIn("compiler libraries", self.doctor(M3_PRO, **env | {"XDG_DATA_HOME": str(self.root / "none")}))
+        shutil.rmtree(self.root / "isim/build")  # nothing to compare with
+        self.assertNotIn("compiler libraries", self.doctor(M3_PRO, **env))
 
     def test_the_sound_is_the_users_own_business(self):
         sinks = {"alsa_output.speakers": ("70", "no"), "raop_sink.kitchen": ("50", "no")}

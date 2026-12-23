@@ -25,7 +25,8 @@ There are two sets, with no name in both:
   Safari's WebGL (`webgl_*`) and the samplers of Apple10 (`sampler_*`: an M5's; the hardware samplers of a G16
   have no reduction and those before it no LOD bias either, docs/METAL.md). **Every release build must pass both sets.** New cases go here.
   `queue_barrier_dispatches` holds an order that metal2vulkan promises and Metal does not (inside one encoder): whoever
-  drops that order on purpose changes the case with it.
+  drops that order on purpose changes the case with it. `loads_first_use` holds another promise of metal2vulkan only: a
+  new texture that is not from a heap reads 0 until something writes it.
 
 ```sh
 python3 -B build.py --list --set extended   # the names; marks what no M5 has run in this form yet (build.UNRUN)

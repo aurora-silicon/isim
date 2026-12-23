@@ -48,7 +48,7 @@ class RequestTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "invalid tile request"):
                 tile.parse(bad)
 
-    def capture(self, text=TEXT, accept=ACCEPT, extra=False, chip=None):
+    def capture(self, text=TEXT, accept=ACCEPT, extra=False, chip=None, helper=False):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         capture = Path(tmp.name) / "capture"
@@ -59,6 +59,8 @@ class RequestTests(unittest.TestCase):
         (capture / "1-vert.metallib").write_bytes(b"TILE")
         if extra:
             (capture / "1-frag.metallib").write_bytes(b"MORE")
+        if helper:
+            (capture / "1.helper").touch()
         tile.capture(capture, vertex=lambda work, source: source.encode(), chip=chip)
         return capture
 
@@ -122,40 +124,44 @@ class RequestTests(unittest.TestCase):
                 self.capture(**kwargs)
 
     def test_several_samples(self):
-        # The triangle runs the function once in each pixel; a strip would in the pixels of its diagonal twice.
+        # The triangle, cut outside the pass (TM1), runs the function once in each pixel. An older driver's would run it twice in some.
         whole = ACCEPT + " TQ TQ3 TC TR TMS"
         for chip in ("g15s", "g16g", "g17p", "g17s"):
             for samples in (2, 4, 8):
-                path = self.capture(TEXT.replace("samples 1", f"samples {samples}"), whole, chip=chip)
-                with self.subTest(chip=chip, samples=samples):
-                    self.assertEqual((path / "1-vert.metallib").read_text(), tile.VERTEX_SOURCE)
-                    self.assertIn(f" samples {samples} topo 3 ", (path / "1.txt").read_text().splitlines()[0])
-                    opts = tile.options(path / "1.tile")
-                    self.assertEqual(opts, {"matches": True, "plain": True})
-                    self.assertEqual(tile.dispatch_record(opts), b"\x01\x01")
+                for text in (TEXT, TEXT.replace("matches 1", "matches 0")):
+                    with self.subTest(chip=chip, samples=samples, text=text), \
+                            self.assertRaisesRegex(ValueError, "without a threadgroup barrier .* would run twice"):
+                        self.capture(text.replace("samples 1", f"samples {samples}"), whole, chip=chip)
+                    path = self.capture(text.replace("samples 1", f"samples {samples}"), whole + " TM1", chip=chip)
+                    with self.subTest(chip=chip, samples=samples, text=text, once=True):
+                        self.assertEqual((path / "1-vert.metallib").read_text(), tile.VERTEX_SOURCE)
+                        self.assertIn(f" samples {samples} topo 3 ", (path / "1.txt").read_text().splitlines()[0])
+                        opts = tile.options(path / "1.tile")
+                        self.assertEqual(opts, {"matches": text == TEXT, "plain": True})
+                        self.assertEqual(tile.dispatch_record(opts), bytes([1, text == TEXT]))
             self.assertEqual(tile.options(self.capture(accept=whole, chip=chip) / "1.tile"),
                              {"matches": True, "strip": True, "plain": True})
             # A driver that names TMS without what comes with it: tile_air.py has not looked at the function.
             for lost in ("TQ", "TC", "TR", "TMS"):
                 accept = " ".join(t for t in whole.split() if t != lost)
                 with self.subTest(chip=chip, lost=lost), self.assertRaisesRegex(ValueError, r"\(TMS\)"):
-                    self.capture(TEXT.replace("samples 1", "samples 4"), accept, chip=chip)
+                    self.capture(TEXT.replace("samples 1", "samples 4"), accept + " TM1", chip=chip)
 
     def test_every_layer(self):
         # The driver draws an instance for each layer of the pass, which the vertex function puts there.
-        whole = ACCEPT + " TQ TQ3 TC TR TMS TLA"
+        whole = ACCEPT + " TQ TQ3 TC TR TMS TLA TM1"
         for chip in ("g15s", "g16g", "g17p", "g17s"):
-            for samples, strip in ((1, True), (4, False)):
-                path = self.capture(TEXT.replace("samples 1", f"samples {samples}"), whole, chip=chip)
-                with self.subTest(chip=chip, samples=samples):
+            for samples, strip, helper in ((1, True, False), (1, True, True), (4, False, False), (4, False, True)):
+                path = self.capture(TEXT.replace("samples 1", f"samples {samples}"), whole, chip=chip, helper=helper)
+                with self.subTest(chip=chip, samples=samples, helper=helper):
                     source = (path / "1-vert.metallib").read_text()
                     self.assertIn("uint layer [[render_target_array_index]]; };", source)
                     self.assertIn("return V{float4(" + ("(id & 1u)" if strip else "id == 1"), source)
                     self.assertIn(", 0.0f, 1.0f), layer};", source)
                     self.assertTrue((path / "1.txt").read_text().splitlines()[0].endswith(" raster 1 view 1 layered 1"))
                     opts = tile.options(path / "1.tile")
-                    self.assertEqual(opts, {"matches": True, "plain": True, "layered": True} | ({"strip": True} if strip else {}))
-                    self.assertEqual(tile.dispatch_record(opts), bytes([2 if strip else 1, 5]))
+                    self.assertEqual(opts, {"matches": True, "helper" if helper else "plain": True, "layered": True} | ({"strip": True} if strip else {}))
+                    self.assertEqual(tile.dispatch_record(opts), bytes([2 if strip else 1, 7 if helper else 5]))
             for lost in ("TQ", "TC", "TR", "TLA"):
                 accept = " ".join(t for t in whole.split() if t != lost)
                 self.assertNotIn("layer", (self.capture(accept=accept, chip=chip) / "1-vert.metallib").read_text())
@@ -182,6 +188,16 @@ class RequestTests(unittest.TestCase):
                 self.assertEqual((path / "1-local.metallib").exists(), local == 1)
                 if local == 1:
                     self.assertEqual((path / "1-local.metallib").read_text(), tile.VERTEX_SOURCE)
+
+    def test_what_apples_compiler_hears(self):
+        # threadgroupSizeMatchesTileSize as the app set it with one sample a pixel; with several the draw covers the tile.
+        for samples, matches, says in ((1, True, True), (1, False, False), (4, True, True), (4, False, True)):
+            pipeline = {"fragment_function": "t", "vertex_function": "v", "color_attachments": [{"pixel_format": "BGRA8Unorm"}],
+                        "raster_sample_count": samples}
+            with self.subTest(samples=samples, matches=matches), mock.patch("batch.compiler_pipeline", lambda p: p), \
+                    mock.patch("batch.render_script", lambda p, _: p):
+                script = tile.scripts(pipeline, {"matches": matches})["tile"]["pipelines"]["tile_render_pipelines"][0]
+                self.assertEqual((script["raster_sample_count"], script["threadgroup_size_matches_tile_size"]), (samples, says))
 
     def test_options(self):
         with TemporaryDirectory() as tmp:

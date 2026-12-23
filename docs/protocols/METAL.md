@@ -115,7 +115,7 @@ after the other for a whole app; 51 gives the same reply, an exception's `fatalE
 Each 51 has a serial queue to itself while it runs (from a pool that makes a new one when none is free, with no limit)
 **[C]**, so waits that stay open take no queue from a pipeline. Both find and register objects through tables that have
 one serial queue **[C]**. So metalhostd turns 12 into 51 for operations 11 and 14, and pipelines that several threads of
-an app ask for are made side by side (`pipeline_on_worker`). Those with a completion handler still are not. At most 16
+an app ask for are made side by side (`pipeline_on_worker`). At most 16
 are on a worker at once (`vkmtl_places.h`), counted by the messages: the server keeps a 51 until its answer is sent
 **[C]**. Each holds a worker thread until its compiler is done, a process has 64 of them on a translated phone, and
 Darling blocks whoever asks for one more, which can be the thread that reads mtlvk's answers. The others keep 12, and
@@ -123,6 +123,15 @@ the log says once that places ran short. Where the runtime's server does not ans
 follow. metalhostd asks once when it starts, as MTLSimDriver does before it sends one: `-[MTLSerializer
 supportsAsyncWithReply]`, for a serializer made with the runtime's own `MTLDeserializerVersion` (`server_async`; the log
 says which). That is yes from version 10 on, the one 27.3 has **[C]**.
+
+A pipeline with a completion handler is asked for on a queue of the app's: Metal.framework has the last step, message 12
+and the handler in one, run on the device's serial queue (`dispatch_group_notify`), while without a handler the caller's
+own thread runs the same step **[C]**. So libsimshim has these steps run on threads of its
+own, at most half as many at once as there are processors (2 to 8), and sends each handler's call back to the serial queue
+once all earlier steps are done (`simshim_pipelines.m`, `simshim_lane.h`). Handlers still come on that queue, one at a time
+and in its order. That is the order of the requests for compute pipelines whose functions Metal has compiled. Render
+pipelines pass a concurrent queue first, so theirs may change places, as without libsimshim. A call that returns the
+pipeline can't come back before the renderer has made it: only then is it known whether there is an error to return.
 
 Server → client async messages (on the main connection) **[C]**:
 - `{messageType: 100, ...}` from the submitCommandBuffer path, sent first. It is the "submission completed / scheduled" callback **[I]**.

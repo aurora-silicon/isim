@@ -6,8 +6,7 @@
   tile_layers_store      every pixel stored to the layer's part of a buffer, no colour written
   tile_layers_index      each thread counts at its layer's, its tile's and its own place: every one comes once
   tile_layers_one        the same functions in a pass with one layer, which is layer 0
-  tile_layers_samples    every sample gets the opposite one's colour and its layer's value, with 2 and 4 samples: refused by name, as
-                         tile_samples.py's functions that do not wait
+  tile_layers_samples    every sample gets the opposite one's colour and its layer's value, with 2 and 4 samples
 
 Then functions that wait for their whole tile, so each runs as a kernel between two halves of its pass:
 
@@ -22,7 +21,6 @@ from struct import pack
 
 from cases.common import *  # noqa: F401,F403
 from cases.modern_tile_dispatch import FMT
-from cases.tile_samples import DRAWN
 import case as C
 import ref
 import wire
@@ -234,7 +232,6 @@ TS_SAMPLES = IB + LAYER + """constant float4 *add [[buffer(0)]]) {
 def samples(n, wait=False):
     v = Scene(f"{'wait_' if wait else ''}samples_{n}x", "a tile function gives every sample the colour of the opposite one and adds its layer's "
               "value, between draws that differ in each layer", n)
-    v.c.refused = "" if wait else DRAWN
     t = v.tile(TS_SAMPLES.replace("@WAIT@", "threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);" if wait else ""))
     steps = [v.seeds(), v.draw([(3 + 9 * k, 7 + 4 * k, 33 + 9 * k, 25 + 4 * k) for k in range(L)], [(60 + 20 * k, 9, 90, 11 * k) for k in range(L)]),
              v.run(t, wire.set_bytes(TILE_STAGE, 0, values()))]

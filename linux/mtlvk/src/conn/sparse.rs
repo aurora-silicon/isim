@@ -207,6 +207,13 @@ pub(super) struct Sparse {
     buffers: HashMap<u64, Buf>,
 }
 
+impl Sparse {
+    /// There is no sparse texture or buffer.
+    pub(super) fn none(&self) -> bool {
+        self.textures.is_empty() && self.buffers.is_empty()
+    }
+}
+
 impl Rule {
     fn level_extent(&self, level: u32) -> [u64; 3] {
         let d = &self.desc;

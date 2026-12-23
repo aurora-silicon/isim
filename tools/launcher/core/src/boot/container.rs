@@ -110,22 +110,44 @@ pub fn stop(darling: &Path, dev: &Path, st: &Path, prefix: &Path) {
         let _ = std::fs::remove_file(prefix.join(".darlingserver.sock"));
     }
     if leftovers(prefix).is_empty() {
-        drop_socket_links(Path::new(SOCKET_LINKS), prefix, unsafe { libc::geteuid() });
+        socket_links().for_each(|links| drop_socket_links(&links, prefix, unsafe { libc::geteuid() }));
     }
 }
 
 /// Where Darling's socket calls keep a short link to the directory of each socket whose path is too long for Linux
 /// (libsystem_kernel's duct.c): one more for every boot's com.apple.launchd.* directories, and nothing there removes one.
-const SOCKET_LINKS: &str = "/tmp/.x86sim-afu";
+/// A user's links are in the first of the sixteen numbered folders that is theirs. Up to v15 all users shared the one
+/// without a number, and it still has links from then.
+fn socket_links() -> impl Iterator<Item = std::path::PathBuf> {
+    std::iter::once(SHARED_LINKS.into()).chain((0..16).map(|n| format!("{SHARED_LINKS}-{n}").into()))
+}
+const SHARED_LINKS: &str = "/tmp/.x86sim-afu";
+
+/// Whether no folder is left for the links of a phone of user `me`: Darling takes the first of the numbered names that is
+/// free or this user's own folder. Without one, only sockets with short paths work.
+fn no_socket_links(mut folders: impl Iterator<Item = std::path::PathBuf>, me: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    folders.all(|f| f.symlink_metadata().is_ok_and(|m| !m.is_dir() || m.uid() != me))
+}
+
+/// At a boot: says so if there is no folder for the phone's links to sockets
+pub(super) fn check_socket_links() {
+    if no_socket_links(socket_links().skip(1), unsafe { libc::geteuid() }) {
+        tracing::warn!("none of /tmp/.x86sim-afu-0 to -15 can be used, other users have them. This phone's services with long socket paths won't work. Have one removed, then start the phone again");
+    }
+}
 
 /// Removes the links in `links` to directories of `prefix`, whose container has stopped. Darling makes one again where a
-/// later boot needs it. Another prefix's, whose phone may run, stay, and so does what is no link. The folder is shared by
-/// all users, as /tmp is. It is opened once, not through a link, and all the rest goes through the open folder; only links
-/// of user `me` go.
+/// later boot needs it. Another prefix's, whose phone may run, stay, and so does what is no link. The shared folder can be
+/// another user's: only links of user `me` go. A numbered one of another user's has none of them and is left alone. A link
+/// in its place is not followed: it can lead to a folder with links of the phone's own. The open folder is used from then
+/// on, whatever takes its name meanwhile.
 fn drop_socket_links(links: &Path, prefix: &Path, me: u32) {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     if let Ok(dir) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(links) {
-        drop_links_in(&dir, prefix, me);
+        if links == Path::new(SHARED_LINKS) || dir.metadata().is_ok_and(|m| m.uid() == me) {
+            drop_links_in(&dir, prefix, me);
+        }
     }
 }
 
@@ -349,8 +371,30 @@ mod tests {
         assert_eq!(left, ["4-4", "5-5"]);
     }
 
-    /// The folder is shared: another user's link stays, even one to this prefix. A link in place of the folder stays, too,
-    /// and so do the links where it leads.
+    /// The names that duct.c uses, and v15's
+    #[test]
+    fn socket_link_folders() {
+        let all: Vec<_> = socket_links().map(|p| p.into_os_string().into_string().unwrap()).collect();
+        assert_eq!((all.len(), &*all[0], &*all[1], &*all[16]), (17, "/tmp/.x86sim-afu", "/tmp/.x86sim-afu-0", "/tmp/.x86sim-afu-15"));
+    }
+
+    /// A boot has something to say only if every name is taken: by a link, a file or another user's folder
+    #[test]
+    fn a_boot_says_when_all_link_folders_are_taken() {
+        let t = std::env::temp_dir().join(format!("x86sim-socket-links-taken-{}", std::process::id()));
+        let all = || ["folder", "file", "link"].into_iter().map(|n| t.join(n));
+        let me = unsafe { libc::geteuid() };
+        std::fs::create_dir_all(t.join("folder")).unwrap();
+        std::fs::write(t.join("file"), "").unwrap();
+        let free = no_socket_links(all(), me + 1);
+        std::os::unix::fs::symlink("folder", t.join("link")).unwrap();
+        let (taken, own) = (no_socket_links(all(), me + 1), no_socket_links(all(), me));
+        let _ = std::fs::remove_dir_all(&t);
+        assert_eq!((free, taken, own), (false, true, false));
+    }
+
+    /// The folder can be every user's: another user's link stays, even one to this prefix. A link in place of the folder stays,
+    /// too, and so do the links where it leads, here in the phone's own files.
     #[test]
     fn a_stop_keeps_other_users_links_and_follows_no_linked_folder() {
         use std::os::unix::fs::symlink;
@@ -366,6 +410,7 @@ mod tests {
         let there = |p: &Path| p.symlink_metadata().is_ok();
         let me = unsafe { libc::geteuid() };
         drop_socket_links(&links, &phone, me + 1);
+        drop_links_in(&std::fs::File::open(&links).unwrap(), &phone, me + 1);
         let others = there(&links.join("1-1"));
         drop_socket_links(&linked, &phone, me);
         let (folder, own) = (there(&linked), there(&inside.join("own")));
@@ -375,7 +420,7 @@ mod tests {
         assert_eq!((others, folder, own, mine), (true, true, true, false));
     }
 
-    /// Only the folder that was opened loses a link, whatever has its name afterwards.
+    /// Something else takes the folder's name during the stop: only the folder that was opened loses a link.
     #[test]
     fn a_stop_keeps_to_the_folder_it_opened() {
         use std::os::unix::fs::symlink;

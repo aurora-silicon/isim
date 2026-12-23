@@ -1,5 +1,7 @@
 // x86Sim MetalCoverage: textures: types, formats, views, textures over buffers.
 #import "mtlcov.h"
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #import <IOSurface/IOSurfaceRef.h>
@@ -416,6 +418,378 @@ MC_TEST(texture, many_biased_samplers, "MTLSamplerDescriptor lodBias") {
 - (id)initWithIOSurface:(IOSurfaceRef)s label:(NSString*)l;
 - (id<MTLTexture>)newSharedTextureWithHandle:(id)h;
 @end
+// An image uploaded a row a call, as WebKit's WebGL uploads one it has to convert, with other work on the texture between
+// the rows. libsimshim uploads such rows together (host/simshim/compat/simshim_rows.h): whatever comes after a row's call
+// must find that row, and whatever came before it must not.
+enum { ROWS = 64 };
+static uint32_t rows_texel(int image, NSUInteger x, NSUInteger y) { return 0xff000000u | (uint32_t)image << 16 | (uint32_t)y << 8 | (uint32_t)x; }
+static void rows_upload(id<MTLTexture> t, int image, NSUInteger from, NSUInteger to) {
+	uint32_t row[ROWS];
+	for (NSUInteger y = from; y < to; y++) {
+		for (NSUInteger x = 0; x < t.width; x++) row[x] = rows_texel(image, x, y);
+		[t replaceRegion:MTLRegionMake2D(0, y, t.width, 1) mipmapLevel:0 withBytes:row bytesPerRow:4 * t.width];
+	}
+}
+// nil when `t` holds image `a` above row `split` and image `b` from it on, else the first texel that is wrong
+static NSString* rows_hold(id<MTLTexture> t, int a, NSUInteger split, int b) {
+	uint32_t px[ROWS * ROWS];
+	memset(px, 0, sizeof px);
+	[t getBytes:px bytesPerRow:4 * t.width fromRegion:MTLRegionMake2D(0, 0, t.width, t.height) mipmapLevel:0];
+	for (NSUInteger y = 0; y < t.height; y++)
+		for (NSUInteger x = 0; x < t.width; x++)
+			if (px[y * t.width + x] != rows_texel(y < split ? a : b, x, y))
+				return [NSString stringWithFormat:@"(%lu,%lu) = %08x, want %08x", (unsigned long)x, (unsigned long)y, px[y * t.width + x],
+				        rows_texel(y < split ? a : b, x, y)];
+	return nil;
+}
+static id<MTLTexture> rows_texture(id<MTLDevice> dev) {
+	return mc_tex(dev, MTLPixelFormatRGBA8Unorm, ROWS, ROWS, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView);
+}
+// `src` drawn into a new texture, not yet committed
+static id<MTLCommandBuffer> rows_draw(id<MTLDevice> dev, id<MTLTexture> src, id<MTLTexture>* to, NSError** err) {
+	id<MTLRenderPipelineState> p = mc_rps(dev, MC_MSL
+		"vertex float4 vs(uint v [[vertex_id]]) { return float4(float2(v & 1, v >> 1) * 2 - 1, 0.5, 1); }\n"
+		"fragment float4 fs(float4 p [[position]], texture2d<float> t [[texture(0)]]) { return t.read(uint2(p.xy)); }\n",
+		@"vs", @"fs", MTLPixelFormatRGBA8Unorm, err);
+	if (!p) return nil;
+	MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
+	rp.colorAttachments[0].texture = *to = rows_texture(dev);
+	rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+	rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+	[re setRenderPipelineState:p];
+	[re setFragmentTexture:src atIndex:0];
+	[re drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+	[re endEncoding];
+	return cb;
+}
+#define ROWS_COVERS "MTLTexture replaceRegion:mipmapLevel:withBytes:bytesPerRow:;MTLTexture getBytes:bytesPerRow:fromRegion:mipmapLevel:"
+
+MC_TEST(texture, rows_read_between, ROWS_COVERS) {
+	id<MTLTexture> t = rows_texture(dev);
+	MC_CHECK(t, @"no texture");
+	rows_upload(t, 1, 0, ROWS);
+	NSString* e = rows_hold(t, 1, ROWS, 1);
+	MC_CHECK(!e, @"a whole image: %@", e);
+	for (NSUInteger y = 0; y < ROWS; y += 1 + y / 4) {  // read after 1, 2, 3, ... and then more rows
+		rows_upload(t, 2, y, MIN(y + 1 + y / 4, ROWS));
+		e = rows_hold(t, 2, MIN(y + 1 + y / 4, ROWS), 1);
+		MC_CHECK(!e, @"read after row %lu: %@", (unsigned long)y, e);
+	}
+	rows_upload(t, 3, 0, 40);  // the same rows twice: the later ones stay
+	rows_upload(t, 4, 0, 20);
+	rows_upload(t, 3, 0, 20);
+	rows_upload(t, 4, 0, 30);
+	rows_upload(t, 4, 30, 40);
+	e = rows_hold(t, 4, 40, 2);
+	MC_CHECK(!e, @"rows written over: %@", e);
+	return MC_PASS;
+}
+
+MC_TEST(texture, rows_drawn_between, ROWS_COVERS) {
+	NSError* err = nil;
+	id<MTLTexture> t = rows_texture(dev), other = rows_texture(dev), a = nil, b = nil;
+	MC_CHECK(t && other, @"no texture");
+	rows_upload(t, 1, 0, ROWS);
+	for (int image = 2; image < 6; image++) {
+		// half an image, drawn, then the other half, drawn; the draw of the second is encoded before its rows come
+		rows_upload(t, image, 0, ROWS / 2);
+		id<MTLCommandBuffer> cb = rows_draw(dev, t, &a, &err);
+		MC_NOTNIL(cb, err);
+		NSString* e = mc_run(cb) ?: rows_hold(a, image, ROWS / 2, image - 1);
+		MC_CHECK(!e, @"image %d, half: %@", image, e);
+		cb = rows_draw(dev, t, &b, &err);
+		MC_NOTNIL(cb, err);
+		rows_upload(t, image, ROWS / 2, ROWS);
+		e = mc_run(cb) ?: rows_hold(b, image, ROWS, image) ?: rows_hold(a, image, ROWS / 2, image - 1);
+		MC_CHECK(!e, @"image %d, whole: %@", image, e);
+	}
+	// two images, each with a draw nobody waits for before the next upload; then a copy
+	rows_upload(t, 7, 0, ROWS);
+	id<MTLCommandBuffer> first = rows_draw(dev, t, &a, &err);
+	MC_NOTNIL(first, err);
+	[first commit];
+	rows_upload(other, 8, 0, ROWS);
+	id<MTLCommandBuffer> second = rows_draw(dev, other, &b, &err);
+	MC_NOTNIL(second, err);
+	NSString* e = mc_run(second) ?: rows_hold(a, 7, ROWS, 7) ?: rows_hold(b, 8, ROWS, 8);
+	MC_CHECK(!e, @"two draws: %@", e);
+	rows_upload(t, 9, 0, 10);
+	id<MTLCommandBuffer> copy = [mc_queue(dev) commandBuffer];
+	id<MTLBlitCommandEncoder> be = [copy blitCommandEncoder];
+	[be copyFromTexture:t toTexture:other];
+	[be endEncoding];
+	e = mc_run(copy) ?: rows_hold(other, 9, 10, 7);
+	MC_CHECK(!e, @"a copy: %@", e);
+	return MC_PASS;
+}
+
+// The other tests of rows find the same bytes whether libsimshim gathers rows or not, so this one counts: an image of 64 rows is one
+// upload. A message of any thread of the app sends the rows so far, so not every image has to be, but one of 20.
+MC_TEST(texture, rows_in_one_upload, ROWS_COVERS) {
+	BOOL shim = NO;
+	for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+		const char* name = _dyld_get_image_name(i);
+		shim |= name && strstr(name, "/libsimshim.dylib");
+	}
+	MC_CLIENT_CHECK(shim, @"without libsimshim each row is an upload");
+	const char* (*told)(uint64_t*, uint64_t*) = (const char* (*)(uint64_t*, uint64_t*))dlsym(RTLD_DEFAULT, "x86sim_texture_rows");
+	MC_CHECK(told, @"this libsimshim does not count uploads");
+	id<MTLTexture> t = rows_texture(dev);
+	MC_CHECK(t, @"no texture");
+	rows_upload(t, 1, 0, ROWS);  // (the first row of a process goes alone: libsimshim looks at how it is sent)
+	NSString* e = rows_hold(t, 1, ROWS, 1);
+	MC_CHECK(!e, @"the first image: %@", e);
+	uint64_t uploads = 0, rows = 0, before, sent, fewest = UINT64_MAX;
+	const char* why = told(&uploads, &rows);
+	const NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+	if (why && !(TARGET_OS_IOS && os.majorVersion == 27 && os.minorVersion == 3))  // the one whose MTLSimDriver was read
+		MC_SKIPF(@"rows go one by one here: %s", why);
+	MC_CHECK(!why, @"rows go one by one: %s", why);
+	for (int i = 0; i < 20 && fewest != 1; i++) {
+		before = uploads, sent = rows;
+		rows_upload(t, 2 + i, 0, ROWS);
+		e = rows_hold(t, 2 + i, ROWS, 1);
+		MC_CHECK(!e, @"image %d: %@", i, e);
+		told(&uploads, &rows);
+		if (rows - sent == ROWS) fewest = MIN(fewest, uploads - before);
+	}
+	MC_CHECK(fewest == 1, @"%d rows went in %llu uploads at best (%llu rows in %llu uploads so far)", ROWS, fewest, rows, uploads);
+	return MC_PASS;
+}
+
+MC_TEST(texture, rows_through_views, ROWS_COVERS ";MTLTexture newTextureViewWithPixelFormat:") {
+	id<MTLTexture> t = rows_texture(dev), view = [t newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+	MC_CHECK(t && view, @"no texture or no view");
+	rows_upload(view, 1, 0, ROWS);
+	NSString* e = rows_hold(t, 1, ROWS, 1);
+	MC_CHECK(!e, @"rows of a view, read from its texture: %@", e);
+	for (NSUInteger y = 0; y < ROWS; y++) {  // each row through both: the later one stays
+		rows_upload(y & 1 ? t : view, 2, y, y + 1);
+		rows_upload(y & 1 ? view : t, 3, y, y + 1);
+	}
+	e = rows_hold(view, 3, ROWS, 3);
+	MC_CHECK(!e, @"rows through both: %@", e);
+	return MC_PASS;
+}
+
+// Rows of parts of a texture: of every level and every slice, face or plane, of any width, some with bytes between them in the
+// app's memory. `want` gets the same bytes, and the texture must hold them.
+enum { PARTS_SIDE = 16, PARTS_LEVELS = 2, PARTS_LAYERS = 6, PARTS_TEXEL = 16 };
+typedef struct {
+	NSUInteger size;  // a texel's bytes
+	BOOL deep;        // 3D: a layer is a plane, else a slice
+	uint8_t want[PARTS_LEVELS][PARTS_LAYERS][PARTS_SIDE][PARTS_SIDE * PARTS_TEXEL];
+} rows_mirror;
+static uint32_t rows_state;
+static uint32_t rows_roll(uint32_t n) { rows_state = rows_state * 1664525 + 1013904223; return (rows_state >> 8) % n; }
+static void parts_row(id<MTLTexture> t, rows_mirror* m, NSUInteger level, NSUInteger layer, NSUInteger x, NSUInteger y, NSUInteger w, NSUInteger gap) {
+	uint8_t row[(PARTS_SIDE + 3) * PARTS_TEXEL];
+	for (size_t i = 0; i < sizeof row; i++) row[i] = (uint8_t)rows_roll(256);
+	const NSUInteger bpr = (w + gap) * m->size;
+	[t replaceRegion:MTLRegionMake3D(x, y, m->deep ? layer : 0, w, 1, 1) mipmapLevel:level slice:m->deep ? 0 : layer
+	       withBytes:row bytesPerRow:bpr bytesPerImage:m->deep ? bpr : 0];
+	memcpy(&m->want[level][layer][y][x * m->size], row, w * m->size);
+}
+static NSString* parts_differ(id<MTLTexture> t, const rows_mirror* m, NSUInteger level, NSUInteger layer) {
+	const NSUInteger side = PARTS_SIDE >> level, bpr = side * m->size;
+	uint8_t got[PARTS_SIDE * PARTS_SIDE * PARTS_TEXEL];
+	memset(got, 0xa5, sizeof got);
+	[t getBytes:got bytesPerRow:bpr bytesPerImage:bpr * side fromRegion:MTLRegionMake3D(0, 0, m->deep ? layer : 0, side, side, 1) mipmapLevel:level
+	      slice:m->deep ? 0 : layer];
+	for (NSUInteger y = 0; y < side; y++)
+		for (NSUInteger i = 0; i < bpr; i++)
+			if (got[y * bpr + i] != m->want[level][layer][y][i])
+				return [NSString stringWithFormat:@"level %lu, layer %lu, (%lu,%lu), byte %lu: %#x, want %#x", (unsigned long)level, (unsigned long)layer,
+				        (unsigned long)(i / m->size), (unsigned long)y, (unsigned long)(i % m->size), got[y * bpr + i], m->want[level][layer][y][i]];
+	return nil;
+}
+static NSString* rows_parts(id<MTLDevice> dev, MTLTextureType type, MTLPixelFormat f, NSUInteger size, rows_mirror* m) {
+	MTLTextureDescriptor* d = [MTLTextureDescriptor new];
+	d.textureType = type; d.pixelFormat = f; d.width = d.height = PARTS_SIDE; d.depth = type == MTLTextureType3D ? 4 : 1;
+	d.arrayLength = type == MTLTextureType2DArray ? 3 : 1; d.mipmapLevelCount = PARTS_LEVELS;
+	d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
+	id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+	if (!t) return @"no texture";
+	memset(m, 0, sizeof *m);
+	m->size = size; m->deep = type == MTLTextureType3D;
+	NSUInteger layers[PARTS_LEVELS];
+	for (NSUInteger l = 0; l < PARTS_LEVELS; l++) {
+		layers[l] = m->deep ? d.depth >> l : type == MTLTextureTypeCube ? 6 : d.arrayLength;
+		for (NSUInteger a = 0; a < layers[l]; a++)  // every byte once, so that all of them are known
+			for (NSUInteger y = 0; y < PARTS_SIDE >> l; y++) parts_row(t, m, l, a, 0, y, PARTS_SIDE >> l, 0);
+	}
+	NSUInteger l = 0, a = 0, x = 0, y = 0, w = PARTS_SIDE, gap = 0;
+	NSString* e = nil;
+	for (int i = 0; i < 1000 && !e; i++) {
+		const uint32_t side = PARTS_SIDE >> l;
+		switch (rows_roll(24)) {
+			case 0: l = rows_roll(PARTS_LEVELS); a = x = y = 0; w = PARTS_SIDE >> l; break;
+			case 1: a = rows_roll((uint32_t)layers[l]); break;
+			case 2: x = rows_roll(side); w = 1 + rows_roll(side - (uint32_t)x); break;
+			case 3: x = 0; w = side; break;
+			case 4: gap = rows_roll(4); break;
+			case 5: y = rows_roll(side); break;
+			case 6: e = parts_differ(t, m, l, a); break;
+			default: parts_row(t, m, l, a, x, y, w, gap); y = (y + 1) % side;
+		}
+	}
+	for (l = 0; l < PARTS_LEVELS; l++)
+		for (a = 0; a < layers[l] && !e; a++) e = parts_differ(t, m, l, a);
+	return e;
+}
+#define PARTS_COVERS "MTLTexture replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:;MTLTexture getBytes:bytesPerRow:bytesPerImage:fromRegion:mipmapLevel:slice:"
+
+MC_TEST(texture, rows_of_parts, PARTS_COVERS) {
+	const MTLTextureType types[] = { MTLTextureType2D, MTLTextureType2DArray, MTLTextureTypeCube, MTLTextureType3D };
+	const struct { MTLPixelFormat f; NSUInteger size; } formats[] = { { MTLPixelFormatR8Unorm, 1 }, { MTLPixelFormatRG8Unorm, 2 },
+		{ MTLPixelFormatRGBA8Unorm, 4 }, { MTLPixelFormatRGBA16Uint, 8 }, { MTLPixelFormatRGBA32Uint, 16 } };
+	rows_mirror* m = malloc(sizeof *m);
+	MC_CHECK(m, @"no memory");
+	NSString* e = nil;
+	rows_state = 1;
+	for (int i = 0; i < 20 && !e; i++) {
+		e = rows_parts(dev, types[i / 5], formats[i % 5].f, formats[i % 5].size, m);
+		if (e) e = [NSString stringWithFormat:@"type %lu, format %lu: %@", (unsigned long)types[i / 5], (unsigned long)formats[i % 5].f, e];
+	}
+	free(m);
+	MC_CHECK(!e, @"%@", e);
+	return MC_PASS;
+}
+
+// Compressed blocks, down to the levels of one texel's height, with rows of a plain texture before each upload: both arrive, and
+// the blocks are the same as in a texture that got them with nothing around.
+MC_TEST(texture, rows_beside_blocks, PARTS_COVERS) {
+	enum { SIDE = 16, LEVELS = 5, BLOCK = 8 };
+	MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatETC2_RGB8 width:SIDE height:SIDE mipmapped:YES];
+	d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
+	id<MTLTexture> alone = [dev newTextureWithDescriptor:d], between = [dev newTextureWithDescriptor:d], plain = rows_texture(dev);
+	MC_CHECK(alone && between && plain, @"no texture");
+	MC_CHECK(alone.mipmapLevelCount == LEVELS, @"%lu levels", (unsigned long)alone.mipmapLevelCount);
+	uint8_t in[LEVELS][4 * 4 * BLOCK], a[4 * 4 * BLOCK], b[4 * 4 * BLOCK];
+	for (size_t i = 0; i < sizeof in; i++) ((uint8_t*)in)[i] = (uint8_t)(i * 7 + 1);
+	NSUInteger row = 0;
+	rows_upload(plain, 1, 0, ROWS);
+	for (int l = 0; l < LEVELS; l++) {
+		const NSUInteger side = SIDE >> l, blocks = (side + 3) / 4, bpr = blocks * BLOCK;
+		for (NSUInteger y = 0; y < side; y += 4) {
+			const MTLRegion r = MTLRegionMake2D(0, y, side, MIN(side - y, (NSUInteger)4));
+			[alone replaceRegion:r mipmapLevel:l slice:0 withBytes:in[l] + y / 4 * bpr bytesPerRow:bpr bytesPerImage:0];
+			[alone getBytes:a bytesPerRow:bpr bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:l slice:0];
+			rows_upload(plain, 2, row, row + 3);
+			row += 3;
+			[between replaceRegion:r mipmapLevel:l slice:0 withBytes:in[l] + y / 4 * bpr bytesPerRow:bpr bytesPerImage:0];
+		}
+	}
+	NSString* e = rows_hold(plain, 2, row, 1);
+	MC_CHECK(!e, @"the plain texture: %@", e);
+	for (int l = 0; l < LEVELS; l++) {
+		const NSUInteger side = SIDE >> l, blocks = (side + 3) / 4, bpr = blocks * BLOCK, n = blocks * bpr;
+		memset(a, 0xa5, sizeof a);
+		memset(b, 0x5a, sizeof b);
+		[alone getBytes:a bytesPerRow:bpr bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:l slice:0];
+		[between getBytes:b bytesPerRow:bpr bytesPerImage:0 fromRegion:MTLRegionMake2D(0, 0, side, side) mipmapLevel:l slice:0];
+		MC_CHECK(!memcmp(a, b, n), @"level %d differs with rows between", l);
+		MC_CHECK(side < 4 || !memcmp(b, in[l], n), @"level %d is not what was uploaded", l);
+	}
+	return MC_PASS;
+}
+
+// `times` looks at every texel of a slice, which must hold `image` all the time: a command buffer, not yet committed. `bad` counts
+// the looks that found something else.
+static id<MTLCommandBuffer> rows_look(id<MTLDevice> dev, id<MTLTexture> t, uint32_t slice, int image, uint32_t times, id<MTLSharedEvent> after,
+                                      id<MTLBuffer> bad, NSUInteger at, NSError** err) {
+	id<MTLComputePipelineState> p = mc_cps(dev, MC_MSL
+		"kernel void look(texture2d_array<uint, access::read> t [[texture(0)]], device atomic_uint& bad [[buffer(0)]], constant uint4& c [[buffer(1)]],\n"
+		"                 uint2 p [[thread_position_in_grid]]) {\n"
+		"  uint n = 0;\n"
+		"  for (uint i = 0; i < c.z; i++) { uint2 q = uint2((p.x + i) % 64, p.y); n += any(t.read(q, c.x) != uint4(q, c.y, 255)); }\n"
+		"  if (n) atomic_fetch_add_explicit(&bad, n, memory_order_relaxed);\n"
+		"}\n", @"look", err);
+	if (!p) return nil;
+	const uint32_t c[4] = { slice, (uint32_t)image, times, 0 };
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	if (after) [cb encodeWaitForEvent:after value:1];
+	id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+	[ce setComputePipelineState:p];
+	[ce setTexture:t atIndex:0];
+	[ce setBuffer:bad offset:at atIndex:0];
+	[ce setBytes:c length:sizeof c atIndex:1];
+	[ce dispatchThreadgroups:MTLSizeMake(ROWS / 8, ROWS / 8, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+	[ce endEncoding];
+	return cb;
+}
+static void rows_slice(id<MTLTexture> t, NSUInteger slice, int image) {
+	uint32_t row[ROWS];
+	for (NSUInteger y = 0; y < ROWS; y++) {
+		for (NSUInteger x = 0; x < ROWS; x++) row[x] = rows_texel(image, x, y);
+		[t replaceRegion:MTLRegionMake2D(0, y, ROWS, 1) mipmapLevel:0 slice:slice withBytes:row bytesPerRow:4 * ROWS bytesPerImage:0];
+	}
+}
+static id<MTLTexture> rows_two_slices(id<MTLDevice> dev) {
+	MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Uint width:ROWS height:ROWS mipmapped:NO];
+	d.textureType = MTLTextureType2DArray; d.arrayLength = 2; d.usage = MTLTextureUsageShaderRead; d.storageMode = MTLStorageModeShared;
+	return [dev newTextureWithDescriptor:d];
+}
+
+// Rows of one slice come while the GPU reads the other one, and rows of a slice once the GPU is done with it. (Rows of what the GPU
+// reads at that moment are the app's mistake on every device.)
+MC_TEST(texture, rows_while_read, PARTS_COVERS) {
+	NSError* err = nil;
+	id<MTLTexture> t = rows_two_slices(dev);
+	id<MTLBuffer> bad = mc_buf(dev, 1024);
+	MC_CHECK(t && bad, @"no texture or no buffer");
+	const uint32_t* n = bad.contents;
+	BOOL beside = NO;
+	uint32_t times = 2000;
+	for (int round = 0; round < 6; round++, times *= 2) {
+		const int image = 1 + 3 * round;
+		rows_slice(t, 0, image);
+		id<MTLCommandBuffer> first = rows_look(dev, t, 0, image, times, nil, bad, 0, &err);
+		MC_NOTNIL(first, err);
+		id<MTLCommandBuffer> second = rows_look(dev, t, 1, image + 1, 1, nil, bad, 256, &err);
+		MC_NOTNIL(second, err);
+		[first commit];
+		rows_slice(t, 1, image + 1);
+		[second commit];
+		beside |= first.status < MTLCommandBufferStatusCompleted;
+		[second waitUntilCompleted];
+		[first waitUntilCompleted];
+		MC_CHECK(first.status == MTLCommandBufferStatusCompleted && second.status == MTLCommandBufferStatusCompleted, @"round %d: status %ld and %ld", round,
+			(long)first.status, (long)second.status);
+		rows_slice(t, 0, image + 2);
+		id<MTLCommandBuffer> third = rows_look(dev, t, 0, image + 2, 1, nil, bad, 512, &err);
+		MC_NOTNIL(third, err);
+		NSString* e = mc_run(third);
+		MC_CHECK(!e, @"round %d: %@", round, e);
+		MC_CHECK(!n[0] && !n[64] && !n[128], @"round %d: wrong looks: %u at the slice nobody wrote, %u at the one written meanwhile, %u at the one written after",
+			round, n[0], n[64], n[128]);
+	}
+	if (!beside) MC_SKIPF(@"all right, but the GPU was always done before the rows came");
+	return MC_PASS;
+}
+
+// A command buffer is committed and waits for the app, which uploads rows and then sets the event: the GPU must find them
+MC_TEST(texture, rows_before_signal, PARTS_COVERS ";MTLCommandBuffer encodeWaitForEvent:value:;MTLSharedEvent signaledValue") {
+	NSError* err = nil;
+	id<MTLTexture> t = rows_two_slices(dev);
+	id<MTLBuffer> bad = mc_buf(dev, 256);
+	MC_CHECK(t && bad, @"no texture or no buffer");
+	for (int image = 1; image < 9; image++) {
+		id<MTLSharedEvent> e = [dev newSharedEvent];
+		id<MTLCommandBuffer> cb = rows_look(dev, t, image & 1, image, 1, e, bad, 0, &err);
+		MC_NOTNIL(cb, err);
+		[cb commit];
+		rows_slice(t, image & 1, image);
+		e.signaledValue = 1;
+		[cb waitUntilCompleted];
+		MC_CHECK(cb.status == MTLCommandBufferStatusCompleted, @"image %d: status %ld", image, (long)cb.status);
+		MC_CHECK(!*(const uint32_t*)bad.contents, @"image %d: %u texels without their rows", image, *(const uint32_t*)bad.contents);
+	}
+	return MC_PASS;
+}
+
 static IOSurfaceRef surface(OSType format, int bytes) {
 	NSDictionary* d = @{ (id)kIOSurfaceWidth : @16, (id)kIOSurfaceHeight : @16, (id)kIOSurfaceBytesPerElement : @(bytes),
 		(id)kIOSurfaceBytesPerRow : @(16 * bytes), (id)kIOSurfacePixelFormat : @(format) };

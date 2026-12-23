@@ -23,11 +23,17 @@ import re
 from struct import pack, unpack_from
 
 from bindings import LOCAL_ARGUMENT_OFFSET, Table, decode, launch_layout
-from dynamic import DISPATCH, SAMPLES, tile_layers, tile_local, tile_plain, tile_samples, tile_strip
+from dynamic import (DISPATCH, SAMPLES, tile_layers, tile_local, tile_plain, tile_samples, tile_samples_once,
+                     tile_strip)
 from extract import AGX3C, CHIPS, METADATA, extract, isa_of, section
 
 # The request's first line and Apple's pipeline-script entry it maps to.
 REQUEST = re.compile(r"tile colors (\[.*\]) samples (\d+) matches ([01])")
+# A function that does not wait for its tile runs as a draw. The hardware cuts the triangle into pieces, and a pixel with samples in
+# two of them would run its thread twice (tile.md, "Several samples a pixel"), unless the driver keeps the cuts out of the pass (TM1).
+# metal2vulkan refuses such a reply with the same words.
+DRAWN_SAMPLES = ("a tile function without a threadgroup barrier or threadgroup memory in a pass with several samples a pixel: "
+                 "some of its threads would run twice")
 # The internal vertex function: one triangle over the render target, as Apple's driver vertex
 # program (agc.tile_dispatch_vertex_rect) covers every tile of the render target.
 VERTEX_NAME = "isim_tile_vertex"
@@ -148,6 +154,9 @@ def capture(capture, vertex=compile_vertex, *, chip=None):
     labels, samples, matches, name = parse((capture / "1.txt").read_text())
     strip, layered = samples == 1 and tile_strip(chip, accept), tile_layers(chip, accept)
     check_dispatch(accept, strip, chip, samples)
+    helper = (capture / "1.helper").exists()
+    if samples != 1 and not helper and not tile_samples_once(chip, accept):
+        raise ValueError(DRAWN_SAMPLES)
     if (capture / "1-frag.metallib").exists():
         raise ValueError("a tile request carries one library")
     work = capture.parent / "tile-vertex"
@@ -163,7 +172,7 @@ def capture(capture, vertex=compile_vertex, *, chip=None):
     if layered:
         opts["layered"] = True
     local = tile_local(chip, accept)
-    if (capture / "1.helper").exists():
+    if helper:
         opts["helper"] = True
         block = (capture / "1.helper").read_text()
         if block:
@@ -200,10 +209,13 @@ def scripts(pipeline, opts):
     pipeline, and the tile function as a tile render pipeline of the same colour formats."""
     from batch import compiler_pipeline, render_script
     vertex = {k: v for k, v in pipeline.items() if k not in ("fragment_function", "function_constants")}
+    # Apple's compiler crashes on some functions for several samples a pixel that may run on part of a tile. One that runs as
+    # a draw never does: a dispatch of another size than the tile is refused by name (metal2vulkan `whole_tile`, Borealis).
+    whole = opts["matches"] or pipeline["raster_sample_count"] != 1
     tile = {"tile_function": pipeline["fragment_function"],
             "color_attachments": [{"pixel_format": a["pixel_format"]} for a in pipeline["color_attachments"]],
             "raster_sample_count": pipeline["raster_sample_count"],
-            "threadgroup_size_matches_tile_size": opts["matches"]}
+            "threadgroup_size_matches_tile_size": whole}
     return {"vertex": render_script(compiler_pipeline(vertex), False),
             "tile": {"pipelines": {"tile_render_pipelines": [tile]}}}
 

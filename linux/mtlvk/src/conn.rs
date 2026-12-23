@@ -766,6 +766,10 @@ struct CopiedBack {
     at: u64,
     /// set by the command buffer's completed handler, which every committed one runs
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// its queue, and the last work `State::flow` knew as it was committed
+    behind: (u64, u64),
+    /// the log has it that a read did not wait for its end
+    told: Cell<bool>,
 }
 
 impl CopiedBack {
@@ -782,9 +786,10 @@ impl CopiedBack {
         self.at <= span.start && span.end - self.at <= self.buf.length()
     }
 
-    /// Wait for the end of the command buffer, but not for good: it may wait for an event that a later one signals.
-    fn finish(&self, until: std::time::Instant) -> bool {
-        while self.pending() && std::time::Instant::now() < until {
+    /// Wait for the end of the command buffer, but not for good, and not where it waits for an event nobody has signalled:
+    /// the signal may be a request this loop has still to read.
+    fn finish(&self, until: std::time::Instant, flow: &hold::Flow) -> bool {
+        while self.pending() && std::time::Instant::now() < until && !flow.stands(self.behind.0, self.behind.1) {
             std::thread::sleep(std::time::Duration::from_micros(100));
         }
         !self.pending()
@@ -890,6 +895,28 @@ impl std::hash::Hasher for IdHasher {
 pub type IdMap<V> = HashMap<u64, V, IdHash>;
 pub type IdSet = std::collections::HashSet<u64, IdHash>;
 
+/// A command buffer as far as it is recorded.
+struct Recording {
+    q: CommandQueue,
+    cb: CommandBuffer,
+    /// the next command's number, of `count`
+    next: u32,
+    count: u32,
+    /// the commands still to come that need all before them done
+    flush_at: std::collections::HashSet<u32>,
+    sum: crate::hang::Summary,
+    /// a command of the first encoder that used a memoryless texture where Metal allows none: the command buffer runs,
+    /// and ends with InvalidResource
+    invalid_at: Option<u32>,
+    npass: u32,
+    dumps: Vec<(String, Buffer)>,
+    /// the signals and waits of what `cb` has so far
+    points: Vec<hold::Point>,
+    t_recv: std::time::Instant,
+    recv_mono: u64,
+    prof_cpu0: u64,
+}
+
 pub struct State {
     device: Device,
     objs: IdMap<Obj>,
@@ -930,6 +957,9 @@ pub struct State {
     out: Sink,
     /// The client's waits for event values (conn/waits.rs).
     waits: waits::Waits,
+    /// The committed command buffers that signal events or wait for them, and those put aside in the middle (conn/hold.rs).
+    pub flow: hold::Flow,
+    held: Vec<hold::Held>,
     pub log: bool,
     /// x86Sim: library bytes (by library id) and (library id, name) by function id, kept so that a refused
     /// render pipeline can be written to var/metal/failed/ and replayed with the metal2vulkan CLI.
@@ -978,6 +1008,8 @@ pub struct State {
     /// (failed.rs). The command is the one it is at, except where earlier work failed (`icb_flush`).
     at_command: u32,
     failed_code: u32,
+    /// ... and whether that is no refusal: a wait's own limit was over, or its app is gone.
+    given_up: bool,
     pso_names: IdMap<String>,
     /// Each RPS_NEW pipeline's tessellation fields (conn/tess.rs).
     tess: HashMap<u64, tess::Tess>,
@@ -1030,6 +1062,7 @@ fn tex_bytes(d: &TextureDescriptor) -> u64 {
 impl Drop for State {
     fn drop(&mut self) {
         self.waits.end();
+        self.abandon_all();
         self.objs.clear();
         for (_, (class, i)) in self.idx.drain() {
             release_index(class, i);
@@ -1239,6 +1272,8 @@ impl State {
             helper,
             out,
             waits: Default::default(),
+            flow: Default::default(),
+            held: Vec::new(),
             log: std::env::var_os("MTLVK_LOG").is_some(),
             lib_bytes: HashMap::new(),
             func_src: HashMap::new(),
@@ -1262,6 +1297,7 @@ impl State {
             commits: 0,
             at_command: failed::NO_COMMAND,
             failed_code: failed::INTERNAL,
+            given_up: false,
             pso_names: IdMap::default(),
             tess: HashMap::new(),
             ftab: Default::default(),
@@ -1558,7 +1594,9 @@ impl State {
             }
             QUEUE_ABANDON => {
                 // each ends as every command buffer does, with its completed handler and so its EV_CB_DONE
-                if let Some(Obj::Queue(q)) = self.objs.get(&r.u64()) {
+                let id = r.u64();
+                self.drop_held(id);
+                if let Some(Obj::Queue(q)) = self.objs.get(&id) {
                     q.abandon();
                 }
                 None
@@ -1566,22 +1604,7 @@ impl State {
             CB_COMMIT => {
                 self.commits += 1;
                 let (queue, cb) = (r.u64(), r.u64());
-                let received = mono_ns();
-                (self.at_command, self.failed_code) = (failed::NO_COMMAND, failed::INTERNAL);
-                if let Err(e) = self.cb_commit(queue, cb, &mut r) {
-                    if cfg!(feature = "native-agx") {
-                        // Loud, not fatal: the kit's checks count these lines.
-                        eprintln!("mtlvk: NATIVE REFUSAL: native command buffer {cb:#x} refused: {e}");
-                    }
-                    if !crate::hang::is_lost() && self.device.loss().is_none() {
-                        eprintln!("mtlvk: command buffer {cb:#x}: {e}");
-                    }
-                    // refused, it has no GPU times; a device's failed one has some, positive and in order, and so has this
-                    let (start, end) = (received as f64 / 1e9, mono_ns() as f64 / 1e9);
-                    (self.out)(EV_CB_DONE, 0, failed::event(cb, start, end, Some((self.failed_code, self.at_command, e.as_str()))));
-                    // a lost device ends mtlvk here, with the status sent
-                    crate::hang::end_if_lost(Some((self.conn, cb)));
-                }
+                self.commit(queue, cb, r.rest());
                 None
             }
             EVENT_NEW => {
@@ -2875,7 +2898,23 @@ impl State {
         }
     }
 
-    fn cb_commit(&mut self, queue: u64, id: u64, r: &mut Rd) -> Res<()> {
+    /// Command buffer `cb`, which `commit` or `go_on` (conn/hold.rs) could not record to its end, fails with `why`.
+    fn refused(&mut self, cb: u64, received: u64, why: &str) {
+        if cfg!(feature = "native-agx") && !self.given_up {
+            // Loud, not fatal: the kit's checks count these lines.
+            eprintln!("mtlvk: NATIVE REFUSAL: native command buffer {cb:#x} refused: {why}");
+        }
+        if !self.given_up && !crate::hang::is_lost() && self.device.loss().is_none() {
+            eprintln!("mtlvk: command buffer {cb:#x}: {why}");
+        }
+        // refused, it has no GPU times; a device's failed one has some, positive and in order, and so has this
+        let (start, end) = (received as f64 / 1e9, mono_ns() as f64 / 1e9);
+        (self.out)(EV_CB_DONE, 0, failed::event(cb, start, end, Some((self.failed_code, self.at_command, why))));
+        // a lost device ends mtlvk here, with the status sent
+        crate::hang::end_if_lost(Some((self.conn, cb)));
+    }
+
+    fn cb_commit(&mut self, queue: u64, id: u64, received: u64, r: &mut Rd) -> Res<()> {
         if crate::hang::is_lost() { return Err("device lost".into()); }
         let q = match self.objs.get(&queue) {
             Some(Obj::Queue(q)) => q.clone(),
@@ -2892,18 +2931,23 @@ impl State {
         if let Some(p) = self.prof.as_mut().filter(|_| *crate::prof::REPEATS) {
             p.repeats.cb(count, &r.b[r.at..]);
         }
-        // GPU-encoded indirect command buffers (icbgpu.rs): where the work so far is committed and waited for
+        // GPU-encoded indirect command buffers and sparse mappings: where the work so far is committed and waited for
         let flush_at = self.icb_flush_points(&r.b[r.at..], count);
-        let mut cb: CommandBuffer = q.command_buffer().map_err(err("command buffer"))?;
+        let cb = q.command_buffer().map_err(err("command buffer"))?;
+        let (sum, invalid_at, npass, dumps, points) = Default::default();
+        let recording = Recording { q, cb, next: 0, count, flush_at, sum, invalid_at, npass, dumps, points, t_recv, recv_mono, prof_cpu0 };
+        self.record(queue, id, received, r, recording)
+    }
+
+    /// Records a command buffer's commands from `next` on and commits it, or puts it aside in the middle (conn/hold.rs).
+    fn record(&mut self, queue: u64, id: u64, received: u64, r: &mut Rd, recording: Recording) -> Res<()> {
+        let Recording { q, mut cb, next, count, mut flush_at, mut sum, mut invalid_at, mut npass, mut dumps, mut points, t_recv, recv_mono, prof_cpu0 } = recording;
         let mut enc = Enc::None;
         // x86Sim: diagnostics, MTLVK_DUMP_PASSES=<dir>: every render pass's colour attachments are copied out
         // after the pass (in this command buffer) and written to <dir> when it completes (MTLVK_DUMP_MAX command
         // buffers with render passes, default 60)
         let dump_dir = KNOBS.dump_dir.as_deref();
         let mut dump_targets: Vec<(Texture, u64)> = Vec::new();
-        let mut dumps: Vec<(String, Buffer)> = Vec::new();
-        let mut npass = 0u32;
-        let mut sum = crate::hang::Summary::default();
         // x86Sim modern-raster: the render encoder's rasterization rate map (C_RE_RATE_MAP), if any
         let mut rate = raster::Pass::default();
         let mut amp = amplify::Encoder::default();
@@ -2911,14 +2955,15 @@ impl State {
         // (only an encoder of a client that holds one can run one, and none is made during a commit)
         let mut shadow = icb::Shadow::default();
         let shadowed = !self.icbs.is_empty();
-        // a command of the first encoder that used a memoryless texture where Metal allows none: the command buffer runs,
-        // and ends with InvalidResource
-        let mut invalid_at: Option<u32> = None;
-        for n in 0..count {
+        for n in next..count {
             self.at_command = n;
-            if flush_at.contains(&n) {
+            if !flush_at.is_empty() && flush_at.remove(&n) {
                 enc.end()?;
-                self.icb_flush(&q, &mut cb, invalid_at)?;
+                if let Some(part) = self.icb_flush(queue, &q, &mut cb, invalid_at, &mut points)? {
+                    let recording = Recording { q, cb, next: n, count, flush_at, sum, invalid_at, npass, dumps, points, t_recv, recv_mono, prof_cpu0 };
+                    self.hold(queue, id, received, part, recording, &r.b[r.at..]);
+                    return Ok(());
+                }
             }
             let (kind, size) = (r.u32(), r.u32());
             let body = r.bytes(size as usize);
@@ -2973,11 +3018,10 @@ impl State {
                     }
                 }
                 C_AS_BEGIN..=C_AS_END => self.accel_command(&cb, &mut enc, kind, &mut c)?,
-                // x86Sim Metal 4 sparse: a mapping change, between encoders: the work so far is committed and waited
-                // for, the change bound, and the command buffer goes on (conn/sparse.rs)
+                // x86Sim Metal 4 sparse: a mapping change, between encoders: the work so far was committed and waited
+                // for (`flush_at`), the change is bound, and the command buffer goes on (conn/sparse.rs)
                 C_SPARSE_TEXTURE | C_SPARSE_BUFFER => {
                     enc.end()?;
-                    self.icb_flush(&q, &mut cb, invalid_at)?;
                     self.sparse_command(kind, &mut c).map_err(|e| format!("sparse command {kind}: {e}"))?;
                 }
                 C_CS_AS => {
@@ -3062,7 +3106,12 @@ impl State {
                     let mut pass = self.pass(&mut c)?;
                     self.visibility_begin(&mut pass);
                     let native = cfg!(all(unix, feature = "native-agx"));
-                    let open = tile::open_tile(&pass, tile::pass_sample_length(body), &r.b[r.at..], count - n - 1);
+                    let memory = crate::offers::tile_memory(&self.device);
+                    let open = tile::open_tile(&pass, tile::pass_sample_length(body), memory, &r.b[r.at..], count - n - 1);
+                    if native && tile::older_client(body, &open) {
+                        static SAID: std::sync::Once = std::sync::Once::new();
+                        SAID.call_once(|| eprintln!("mtlvk: a pass with {} samples a pixel uses its tiles, and libsimshim named no size for them: it is probably older than this mtlvk. {}x{} is used, and a tile function can miss pixels if the pass's imageblockSampleLength is larger than its colours (said once)", open.samples, open.size[0], open.size[1]));
+                    }
                     let tiles = if kind == C_RENDER_PASS_TILE {
                         let block = tile::pass_block(&r.b[r.at..], count - n - 1, |id| match self.objs.get(&id) {
                             Some(Obj::Rps(p)) => p.native_imageblock(),
@@ -3223,6 +3272,8 @@ impl State {
                     enc.end()?;
                     let (e, v) = (c.u64(), c.u64());
                     let ev = self.event(e)?;
+                    let does = if kind == C_SIGNAL { flow::Does::Signal } else { flow::Does::Wait };
+                    points.push(hold::Point { id: e, event: ev.clone(), value: v, does });
                     if kind == C_SIGNAL {
                         cb.encode_signal_event(ev.as_event(), v).map_err(err("signal"))?;
                     } else {
@@ -3293,7 +3344,7 @@ impl State {
         for id in self.touched.borrow().iter().filter(|_| !sampled.is_empty()) {
             if let (Some(&(dev, ino, at)), Some(Obj::Buf(b))) = (self.buf_keys.get(id), self.objs.get(id)) {
                 if sampled.contains(&(dev, ino)) {
-                    copies.push(CopiedBack { memfd: (dev, ino), span: at..at + b.length(), buf: b.clone(), at, done: done.clone() });
+                    copies.push(CopiedBack { memfd: (dev, ino), span: at..at + b.length(), buf: b.clone(), at, done: done.clone(), behind: (0, 0), told: Cell::new(false) });
                 }
             }
         }
@@ -3309,7 +3360,7 @@ impl State {
                     r = r.and(be.copy_from_texture_to_buffer(v, place(0, 0, [0; 3]), [w, h, 1], &p.buf, layout).map_err(err("copy back")));
                     if let Some(&(dev, ino, at)) = self.buf_keys.get(&p.buf_id).filter(|k| sampled.contains(&(k.0, k.1))) {
                         let start = at + p.offset;
-                        copies.push(CopiedBack { memfd: (dev, ino), span: start..start + p.bpr * h as u64, buf: p.buf.clone(), at, done: done.clone() });
+                        copies.push(CopiedBack { memfd: (dev, ino), span: start..start + p.bpr * h as u64, buf: p.buf.clone(), at, done: done.clone(), behind: (0, 0), told: Cell::new(false) });
                     }
                 }
             }
@@ -3354,9 +3405,10 @@ impl State {
                 // wait for them (rare), and the hash says what they left.
                 let one = writers.last().filter(|c| c.holds(&plane) && writers.iter().all(|o| o.buf.block() == c.buf.block()));
                 let until = std::time::Instant::now() + std::time::Duration::from_millis(250);
-                let late = one.is_none() && !writers.iter().all(|c| c.finish(until));
-                if late {
-                    eprintln!("mtlvk: surface sampled by {id:#x} is still written after 250 ms: refreshed now, perhaps too early");
+                let late = one.is_none() && !writers.iter().all(|c| c.finish(until, &self.flow));
+                // once for each writer: one that stands at an event is met by every frame until its signal
+                if late && writers.iter().filter(|c| c.pending() && !c.told.replace(true)).count() > 0 {
+                    eprintln!("mtlvk: surface sampled by {id:#x} is still written after 250 ms, or its writer waits for an event: refreshed now, perhaps too early");
                 }
                 if let Some(c) = one {
                     behind.push((id, c.buf.clone(), plane.start - c.at));
@@ -3483,7 +3535,12 @@ impl State {
             };
         }
         let dispatches = sum.dispatches + sum.indirect_dispatches;
+        let signals = (!points.is_empty()).then(|| (self.flow.clone(), self.flow.begin(queue, points)));
+        let never = signals.clone();
         cb.add_completed_handler(move |cb: &CommandBuffer| {
+            if let Some((flow, token)) = &signals {
+                flow.done(*token);
+            }
             if let Some(&t) = token2.get() {
                 crate::hang::done(t, matches!(cb.status(), CommandBufferStatus::Completed), cb.error());
             }
@@ -3559,8 +3616,16 @@ impl State {
         let _ = token.set(t);
         // a commit that fails runs no handler: its entry goes now
         let t_commit_call = std::time::Instant::now();
-        cb.commit().inspect_err(|_| crate::hang::done(t, false, None)).map_err(err("commit"))?;
+        cb.commit()
+            .inspect_err(|_| {
+                crate::hang::done(t, false, None);
+                if let Some((flow, token)) = &never {
+                    flow.done(*token);
+                }
+            })
+            .map_err(err("commit"))?;
         // only now: one that is never committed would stay pending for good
+        copies.iter_mut().for_each(|c| c.behind = (queue, self.flow.last()));
         self.copied.append(&mut copies);
         if let Some(p) = self.prof.as_mut() {
             p.cb.commit_ns = t_commit_call.elapsed().as_nanos() as u64;
@@ -4528,6 +4593,9 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
             return;
         }
     };
+    // wakes this loop: a part of a command buffer has ended that the rest waits for (conn/hold.rs), or a compile is done
+    let wake = waker();
+    state.flow.wake = wake.as_ref().map(|(_, wake)| wake.clone());
     state.conn = n;
     state.peer = peer.clone();
     state.peer_pid = peer_pid(fd).unwrap_or(0);
@@ -4538,8 +4606,6 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     // Render, mesh, tile and compute pipelines whose compile runs on (agx_deferring), each with its message, its request's
     // digest and the dynamic libraries there were when it came (State::dylibs), while this loop serves the app's other
     // messages; the compiling thread wakes the loop.
-    #[cfg(feature = "native-agx")]
-    let wake = compile_waker();
     #[cfg(feature = "native-agx")]
     let mut waiting: Vec<(u32, Vec<u8>, u64, [u8; 32], BTreeSet<u64>)> = Vec::new();
     // OBJ_DELs of dynamic libraries that came meanwhile (drops_dynamic_library)
@@ -4554,7 +4620,10 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     };
     loop {
         #[cfg(feature = "native-agx")]
-        if let (false, Some((ready, waker))) = (waiting.is_empty(), &wake) {
+        let compiling = !waiting.is_empty();
+        #[cfg(not(feature = "native-agx"))]
+        let compiling = false;
+        if let (true, Some((ready, _))) = (compiling || state.holds(), &wake) {
             let mut fds = [
                 libc::pollfd { fd, events: libc::POLLIN, revents: 0 },
                 libc::pollfd { fd: ready.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -4572,14 +4641,16 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
                 let mut count = 0u64;
                 // SAFETY: an 8-byte read from the nonblocking eventfd.
                 unsafe { libc::read(ready.as_raw_fd(), (&mut count as *mut u64).cast(), 8) };
+                state.go_on();
+                #[cfg(feature = "native-agx")]
                 for (op, payload, seq, digest, mut dylibs) in std::mem::take(&mut waiting) {
                     if !metal2vulkan_runtime::agx_ready(&digest) {
                         waiting.push((op, payload, seq, digest, dylibs));
                         continue;
                     }
                     std::mem::swap(&mut state.dylibs, &mut dylibs);
-                    let (reply, again) =
-                        metal2vulkan_runtime::agx_deferring(waker.clone(), || state.handle(op, &payload, None));
+                    let waker = wake.as_ref().map(|(_, wake)| wake.clone()).expect("a compile was deferred");
+                    let (reply, again) = metal2vulkan_runtime::agx_deferring(waker, || state.handle(op, &payload, None));
                     std::mem::swap(&mut state.dylibs, &mut dylibs);
                     match (again, reply) {
                         (Some(digest), _) => waiting.push((op, payload, seq, digest, dylibs)),
@@ -4587,6 +4658,7 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
                         (None, None) => {}
                     }
                 }
+                #[cfg(feature = "native-agx")]
                 if waiting.is_empty() {
                     for payload in dropped.drain(..) {
                         state.handle(OBJ_DEL, &payload, None);
@@ -4648,10 +4720,9 @@ pub fn serve(n: usize, device: Device, stream: UnixStream) {
     }
 }
 
-/// An eventfd that wakes a connection's loop when a compile it deferred is done, and the waker that
-/// signals it; none (every compile is waited for) if the kernel gives no eventfd.
-#[cfg(feature = "native-agx")]
-fn compile_waker() -> Option<(Arc<OwnedFd>, metal2vulkan_runtime::AgxWaker)> {
+/// An eventfd that wakes a connection's loop when something it put off can go on, and the waker that signals it; none
+/// (every compile, and every part of a command buffer, is waited for) if the kernel gives no eventfd.
+fn waker() -> Option<(Arc<OwnedFd>, flow::Wake)> {
     // SAFETY: eventfd returns a new descriptor, or -1.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
     if fd < 0 {
@@ -4660,7 +4731,7 @@ fn compile_waker() -> Option<(Arc<OwnedFd>, metal2vulkan_runtime::AgxWaker)> {
     // SAFETY: the descriptor is new and only this OwnedFd owns it.
     let ready = Arc::new(unsafe { OwnedFd::from_raw_fd(fd) });
     let signal = ready.clone();
-    let waker: metal2vulkan_runtime::AgxWaker = Arc::new(move || {
+    let waker: flow::Wake = Arc::new(move || {
         let one = 1u64;
         // SAFETY: an 8-byte write to the eventfd this closure keeps open.
         unsafe { libc::write(signal.as_raw_fd(), (&one as *const u64).cast(), 8) };
@@ -4696,6 +4767,9 @@ mod timestamp;
 mod failed;
 /// isim: the client's waits for shared event values
 mod waits;
+/// isim: command buffers put aside in the middle, for an event nobody has signalled yet
+mod hold;
+mod flow;
 
 /// x86Sim: whether pipelines go to the native compiler (the operator's live compiler or ahead-of-time cache): CPS_NEW
 /// then writes its request, and LIB_NEW compiles kernels ahead.

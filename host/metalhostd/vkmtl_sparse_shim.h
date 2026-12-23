@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "vkmtl_copy.h"
 #include "vkmtl_sparse_carrier.h"
 
 // MTLSparsePageSize (MTLSparsePageSize16 = 101, 64 = 102, 256 = 103) in bytes, 0 for anything else
@@ -69,19 +70,18 @@ static inline vkmtl_sparse_carrier_op* vkmtl_sparse_carrier_add(vkmtl_sparse_car
 	return o;
 }
 
-// Reading one (metalhostd): the ops of the len bytes at p, their count (0 to MAX_OPS); -1: not a carrier (no magic:
-// an ordinary bind at the carrier's index); -2: a malformed carrier (the magic, but a version, count, pad or length
-// this metalhostd does not take).
-static inline int vkmtl_sparse_carrier_ops(const void* p, uint64_t len, const vkmtl_sparse_carrier_op** ops) {
-	vkmtl_sparse_carrier_head h;
-	if (!p || len < sizeof(h)) return -1;
-	memcpy(&h, p, sizeof(h));
-	if (h.magic != VKMTL_SPARSE_CARRIER_MAGIC) return -1;
-	if (h.version != VKMTL_SPARSE_CARRIER_VERSION || h.pad || h.count > VKMTL_SPARSE_CARRIER_MAX_OPS ||
-	    len < sizeof(h) + (uint64_t)h.count * sizeof(vkmtl_sparse_carrier_op))
+// Reading one (metalhostd) of the len bytes at p to *c, as those are the app's and may change (vkmtl_copy.h). How many ops it
+// has (0 to MAX_OPS); -1: not a carrier (no magic: an ordinary bind at the carrier's index); -2: a malformed carrier (the
+// magic, but a version, count, pad or length this metalhostd does not take).
+static inline int vkmtl_sparse_carrier_read(const void* p, uint64_t len, vkmtl_sparse_carrier* c) {
+	if (!p || len < sizeof(c->head)) return -1;
+	vkmtl_copy_in(&c->head, p, sizeof(c->head));
+	if (c->head.magic != VKMTL_SPARSE_CARRIER_MAGIC) return -1;
+	if (c->head.version != VKMTL_SPARSE_CARRIER_VERSION || c->head.pad || c->head.count > VKMTL_SPARSE_CARRIER_MAX_OPS ||
+	    len < vkmtl_sparse_carrier_bytes(c))
 		return -2;
-	*ops = (const vkmtl_sparse_carrier_op*)((const char*)p + sizeof(h));
-	return (int)h.count;
+	vkmtl_copy_in(c->op, (const char*)p + sizeof(c->head), vkmtl_sparse_carrier_bytes(c) - sizeof(c->head));
+	return (int)c->head.count;
 }
 
 // The pages a map op takes: a texture's region of tiles (a level at or past firstMipmapInTail: the slice's tail,

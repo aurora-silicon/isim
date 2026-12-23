@@ -33,7 +33,9 @@ EXTENDED = ["tile_edges", "tile_barrier", "tile_local", "tile_kernel", "tile_blo
             "mesh_objects", "mesh_object_layers", "mesh_refused", "function_tables", "unattached", "app_states", "app_textures",
             "webgl", "barycentric", "late_depth", "icb_mixed", "amplify_refused", "amplify_library", "stores", "mesh_arguments",
             "mesh_constants", "mesh_textures", "vertex_writes", "replay_refused", "image_writes", "over_buffer",
-            "tile_read", "tile_samples", "tile_layers", "dylib_stages", "constant_spills"]
+            "tile_read", "tile_samples", "tile_layers", "tile_area", "dylib_stages", "constant_spills", "loads",
+            "rt_pairs", "rt_updates", "a2c_depth", "viewport_fraction", "pass_chain", "kept_colours", "pass_sampled",
+            "colors_untouched", "shader_written"]
 SETS = {"default": FAMILIES, "extended": EXTENDED}
 # In neither set, only by --family: cases that measure, and a mechanism written out in Metal.
 APART = ["tile_measure", "mesh_by_hand", "invocations"]

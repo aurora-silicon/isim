@@ -20,7 +20,7 @@ such list of chips, but it has only been started on M3 Pro and M5 Pro so far.
 `tools/native/isim doctor` tells you which of these applies to your Mac, in its line `native build`. It needs only a fresh
 clone ("Building and running" has the command), nothing built. Its FAILs are then what you haven't built.
 
-Coming from v14 or v13? "Updating from v14" says what to build again.
+Coming from v15 or older? "Updating from v15" says what to build again.
 
 **On an M3, M3 Pro or M3 Max, the native build needs the GPU firmware of macOS 27.2 or newer.** It comes with the small macOS
 that the Aurora installer puts next to Linux, not with your own macOS, and an installation from before 16 December 2026 can
@@ -82,7 +82,9 @@ journal (`journalctl --user -u isim-prewarm-iphone`) instead of booting a phone 
 
 ### The launcher on this host
 
-The x86sim launcher (tools/launcher) runs phones natively too. Two settings, from the environment or x86sim.env:
+The x86sim launcher (tools/launcher) is meant to run phones natively too, but it can't start one on a Mac yet: our test with
+v16 on an M3 Pro ended with "no container launcher after 60 s". Use `tools/native/isim` instead. The launcher has two settings
+for this, from the environment or x86sim.env:
 
 - `X86SIM_NATIVE`: whether the phone's code runs on the CPU as it is, with no translator and none of its caches or
   checks. Unset, the launcher's own architecture decides: on in an aarch64 build, off in an x86_64 one. `0` on aarch64
@@ -218,9 +220,9 @@ M3 Max), G16G (M4), G17P (A18 Pro, M4 Pro, M4 Max) and G17S (M5 Pro, M5 Max). G1
 imported on a PC, and never run on the chip. Not every chip has everything yet; the rest is refused by name. Mesh pipelines
 with an object stage run on G17S in the hardware's own stage. There, an object function that writes to a buffer is refused,
 because the hardware can run some of its threads twice. On the other chips object functions become a compute kernel in front
-of the draw. So far that way has run on G15S (M3 Pro) and G17P
-(A18 Pro), where all its tests were right. On G17S (M5 Pro), all the object tests that we ran were right. We left out one
-with 66,000 object threadgroups there, because an earlier build ended in a GPU page fault with it. All of them take tile
+of the draw. That way has run on an M3 Pro and an A18 Pro, and all the tests that we ran there were right. An M4 hasn't run it
+yet. On an M5 Pro, all the object tests that we ran were right, too. We left out one with 66,000 object threadgroups there,
+because it can end in a GPU page fault ([mesh_tess.md](../tests/metal/native/mesh_tess.md) has the details). All chips take tile
 functions and explicit imageblocks in a render pass. An app can choose tiles of 16x16 or 32x32 pixels, in anti-aliased passes
 32x16 as well, and no other size. Sparse resources need a kernel driver with GPU soft faults, and on G15S and G16G that
 driver has to be `aurora-agx`.
@@ -247,10 +249,15 @@ the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, 
    `--depth 1` leaves out Mesa's history: 409 MB instead of 1.2 GB.
 
    ```sh
-   git clone --depth 1 --branch isim-native-15-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
-   meson setup build -Dvulkan-drivers=aurora -Dgallium-drivers= -Dplatforms=x11,wayland \
-       -Dmesa-clc=enabled -Dprecomp-compiler=enabled && ninja -C build
+   git clone --depth 1 --branch isim-native-16-pre1 https://github.com/aurora-silicon/mesa.git && cd mesa
+   meson setup build -Dbuildtype=release -Dcpp_link_args=-fno-use-linker-plugin -Dvulkan-drivers=aurora \
+       -Dgallium-drivers= -Dplatforms=x11,wayland -Dmesa-clc=enabled -Dprecomp-compiler=enabled && ninja -C build
    ```
+
+   Don't leave out the first two options, because they make the driver that we test. Without `-Dbuildtype=release`, Mesa
+   optimizes less and keeps assertions in the driver, and a failed one ends mtlvk. `-fno-use-linker-plugin` is for GCC, which
+   otherwise optimizes the driver once more while linking it: nothing breaks without it, you only get a driver that we've
+   tested less.
 
    With these options the build needs, besides meson and ninja: a C and C++ compiler, pkg-config, glslang, Python with
    mako, PyYAML and packaging, and the development files of LLVM, clang, the SPIR-V LLVM translator (of the same LLVM
@@ -310,6 +317,9 @@ the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, 
    `--cache user` keeps what it compiles in `~/.cache/isim/native/<runtime build>`, for every phone of yours. After an
    update it compiles all of it again in the background when a phone first starts, not when an app first needs it.
 
+   An update can also bring a newer version of the two small libraries that step 4 builds. The old ones go on working, only
+   slower. A phone's start and `isim doctor` tell you when yours are old, and give you the command that renews them.
+
    To have it at every login, as `isim prewarm --at-login` needs it, make it the user unit `isim-oncc.service` instead
    (`~/.config/systemd/user/isim-oncc.service`, absolute paths, then `systemctl --user enable --now isim-oncc`):
 
@@ -359,26 +369,45 @@ mtlvk's log then says `native AGX only, translation disabled`, and `direct AGX .
 what it could not run. To go back, move `native.env` away (and unset every `ISIM_AGX_*` variable and `ISIM_MTLVK_BIN`): the default
 build refuses to start with them set. Boot once by hand after that, or the next login prewarm reports them as missing.
 
-### Updating from v14
+### Updating from v15
 
-Darling, the iOS runtime, Apple's Metal toolchain and your phone stay as they are. In the isim checkout:
+This version comes with a new Darling. The iOS runtime, Apple's Metal toolchain and your phone stay as they are.
+
+With the native build, stop the compiler server first, because it runs in the Darling that is replaced here
+(`systemctl --user stop isim-oncc`, or Ctrl-C). Then, in the isim checkout:
 
 ```sh
 tools/native/build.sh shutdown
-git fetch origin tag isim-native-15-pre1 && git checkout isim-native-15-pre1
+git fetch origin tag isim-native-16-pre1 && git checkout isim-native-16-pre1
 git submodule update external/metal2vulkan      # `build.sh fetch` would leave the old one there
-tools/native/build.sh mtlvk viewer              # from v13: launcher, too
+tools/native/build.sh fetch darling install holder mtlvk launcher viewer
 ```
 
-For the native build, also in the Mesa tree:
+If v15's build of Darling is still in `~/isim-native`, `darling` compiles only what has changed. Don't leave Darling out: v15's
+keeps the links to a phone's sockets in a folder that all users of the computer share.
+
+For the native build, make the two small libraries for Apple's compiler again. Without this command, the old ones stay, and
+shaders compile no faster than before. It downloads nothing if the toolchain is there:
 
 ```sh
-git fetch origin tag isim-native-15-pre1 && git checkout isim-native-15-pre1 && ninja -C build
+cli/x86sim dev setup metal --native
 ```
 
+Then, in the Mesa tree:
+
+```sh
+git fetch origin tag isim-native-16-pre1 && git checkout isim-native-16-pre1
+meson configure build -Dbuildtype=release -Dcpp_link_args=-fno-use-linker-plugin && ninja -C build
+```
+
+These two options weren't in v15's guide. They make the driver that we test; step 2 of "Native AGX" says what each of them does.
+Mesa compiles all its files again after this change.
+
 Then build mtlvk as in step 3, and the instruction decoder with the first two lines of step 5: the server doesn't take one
-made from another Mesa. Restart the server (`systemctl --user restart isim-oncc`, or start it again as in step 5), then
-start the phone (`tools/native/isim boot`). The server compiles the shaders it knows again, in the background.
+made from another Mesa. Start the server (`systemctl --user start isim-oncc`, or as in step 5), then start the phone
+(`tools/native/isim boot`). The server compiles the shaders it knows again, in the background.
+
+From v14 or v13, the steps are the same.
 
 Coming from v13 with an `isim-oncc.service` of your own, you can take `--chip` and the chip's name out of it, because the
 server finds the chip itself.
@@ -417,6 +446,23 @@ dropped the blob. Now:
   It tabulates `$ISIM_WORK/runs/mtlvk-ab-*/table.txt`, measured from the boot's t0: listening, first conn, first
   render pipeline, first commit and completion, the first frame in simfb.ring, and home. It also records mtlvk's own
   split and pipeline counters.
+
+**When mtlvk ends under a running phone** (a GPU reset, after which it exits with status 3, or a crash), it is started
+again on the same socket with the settings of the boot. `build.sh boot` runs it under `tools/native/mtlvk-watch.sh`, which
+does for these phones what the launcher's watch does for x86sim's (docs/METAL.md "Robustness"):
+
+- The next mtlvk starts after 0.5 s. If that one ends too, the pauses are 1, 1, 1, 2, 4, 8, 16 and 30 s, and after ten
+  ends in a row it is given up. An mtlvk that ran for a minute starts the row again.
+- Work in flight is lost. metalhostd ends with its connection, and launchd starts the next one, which looks for the socket
+  for 5 s. If mtlvk is back by then, each process that starts again from there on has Metal. A process that starts without
+  mtlvk has no Metal, also after mtlvk is back, and the screen can stand still.
+- The watch brings back mtlvk, not the picture. For that, backboardd and the apps have to notice that their metalhostd is
+  gone, and start again (docs/METAL.md "Robustness"): then the home screen starts anew and open apps are gone. Where they
+  don't, the screen stays as it was, or an app that needs Metal doesn't open. `isim stop --kill` and `isim boot` help then.
+- Each end and each start is in `$ISIM_WORK/runs/mtlvk.log` and in the phone's `data/var/log/mtlvk-watch.log`, and
+  `isim status` shows the last one. When it was given up, `isim stop --kill` and `isim boot` start anew.
+- A stop ends the watch first, and a suspended phone's watch is frozen with it. If the watch itself is killed, the phone
+  goes on, only without it.
 
 On an x86_64 PC, with lavapipe on the CPU, `selftest-compute` takes 0.125 s cold and lowers 6 functions.
 Warm, it takes 0.040 s and reads all 6 from the cache. The device is ready 0.12 s after main (instance +0.02,
@@ -584,7 +630,7 @@ Clone with git. GitHub's source archives leave out the submodules, so they can't
 `--recurse-submodules`: the `fetch` step gets Darling and metal2vulkan, without the nested parts that the build never uses.
 
 ```sh
-git clone --branch isim-native-15-pre1 https://github.com/aurora-silicon/isim.git && cd isim
+git clone --branch isim-native-16-pre1 https://github.com/aurora-silicon/isim.git && cd isim
 ISIM_METAL=all tools/native/build.sh       # fetch darling install holder mtlvk launcher runtime device
 tools/native/build.sh boot home            # boot in the background, wait for Home
 sleep 20                                   # until all icons are drawn
@@ -624,7 +670,8 @@ works.
 
 `tools/native/isim` is a thin shell front-end over build.sh, run.sh, devloop.sh and isim-view. It has no daemon and
 no state of its own. It works on one device: `~/isim-native/devices/iphone`, or `-d NAME|PATH` / `$ISIM_DEVICE`. An
-x86sim device (`<data>/var/device-a64-<name>`) works too, through its x86sim CLI.
+x86sim device (`<data>/var/device-a64-<name>`) works too, through its x86sim CLI, but not with `isim prewarm`, and not on a Mac
+yet, because the launcher can't start it there ("The launcher on this host" above).
 
 | Command | What it does |
 |---|---|
@@ -638,8 +685,8 @@ x86sim device (`<data>/var/device-a64-<name>`) works too, through its x86sim CLI
 | `isim suspend [--reclaim[=SIZE]]`, `isim resume` | build.sh suspend / resume |
 | `isim stop [--kill]` | parks the device: frozen at Home with its memory reclaimed (build.sh suspend, `ISIM_RECLAIM=all`), so the next `isim boot` thaws it in milliseconds (docs/native/RESUME.md "Park and prewarm"). `--kill`, `ISIM_PARK_ON_STOP=0` or a boot outside a systemd slice: build.sh shutdown |
 | `isim prewarm [--apps BUNDLEID,...] [--at-login\|--no-login]` | boots the device, launches the apps (default: the last four `isim launch` started) in the background (suspended), and parks it once it is quiet (under 10 % of a core over 3 s); `--at-login` installs a systemd user unit that does it at every login (and starts it now when nothing runs), so the first `isim boot` after a host boot is a thaw too; the first `isim boot` from a terminal installs it by itself (`ISIM_AT_LOGIN=0`: not). A device asked for meanwhile stays up |
-| `isim status [--cpu]` | up, booting, suspended or down; the container's processes (everything in darlingserver's mount namespace), PSS and CPU (`--cpu`: a 1 s sample), mtlvk, the last frame, boot times |
-| `isim doctor [--du]` | the Darling install, holder, user namespaces, runtime, goldens, device, guest shims, Vulkan ICDs and devices (the Mac's own GPU, not a software driver), whether the native build supports this GPU and its firmware, render nodes, mtlvk, isim-view, Wayland, free disk, systemd user manager and app toolchain. `--lab` adds a rule of our test lab: every sound output at 0 % and muted; `--lab --fix` mutes them all, and nothing in isim unmutes them. Without `--lab` the doctor neither looks at your sound nor changes it |
+| `isim status [--cpu]` | up, booting, suspended or down; the container's processes (everything in darlingserver's mount namespace), PSS and CPU (`--cpu`: a 1 s sample), mtlvk and, once it has ended under this phone, what came of it, the last frame, boot times |
+| `isim doctor [--du]` | the Darling install, holder, user namespaces, runtime, goldens, device, guest shims, Vulkan ICDs and devices (the Mac's own GPU, not a software driver), whether the native build supports this GPU and its firmware, render nodes, mtlvk, the native compiler's server and libraries, isim-view, Wayland, free disk, systemd user manager and app toolchain. `--lab` adds a rule of our test lab: every sound output at 0 % and muted; `--lab --fix` mutes them all, and nothing in isim unmutes them. Without `--lab` the doctor neither looks at your sound nor changes it |
 
 The no-op paths are plain bash, with no python and no systemctl. `tools/native/test-isim.sh` runs every command
 against a stand-in Darling (fakesim.py as the device, with its openurl queue) through the real build.sh, holder and

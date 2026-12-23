@@ -59,6 +59,8 @@ class SimshimHooks(unittest.TestCase):
         self.assertIn('lk_added', hooks)
         self.assertIn('blit_added', hooks)
         self.assertIn('shim_etc_added', hooks)
+        self.assertIn('pipelines_added', hooks)
+        self.assertIn('rows_added', hooks)
         retried = after_dlopen(src)
         missing = [n for n in hooks if n not in DEBUG_ONLY and not re.search(r'\b%s\s*\(' % n, retried)]
         self.assertEqual(missing, [], 'add-image hooks on MTLSimDriver classes that no dlopen retries')
@@ -188,7 +190,8 @@ class SimshimHooks(unittest.TestCase):
         for name, on in (('link', 'shim_link_on()'), ('mtl4', 'shim_mtl4_on()'), ('carry', 'shim_carry_on()'),
                          ('respond', 'shim_respond_on()'), ('tile', 'true'), ('lossless', 'shim_fam_mode != 0'),
                          ('rid', 'shim_names_texture_ids()'), ('blit', 'true'),
-                         ('sizes', 'shim_sizes_on()'), ('reflect', 'shim_reflect_on()')):
+                         ('sizes', 'shim_sizes_on()'), ('reflect', 'shim_reflect_on()'), ('pipelines', 'true'),
+                         ('rows', 'shim_rows_on()')):
             self.assertIn('{ "%s", %s }' % (name, on), rep)
         self.assertIn('return lk_on;', body(src, 'shim_link_on'))
         # the groups a system process may install, in one list; every other group the line names is a user app's
@@ -196,7 +199,7 @@ class SimshimHooks(unittest.TestCase):
         m = re.search(r'#define SHIM_SYSTEM_GROUPS "([a-z0-9,]+)"', src['simshim.c'])
         self.assertTrue(m)
         system = m.group(1).split(',')
-        self.assertEqual(system, ['mtl4', 'tile', 'lossless', 'carry', 'blit'])
+        self.assertEqual(system, ['mtl4', 'tile', 'lossless', 'carry', 'blit', 'pipelines', 'rows'])
         named = re.findall(r'\{ "(\w+)", [^}]+ \}', rep)
         self.assertEqual(set(named) - set(system), {'link', 'rid', 'respond', 'sizes', 'reflect'})
         self.assertLessEqual(set(system), set(named))
@@ -207,6 +210,16 @@ class SimshimHooks(unittest.TestCase):
         self.assertRegex(src['simshim_sizes.c'], r'if \(sz_on\) _dyld_register_func_for_add_image')
         self.assertIn('return rf_on;', body(src, 'shim_reflect_on'))
         self.assertRegex(src['simshim_reflect.m'], r'!shim_user_app\(exe, data\)\) return;\n\trf_on = 1;')
+
+    def test_a_constant_buffers_alignment_is_an_apple_gpus(self):
+        """Metal's reflection gives a constant buffer the device's smallest offset alignment where its type has a smaller
+        one: 256 from the simulator's device, 4 on an Apple GPU (Metal feature set tables; coverage app: reflect/*)"""
+        src = sources()
+        self.assertIn('return 4;', body(src, 'dev_constant_alignment'))
+        added = body(src, 'rf_added')
+        self.assertIn('if (class_getInstanceMethod(dev, sel_registerName("minConstantBufferAlignmentBytes")))', added)
+        self.assertRegex(added, r'class_replaceMethod\(objc_getClass\("MTLSimDevice"\), sel_registerName\("minConstantBufferAlignmentBytes"\), '
+                                r'\(IMP\)dev_constant_alignment, "Q16@0:8"\);\s*else\s*rf_say\("no -\[MTLSimDevice minConstantBufferAlignmentBytes\]')
 
     def test_four_argument_get_bytes_reads_its_level(self):
         """-[MTLSimTexture getBytes:bytesPerRow:fromRegion:mipmapLevel:] reads level 0 at every level (iOS 27.3): it

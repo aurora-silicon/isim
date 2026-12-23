@@ -287,6 +287,11 @@ class InspectTests(unittest.TestCase):
         m.update({6: [], 8: [], 12: []})
         self.assertEqual(inspect(m, ld), BASE)
 
+    def test_the_number_of_a_kernel_in_its_process_changes_nothing(self):
+        m, ld = kernel()
+        ld[1] = 1
+        self.assertEqual(inspect(m, ld), BASE)
+
     def test_constant_program_with_control_flow(self):
         # <function>.constant_program.cfg is the same constant program, with branches of its own.
         m, ld = kernel()

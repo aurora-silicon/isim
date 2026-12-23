@@ -56,8 +56,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <xpc/xpc.h>
+#include "simshim_features.h"
 #include "simshim_reflect.h"
 #include "simshim_tilestream.h"
+void shim_rows_before_message(void);   // simshim_rows.c
 
 #pragma clang diagnostic ignored "-Wunguarded-availability"
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
@@ -219,6 +221,7 @@ static xpc_object_t xt_send(id dev, id op, char* why, size_t cap)
 	xpc_object_t x = xpc_data_create_with_dispatch_data(body);
 	xpc_dictionary_set_value(msg, "command", x);
 	xpc_release(x);
+	shim_rows_before_message();
 	xpc_object_t reply = xpc_connection_send_message_with_reply_sync(conn, msg);
 	xpc_release(msg);
 	if (!reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
@@ -635,8 +638,12 @@ static void enc_dispatch(id self, SEL _cmd, MTLSize s)
 // ---------------------------------------------------------------------------------------------------------------
 // The render encoder's tile size
 
-// The tile size of the pass `d` describes, for the encoders of Metal 4 (simshim_mtl4.m) and Metal 3
-__attribute__((visibility("hidden"))) void shim_tile_size(MTLRenderPassDescriptor* d, NSUInteger* width, NSUInteger* height)
+// What the host's GPU offers (simshim_carry.m): asked of metalhostd once, as the device answers its first feature query
+uint32_t shim_carry_offers(id dev);
+
+// The tile size of the pass on `dev` that `d` describes, for the encoders of Metal 4 (simshim_mtl4.m) and Metal 3. YES where
+// the pass has several samples a pixel, in which case the size can depend on the tile memory
+__attribute__((visibility("hidden"))) BOOL shim_tile_size(id<MTLDevice> dev, MTLRenderPassDescriptor* d, NSUInteger* width, NSUInteger* height)
 {
 	uint32_t formats[XT_TILE_RPD_COLORS] = { 0 };
 	id<MTLTexture> any = nil;
@@ -650,9 +657,11 @@ __attribute__((visibility("hidden"))) void shim_tile_size(MTLRenderPassDescripto
 	if (!any) any = [[d stencilAttachment] texture];
 	NSUInteger samples = any ? [any sampleCount] : [d defaultRasterSampleCount];
 	uint64_t w = [d tileWidth], h = [d tileHeight];
-	xt_tile_size(formats, (uint32_t)samples, [d imageblockSampleLength], &w, &h);
+	uint32_t memory = samples > 1 ? shim_tile_memory(shim_carry_offers(dev)) : 0;
+	xt_tile_size(formats, (uint32_t)samples, memory, [d imageblockSampleLength], &w, &h);
 	*width = (NSUInteger)w;
 	*height = (NSUInteger)h;
+	return samples > 1;
 }
 
 static char k_visibility;  // on a render pass descriptor: the type shim_pass_visibility gave it, as NSNumber
@@ -679,8 +688,13 @@ static id cb_render_encoder(id self, SEL _cmd, MTLRenderPassDescriptor* d)
 {
 	id enc = ((id(*)(id, SEL, id))cb_render_was)(self, _cmd, d);
 	if (!enc || !d) return enc;
-	shim_tile_size(d, (NSUInteger*)((char*)enc + off_tile_width), (NSUInteger*)((char*)enc + off_tile_height));
+	NSUInteger w, h;
+	BOOL by_memory = shim_tile_size([(id<MTLCommandBuffer>)self device], d, &w, &h);
+	*(NSUInteger*)((char*)enc + off_tile_width) = w;
+	*(NSUInteger*)((char*)enc + off_tile_height) = h;
 	struct xt_pass c = { [d tileWidth], [d tileHeight], [d imageblockSampleLength], [d threadgroupMemoryLength] };
+	// mtlvk cannot know which tile memory this answer went by, so the pass names the size as if the app had
+	if (by_memory) c.tile_width = w, c.tile_height = h;
 	if (c.tile_width || c.tile_height || c.sample_length || c.threadgroup_length)
 		objc_setAssociatedObject(enc, &k_pass, [CLS(NSData) dataWithBytes:&c length:sizeof c],
 		                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);

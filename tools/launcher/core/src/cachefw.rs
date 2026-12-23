@@ -65,28 +65,30 @@ fn mem_for_extracts_mb() -> f64 {
     cgroup_room_mb(&own, Path::new("/sys/fs/cgroup")).map_or(host, |c| c.min(host))
 }
 
-/// The least room under a memory.max of the cgroup v2 path in `proc_cgroup` (/proc/self/cgroup) and its parents, in
-/// MB: memory.max less what is in use, page cache that can be dropped (memory.stat inactive_file) not counted as use.
-/// None: no v2 path, or no limit anywhere up the tree.
+/// [`cgroup_room_up_mb`] of the cgroup v2 path in `proc_cgroup` (/proc/self/cgroup). None too without a v2 path.
 fn cgroup_room_mb(proc_cgroup: &str, root: &Path) -> Option<f64> {
     let path = proc_cgroup.lines().find_map(|l| l.strip_prefix("0::"))?.trim().trim_start_matches('/');
-    let read = |d: &Path, f: &str| std::fs::read_to_string(d.join(f)).ok();
-    let mut dir = root.join(path);
-    let mut room: Option<f64> = None;
-    loop {
-        if let Some(max) = read(&dir, "memory.max").and_then(|v| v.trim().parse::<f64>().ok()) {
-            let cur = read(&dir, "memory.current").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
-            let cache = read(&dir, "memory.stat")
-                .and_then(|s| s.lines().find_map(|l| l.strip_prefix("inactive_file ")?.trim().parse::<f64>().ok()))
-                .unwrap_or(0.0);
-            let r = ((max - (cur - cache).max(0.0)) / 1048576.0).max(0.0);
-            room = Some(room.map_or(r, |x| x.min(r)));
-        }
-        if dir == root || !dir.pop() || !dir.starts_with(root) {
-            break;
-        }
-    }
-    room
+    cgroup_room_up_mb(&root.join(path), root, &["inactive_file"])
+}
+
+/// A cgroup's memory.max in MB, None without a limit
+pub(crate) fn cgroup_max_mb(dir: &Path) -> Option<f64> {
+    std::fs::read_to_string(dir.join("memory.max")).ok()?.trim().parse::<f64>().ok().map(|b| b / 1048576.0)
+}
+
+/// MB in use in a cgroup: memory.current without the page cache that can be dropped, `cache` in memory.stat
+pub(crate) fn cgroup_used_mb(dir: &Path, cache: &[&str]) -> Option<f64> {
+    let cur = std::fs::read_to_string(dir.join("memory.current")).ok()?.trim().parse::<f64>().ok()?;
+    let stat = std::fs::read_to_string(dir.join("memory.stat")).unwrap_or_default();
+    let free: f64 = stat.lines().filter_map(|l| l.split_once(' ')).filter(|(k, _)| cache.contains(k)).filter_map(|(_, v)| v.trim().parse::<f64>().ok()).sum();
+    Some((cur - free).max(0.0) / 1048576.0)
+}
+
+/// The least room under a memory.max of the cgroup `dir` and those above it up to `root`, in MB: memory.max less what
+/// is in use. None: no limit anywhere up the tree.
+pub(crate) fn cgroup_room_up_mb(dir: &Path, root: &Path, cache: &[&str]) -> Option<f64> {
+    let room = |d: &Path| Some((cgroup_max_mb(d)? - cgroup_used_mb(d, cache).unwrap_or(0.0)).max(0.0));
+    dir.ancestors().enumerate().take_while(|(n, d)| *n == 0 || d.starts_with(root)).filter_map(|(_, d)| room(d)).reduce(f64::min)
 }
 
 /// Holds `RuntimeRoot/.x86sim-service-frameworks.lock` (flock, released on drop): two devices set up on one new
@@ -222,6 +224,9 @@ mod tests {
         std::fs::write(t.join("a.slice/memory.current"), mb(5120)).unwrap();
         std::fs::write(t.join("a.slice/memory.stat"), format!("anon 1\ninactive_file {}\nactive_file 2\n", mb(1024))).unwrap();
         assert_eq!(super::cgroup_room_mb("0::/a.slice/b.scope\n", &t), Some(4096.0));
+        assert_eq!(super::cgroup_used_mb(&t.join("a.slice"), &["inactive_file"]), Some(4096.0));
+        assert_eq!(super::cgroup_used_mb(&t.join("a.slice"), &[]), Some(5120.0));
+        assert_eq!(super::cgroup_used_mb(&t, &[]), None);
         // a tighter limit lower down wins
         std::fs::write(leaf.join("memory.max"), mb(2048)).unwrap();
         assert_eq!(super::cgroup_room_mb("0::/a.slice/b.scope\n", &t), Some(1024.0));

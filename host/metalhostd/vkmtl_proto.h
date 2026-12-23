@@ -48,6 +48,9 @@
 #define VKMTL_OFFERS_QUERY_LOD 8u       // supportsQueryTextureLOD
 #define VKMTL_OFFERS_PULL_MODEL 16u     // supportsPullModelInterpolation
 #define VKMTL_OFFERS_MSAA32 32u         // supports32BitMSAA
+// no feature: the tile memory of a pass with several samples a pixel, 32 KB without either bit
+#define VKMTL_OFFERS_TILE_48K 64u       // tileWidth and tileHeight, 48 KB
+#define VKMTL_OFFERS_TILE_64K 128u      // tileWidth and tileHeight, 64 KB (TILE_48K is set too)
 
 // x86Sim Metal 4 counter heaps (host/simshim/compat/simshim_mtl4.m X86SimMTL4CounterHeap; linux/mtlvk/src/conn/timestamp.rs).
 // The client keeps an MTL4CounterHeap of timestamps in a Shared MTLBuffer of its own: a VKMTL_TS_HEADER-byte header,
@@ -122,10 +125,10 @@ typedef struct {
 //   before it (VKMTL_C_VISIBILITY_BUFFER). The encoder of a resumed Metal 4 pass says the same.
 // * VKMTL_CARRY_FAILURES: of a failed command buffer's NSError only the domain and the code reach the client, and Apple's
 //   code here lets no code through but Internal and Timeout (vk_cb_error, vkmtl.m). So metalhostd writes what it knows to
-//   one of the VKMTL_CARRY_FAILURE_SLOTS vkmtl_carry_failure at VKMTL_CARRY_FAILURE_AT in every handshake's buffer, in
-//   turn, before the command buffer completes. The client finds its own by the command buffer's GPU times, which it hears
-//   as it completes: metalhostd gives no two failed ones the same. A record that is overwritten before it is read is lost,
-//   and the error is the plain one.
+//   one of the VKMTL_CARRY_FAILURE_SLOTS vkmtl_carry_failure at VKMTL_CARRY_FAILURE_AT in the handshake's buffer of the app
+//   whose command buffer it is, in turn, before the command buffer completes. No other app gets it. The client finds the
+//   command buffer's by its GPU times, which it hears as it completes: metalhostd gives no two failed ones the same. A
+//   record that is overwritten before it is read is lost, and the error is the plain one.
 #define VKMTL_CARRY_MAGIC "x86Sim carry\0\0\0\1"  // the first 16 bytes
 #define VKMTL_CARRY_VERSION 1u
 #define VKMTL_CARRY_DISPATCH_TYPE 1u
@@ -166,10 +169,11 @@ typedef struct {
 #define VKMTL_CARRY_IDS 4096u
 typedef struct {
 	uint64_t seq;        // 0 while metalhostd writes the record and where none is, else the number of this failure alone
-	uint64_t start, end; // the command buffer's GPU times, in ns
+	uint64_t start, end; // the command buffer's GPU times, in mach ticks as the client has them (vkmtl_failtime.h)
 	uint32_t code;       // the MTLCommandBufferError
 	uint32_t encoder;    // which of the encoders failed, by their order, or VKMTL_CARRY_NO_ENCODER where that is not known
-	uint32_t encoders;   // how many encoders it has: a parallel render encoder is one, Metal's own progress blits are none
+	uint32_t encoders;   // how many encoders it has: a parallel render encoder is one, Metal's own progress blits are none.
+	                     // 0: metalhostd does not know, as an exception ended the replay (vkmtl_fault.h)
 	uint32_t pad;
 	char text[472];      // why, UTF-8, always ended by a 0
 } vkmtl_carry_failure;

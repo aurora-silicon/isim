@@ -50,33 +50,38 @@ static void test_carrier(void) {
 	CHECK(vkmtl_sparse_carrier_add(&c, VKMTL_SPARSE_OP_TEXTURE_UPDATE, 0) == NULL);
 	CHECK(vkmtl_sparse_carrier_bytes(&c) == 16 + 31 * 128 && vkmtl_sparse_carrier_bytes(&c) <= 4096);
 
-	const vkmtl_sparse_carrier_op* ops = NULL;
-	CHECK(vkmtl_sparse_carrier_ops(&c, vkmtl_sparse_carrier_bytes(&c), &ops) == 31);
-	CHECK(ops && ops[30].target == 30 && ops[1].mode == 1);
+	vkmtl_sparse_carrier got;
+	CHECK(vkmtl_sparse_carrier_read(&c, vkmtl_sparse_carrier_bytes(&c), &got) == 31);
+	CHECK(got.op[30].target == 30 && got.op[1].mode == 1);
 	// a longer buffer (MetalSerializer's staging buffer from the bytes on) reads the same
-	CHECK(vkmtl_sparse_carrier_ops(&c, sizeof(c) + 4096, &ops) == 31);
+	CHECK(vkmtl_sparse_carrier_read(&c, sizeof(c) + 4096, &got) == 31);
 	// short: malformed; no magic: not a carrier
-	CHECK(vkmtl_sparse_carrier_ops(&c, vkmtl_sparse_carrier_bytes(&c) - 1, &ops) == -2);
-	CHECK(vkmtl_sparse_carrier_ops(&c, 15, &ops) == -1);
-	CHECK(vkmtl_sparse_carrier_ops(NULL, 4096, &ops) == -1);
+	CHECK(vkmtl_sparse_carrier_read(&c, vkmtl_sparse_carrier_bytes(&c) - 1, &got) == -2);
+	CHECK(vkmtl_sparse_carrier_read(&c, 15, &got) == -1);
+	CHECK(vkmtl_sparse_carrier_read(NULL, 4096, &got) == -1);
 	vkmtl_sparse_carrier d = c;
 	d.head.magic ^= 1;
-	CHECK(vkmtl_sparse_carrier_ops(&d, sizeof(d), &ops) == -1);
+	CHECK(vkmtl_sparse_carrier_read(&d, sizeof(d), &got) == -1);
 	d = c;
 	d.head.version = 2;
-	CHECK(vkmtl_sparse_carrier_ops(&d, sizeof(d), &ops) == -2);
+	CHECK(vkmtl_sparse_carrier_read(&d, sizeof(d), &got) == -2);
 	d = c;
 	d.head.count = 32;
-	CHECK(vkmtl_sparse_carrier_ops(&d, sizeof(d) + 128, &ops) == -2);
+	CHECK(vkmtl_sparse_carrier_read(&d, sizeof(d) + 128, &got) == -2);
 	d = c;
 	d.head.pad = 1;
-	CHECK(vkmtl_sparse_carrier_ops(&d, sizeof(d), &ops) == -2);
+	CHECK(vkmtl_sparse_carrier_read(&d, sizeof(d), &got) == -2);
 	vkmtl_sparse_carrier_reset(&d);
-	CHECK(vkmtl_sparse_carrier_ops(&d, 16, &ops) == 0);
+	CHECK(vkmtl_sparse_carrier_read(&d, 16, &got) == 0);
+	// what was read stays what it was when the app writes there again
+	d = c;
+	CHECK(vkmtl_sparse_carrier_read(&d, sizeof(d), &got) == 31);
+	memset(&d, 0xff, sizeof(d));
+	CHECK(got.head.count == 31 && got.op[30].target == 30 && got.op[30].page == ~0ull && got.op[30].region[3] == 1);
 	// a refused change (kind 0) travels like any op: metalhostd refuses it by kind
 	vkmtl_sparse_carrier_reset(&c);
 	CHECK(vkmtl_sparse_carrier_add(&c, VKMTL_SPARSE_OP_REFUSED, 0) != NULL);
-	CHECK(vkmtl_sparse_carrier_ops(&c, vkmtl_sparse_carrier_bytes(&c), &ops) == 1 && ops[0].kind == VKMTL_SPARSE_OP_REFUSED);
+	CHECK(vkmtl_sparse_carrier_read(&c, vkmtl_sparse_carrier_bytes(&c), &got) == 1 && got.op[0].kind == VKMTL_SPARSE_OP_REFUSED);
 }
 
 static void test_op_pages(void) {

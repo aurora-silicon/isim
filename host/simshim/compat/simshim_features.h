@@ -56,6 +56,15 @@ static inline unsigned shim_feat_mode(uint64_t profile)
 #define SHIM_OFFERS_QUERY_LOD 8u
 #define SHIM_OFFERS_PULL_MODEL 16u
 #define SHIM_OFFERS_MSAA32 32u
+#define SHIM_OFFERS_TILE_48K 64u
+#define SHIM_OFFERS_TILE_64K 128u
+
+// The tile memory in bytes of a pass with several samples a pixel, from the offers: xt_tile_size (simshim_tilestream.h)
+// works out its tile size with it, as mtlvk does (linux/mtlvk/src/offers.rs). 32 KB where nothing says
+static inline unsigned shim_tile_memory(unsigned offers)
+{
+	return offers & SHIM_OFFERS_TILE_64K ? 65536 : offers & SHIM_OFFERS_TILE_48K ? 49152 : 32768;
+}
 
 struct shim_feat_row {
 	const char* sel;       // the query MTLSimDevice answers: Metal's own (-[_MTLDevice ...]) or a public one

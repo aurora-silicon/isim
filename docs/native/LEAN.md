@@ -126,8 +126,8 @@ ISIM_DARLING_DAEMONS=restore tools/native/lean/darling-daemons-lean.sh   # undo
 Native has no memorystatus, so nothing is ever reclaimed: 269 runtime jobs declare `EnablePressuredExit` and
 launchd_sim never sees pressure. jetsam-lite applies x86sim's policy from outside: idle on-demand daemons
 (datamigrator, InputUI after typing, iconservicesagent after 600 s) and suspended apps (after 30 s, the last after
-90 s) are killed. A memory warning alone frees nothing at home (measured on x86), so the kills are what reclaim;
-`ISIM_JETSAM_WARN=0` skips the warnings.
+90 s) are killed. It sends no memory warnings: they freed nothing at home (measured on x86), and every process of the
+phone answers one at the same moment.
 
 ```sh
 python3 tools/native/lean/jetsam-lite.py $ISIM_DEVICE --status     # read-only

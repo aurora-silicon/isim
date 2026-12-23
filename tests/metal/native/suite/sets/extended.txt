@@ -1,3 +1,9 @@
+a2c_depth_2x unrun
+a2c_depth_4x unrun
+a2c_depth_8x unrun only-g17s
+a2c_depth_two_2x unrun
+a2c_depth_two_4x unrun
+a2c_depth_two_8x unrun only-g17s
 amplify_library_id unrun
 amplify_library_unused unrun
 amplify_refused_fragment_count unrun
@@ -67,6 +73,9 @@ barycentric_position_linear unrun
 barycentric_samples unrun
 barycentric_strip unrun
 barycentric_varying unrun
+colors_untouched_named unrun
+colors_untouched_two unrun
+colors_untouched_wide unrun
 constants_spill_fragment unrun
 constants_spill_in_turn unrun
 constants_spill_mesh unrun
@@ -98,13 +107,13 @@ ftab_stitched unrun
 ftab_stitched_many unrun
 ftab_tables unrun
 ftab_tables_folded unrun
-icb_mixed_compute unrun
-icb_mixed_copy unrun
-icb_mixed_later unrun
-icb_mixed_render unrun
-icb_region unrun
-icb_region_reset unrun
-icb_render_barrier unrun
+icb_mixed_compute
+icb_mixed_copy
+icb_mixed_later
+icb_mixed_render
+icb_region
+icb_region_reset
+icb_render_barrier
 image_writes_cube unrun
 image_writes_cube_array unrun
 image_writes_layer unrun
@@ -117,6 +126,10 @@ image_writes_resolved unrun
 image_writes_row unrun
 image_writes_view unrun
 image_writes_volume unrun
+kept_colours_2x unrun
+kept_colours_4x unrun
+kept_colours_alone_2x unrun
+kept_colours_alone_4x unrun
 late_depth_first unrun
 late_depth_flat unrun
 late_depth_ground unrun
@@ -129,6 +142,12 @@ late_depth_varying unrun
 late_depth_varying_4x unrun
 late_depth_weights unrun
 late_depth_weights_linear unrun
+loads_copied unrun
+loads_copied_depth unrun
+loads_copied_parts unrun
+loads_copied_stencil unrun
+loads_first_use unrun
+loads_mipmaps unrun
 mesh_a2c unrun
 mesh_arguments_beside unrun
 mesh_arguments_handles unrun
@@ -273,6 +292,12 @@ over_buffer_store_vertex unrun
 over_buffer_target unrun
 over_buffer_write unrun
 over_buffer_write_other unrun
+pass_chain_1x unrun
+pass_chain_4x unrun
+pass_joined unrun
+pass_joined_depth unrun
+pass_sampled unrun
+pass_sampled_depth unrun
 queue_barrier_dispatches
 queue_barrier_encoders
 replay_once_zone unrun
@@ -295,8 +320,19 @@ rt_box_refit
 rt_box_structs
 rt_box_transform
 rt_box_triangles
-sampler_lod_bias unrun
-sampler_reduction unrun
+rt_pairs_closest unrun
+rt_pairs_instances unrun
+rt_pairs_query unrun not-g17s
+rt_pairs_query_bare unrun
+rt_updates_instances unrun
+rt_updates_other unrun
+rt_updates_together unrun
+sampler_lod_bias
+sampler_reduction
+shader_written_fragment_rgba16float unrun
+shader_written_fragment_rgba8unorm unrun
+shader_written_kernel_rgba16float unrun
+shader_written_kernel_rgba8unorm unrun
 stores_fragment_argument unrun
 stores_fragment_depth unrun
 stores_fragment_early unrun
@@ -329,6 +365,26 @@ textures_etc2_etc2_rgb8a1_copy
 textures_etc2_etc2_rgb8a1_sample
 textures_etc2_etc2_rgb8a1_srgb_copy
 textures_etc2_etc2_rgb8a1_srgb_sample
+tile_area_again_4x unrun
+tile_area_colour_1x unrun
+tile_area_colour_4x unrun
+tile_area_count_1x unrun
+tile_area_count_4x unrun
+tile_area_count_depth_1x unrun
+tile_area_count_depth_4x unrun
+tile_area_fill_1x unrun
+tile_area_fill_4x unrun
+tile_area_near_4x unrun
+tile_area_near_refused_1x unrun
+tile_area_outer_1x unrun
+tile_area_outer_4x unrun
+tile_area_size_refused_1x unrun
+tile_area_sizes_1x unrun
+tile_area_sizes_4x unrun
+tile_area_store_1x unrun
+tile_area_store_4x unrun
+tile_area_wait_1x unrun
+tile_area_wait_4x unrun
 tile_barrier_exchange
 tile_block_beside
 tile_block_deferred
@@ -337,9 +393,9 @@ tile_block_layers
 tile_edges_47x49
 tile_edges_64x48
 tile_edges_64x64
-tile_edges_argument unrun
-tile_edges_argument_again unrun
-tile_edges_values unrun
+tile_edges_argument
+tile_edges_argument_again
+tile_edges_values
 tile_end_draw
 tile_end_load_store
 tile_end_mark
@@ -408,45 +464,76 @@ tile_refused_stencil_barrier
 tile_refused_stencil_draw
 tile_samples_colors_2x unrun
 tile_samples_colors_4x unrun
+tile_samples_colors_8x unrun only-g17s
 tile_samples_each_2x unrun
 tile_samples_each_4x unrun
+tile_samples_each_8x unrun only-g17s
 tile_samples_edges_2x unrun
 tile_samples_edges_4x unrun
+tile_samples_edges_8x unrun only-g17s
 tile_samples_index_2x unrun
 tile_samples_index_4x unrun
+tile_samples_index_8x unrun only-g17s
 tile_samples_masks_2x unrun
 tile_samples_masks_4x unrun
+tile_samples_masks_8x unrun only-g17s
+tile_samples_part_refused_4x unrun
+tile_samples_partial_refused_2x unrun
+tile_samples_partial_refused_4x unrun
 tile_samples_plain_2x unrun
 tile_samples_plain_4x unrun
+tile_samples_plain_8x unrun only-g17s
 tile_samples_resolve_2x unrun
 tile_samples_resolve_4x unrun
+tile_samples_resolve_8x unrun only-g17s
+tile_samples_sides_2x unrun
+tile_samples_sides_4x unrun
+tile_samples_sides_most_2x unrun
+tile_samples_sides_refused_2x unrun
 tile_samples_store_2x unrun
 tile_samples_store_4x unrun
+tile_samples_store_8x unrun only-g17s
+tile_samples_tall_4x unrun
+tile_samples_three_2x unrun
+tile_samples_three_refused_2x unrun
 tile_samples_wait_each_2x unrun
 tile_samples_wait_each_4x unrun
+tile_samples_wait_each_8x unrun only-g17s
 tile_samples_wait_edges_2x unrun
 tile_samples_wait_edges_4x unrun
+tile_samples_wait_edges_8x unrun only-g17s
 tile_samples_wait_lights_2x unrun
 tile_samples_wait_lights_4x unrun
+tile_samples_wait_lights_8x unrun only-g17s
 tile_samples_wait_lights_small_4x unrun
 tile_samples_wait_masks_2x unrun
 tile_samples_wait_masks_4x unrun
+tile_samples_wait_masks_8x unrun only-g17s
 tile_samples_wait_plain_2x unrun
 tile_samples_wait_plain_4x unrun
+tile_samples_wait_plain_8x unrun only-g17s
 tile_samples_wait_resolve_2x unrun not-g17p
 tile_samples_wait_resolve_4x unrun not-g15s not-g16g not-g17p
+tile_samples_wait_resolve_8x unrun only-g17s
 tile_samples_wait_resolve_refused_2x unrun only-g17p
 tile_samples_wait_resolve_refused_4x unrun not-g17s
+tile_samples_wait_sides_2x unrun
+tile_samples_wait_sides_4x unrun
 tile_samples_wait_swap_2x unrun
 tile_samples_wait_swap_4x unrun
-tile_size_32_bytes unrun
-tile_size_40_bytes unrun
-tile_size_48_bytes unrun
-tile_size_named unrun
-tile_size_named_wide unrun
-tile_size_sample_length unrun
-tile_size_sample_length_below unrun
-tile_size_sample_length_wide unrun
+tile_samples_wait_swap_8x unrun only-g17s
+tile_samples_wait_three_2x unrun not-g17p
+tile_samples_wait_three_open_2x unrun not-g17p
+tile_samples_whole_refused_4x unrun
+tile_samples_wide_4x unrun
+tile_size_32_bytes
+tile_size_40_bytes
+tile_size_48_bytes
+tile_size_named
+tile_size_named_wide
+tile_size_sample_length
+tile_size_sample_length_below
+tile_size_sample_length_wide
 tile_struct_aligned
 tile_struct_lengths
 tile_struct_targets
@@ -466,6 +553,8 @@ vertex_writes_meshlets_read unrun
 vertex_writes_object not-g17s
 vertex_writes_object_refused unrun only-g17s
 vertex_writes_transform unrun
+viewport_fraction_1x unrun
+viewport_fraction_4x unrun
 viewport_refused_range unrun
 visibility_accumulate unrun
 visibility_adds unrun

@@ -148,9 +148,37 @@ static void at_once(void)
 	}
 	CHECK(sent > 0 && dropped > 0);
 }
+static void one_apps_connections(void)
+{
+	vkmtl_client *a = vkmtl_client_new(), *a2 = vkmtl_client_new(), *b = vkmtl_client_new();
+	CHECK(vkmtl_client_same(a, a));
+	CHECK(!vkmtl_client_same(a, a2));  // no pid is known yet: 0 is no app
+	a->pid = a2->pid = 70; b->pid = 71;
+	CHECK(vkmtl_client_same(a, a2) && vkmtl_client_same(a2, a));
+	CHECK(!vkmtl_client_same(a, b) && !vkmtl_client_same(b, a2));
+	CHECK(!vkmtl_client_same(NULL, a) && !vkmtl_client_same(a, NULL) && !vkmtl_client_same(NULL, NULL));
+	vkmtl_client_end(a, drop);         // its app has ended, and another one has its pid
+	b->pid = 70;
+	CHECK(!vkmtl_client_same(a, b) && !vkmtl_client_same(b, a) && !vkmtl_client_same(a, a));
+	vkmtl_client_release(a); vkmtl_client_release(a2); vkmtl_client_release(b);
+}
+static void whose_message_was_refused(void)
+{
+	enum { SUBMIT = 6, OBJECT = 8, LET_GO = 14, SELF = 88, APP = 93, V = 412 };
+	CHECK(vkmtl_refused_ends(SUBMIT, false, APP, APP, SELF, V, V));       // a command buffer: nobody tells the app
+	CHECK(!vkmtl_refused_ends(OBJECT, true, APP, APP, SELF, V, V));       // it waits, and gets an error
+	CHECK(!vkmtl_refused_ends(LET_GO, false, APP, APP, SELF, V, V));      // it needs no answer
+	CHECK(!vkmtl_refused_ends(SUBMIT, false, APP, APP, SELF, V, V + 1));  // another process has the pid now
+	CHECK(!vkmtl_refused_ends(SUBMIT, false, APP, APP, SELF, V, 0));      // it is gone
+	CHECK(!vkmtl_refused_ends(SUBMIT, false, APP, APP, SELF, 0, 0));      // a message that names no version
+	CHECK(!vkmtl_refused_ends(SUBMIT, false, APP, 71, SELF, V, V));       // not the connection's own process
+	CHECK(!vkmtl_refused_ends(SUBMIT, false, SELF, SELF, SELF, V, V));
+	const pid_t never[] = { 1, 0, -1, -APP };                             // launchd, and what kill() takes for many processes
+	for (int i = 0; i < 4; i++) CHECK(!vkmtl_refused_ends(SUBMIT, false, never[i], never[i], SELF, V, V));
+}
 int main(void)
 {
-	in_the_order_enqueued(); an_app_ends(); at_once();
+	in_the_order_enqueued(); an_app_ends(); one_apps_connections(); whose_message_was_refused(); at_once();
 	if (!bad) printf("vkmtl_client_test: PASS\n");
 	return bad != 0;
 }

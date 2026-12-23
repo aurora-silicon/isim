@@ -4,11 +4,13 @@
 //! - an extension suspended EXT s; WebKit's helpers go with their host app;
 //! - a background app after APP s, the KEEP most recent after LAST s, on a positive background signal re-checked with
 //!   a fresh openurl answer right before the kill. Never an app touched in the last INPUT s, any app while a UI test's
-//!   runner lives, an app under LLDB, or an audio-mode app that streams. Going to the background touches the
-//!   memory-warning file (not on --status, nor for a UI service never seen in front);
+//!   runner lives, an app under LLDB, or an audio-mode app that streams;
 //! - UI services (Spotlight, DockFolderViewService) showing nothing, after UISVC s;
 //! - idle-exit daemons (tracked, clean, CPU-idle) after IDLE s, HOT ones after IDLE_HOT s while an app is in front or
 //!   the phone was touched lately; DEMAND daemons and .xpc services likewise; DIRTY_OK ones even dirty after DIRTY_IDLE s.
+//!
+//! When memory is really short ([`Memory`]) it touches the memory-warning file, which every process of the phone hears
+//! as memory pressure: again after WARN_EVERY s, then ever more rarely. What is due above goes first.
 //!
 //! Each quick relaunch after a kill doubles the grace (up to MAX s); a daemon back within INSTANT s twice is kept.
 //! TEST_SVC daemons are not reclaimed while an `x86sim test` run holds the device (then after IDLE s from its end), and
@@ -39,6 +41,18 @@ const SCENE_SETTLE: f64 = 20.0;
 /// ~200 s after launch on a slow host right after its boot)
 const LAUNCH_MAX: f64 = 900.0;
 const NS_KEEP: f64 = 60.0;
+/// Memory is short with less than this part of the phone's own limit left, as XNU's pressure_threshold_percentage (15) ...
+const SHORT: f64 = 0.15;
+/// ... or with less than this left on the host (MB), the same on every Mac
+const HOST_SHORT: f64 = 1024.0;
+/// A shortage is over at this many times those lines (20 % of the limit, 1365 MB on the host). It is urgent below HALF
+/// (512 MB) and can get urgent anew once REARM was left (768 MB)
+const ENOUGH: f64 = 4.0 / 3.0;
+const HALF: f64 = 0.5;
+const REARM: f64 = 1.5 * HALF;
+/// no memory warning this soon after a touch, after an app left the screen or after a paused phone went on (s): every
+/// process would answer it while the screen moves
+const WARN_QUIET: f64 = 3.0;
 /// #308: a sweep of every process on the host at least this often; the ones between read the container's cgroup
 const FULL_EVERY: f64 = 30.0;
 const VIEW: &str = "/Volumes/SystemRoot";
@@ -105,6 +119,33 @@ pub struct Front {
     pub dumps: HashMap<i64, Vec<String>>,
 }
 
+/// What is left to the phone: (MB of its scope's limit, MB of them free), None without a limit or when nobody can say; and
+/// on the host, in MB: what is available, or the room under a limit for all phones together if that is less
+#[derive(Clone, Copy, Debug, Default, PartialEq, Deserialize)]
+pub struct Memory {
+    #[serde(default)]
+    pub phone: Option<(f64, f64)>,
+    #[serde(default)]
+    pub host: Option<f64>,
+}
+
+impl Memory {
+    /// What is left as a part of the line where memory gets short: 1 at the line, 0 with nothing left. Of the two sides
+    /// the one that is nearer to its line.
+    fn left(&self) -> Option<f64> {
+        let phone = self.phone.map(|(all, left)| left / (SHORT * all));
+        phone.into_iter().chain(self.host.map(|left| left / HOST_SHORT)).reduce(f64::min)
+    }
+}
+
+impl std::fmt::Display for Memory {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let phone = self.phone.map(|(all, left)| format!("{left:.0} MB left of the phone's {all:.0}"));
+        let host = self.host.map(|left| format!("{left:.0} MB left on the host"));
+        f.write_str(&phone.into_iter().chain(host).collect::<Vec<_>>().join(", "))
+    }
+}
+
 /// What the policy sees and does
 pub trait World {
     fn now(&mut self) -> f64;
@@ -118,6 +159,9 @@ pub trait World {
     fn wait_front(&mut self, pids: &[i64], dumps: &[(i64, String)]) -> Option<Front>;
     /// a Linux process's start (epoch s), 0 if gone
     fn start_of(&mut self, lpid: i64) -> f64;
+    fn memory(&mut self) -> Memory;
+    /// the phone's processes are frozen (crate::pause)
+    fn paused(&mut self) -> bool;
     fn kill(&mut self, lpid: i64) -> bool;
 }
 
@@ -125,7 +169,7 @@ pub trait World {
 #[rustfmt::skip]
 const KNOBS: [(&str, f64); 12] = [
     ("EXT", 10.0), ("APP", 30.0), ("LAST", 90.0), ("KEEP", 1.0), ("IDLE", 30.0), ("IDLE_HOT", 600.0), ("MAX", 1800.0),
-    ("DIRTY_IDLE", 300.0), ("INPUT", 60.0), ("WARN_EVERY", 10.0), ("UISVC", 60.0), ("INSTANT", 5.0),
+    ("DIRTY_IDLE", 300.0), ("INPUT", 60.0), ("WARN_EVERY", 60.0), ("UISVC", 60.0), ("INSTANT", 5.0),
 ];
 
 fn env(k: &str) -> Option<String> {
@@ -161,8 +205,8 @@ pub struct Config {
     udid: Option<String>,
     /// sim.env's X86SIM_A64_DEBUG_DIR (None: this user's run dir)
     dbg_dir: Option<String>,
-    /// simaudio marks each process with an output stream open
-    audio_out: PathBuf,
+    /// the device's state dir; in its simaudio-out simaudio marks each process with an output stream open
+    state: PathBuf,
     /// parked executables (X86SIM_A64_SLIM_PARK) hold next to no memory
     parked: Vec<String>,
 }
@@ -207,7 +251,7 @@ impl Config {
             dirty_ok: set_of("DIRTY", DIRTY_OK),
             udid: simenv("SIMULATOR_UDID"),
             dbg_dir: simenv("X86SIM_A64_DEBUG_DIR"),
-            audio_out: PathBuf::from(env("X86SIM_STATE").unwrap_or_default()).join("simaudio-out"),
+            state: PathBuf::from(env("X86SIM_STATE").unwrap_or_default()),
             parked: park.trim().split(',').filter(|k| !k.is_empty()).map(str::to_string).collect(),
         })
     }
@@ -502,6 +546,21 @@ impl World for Live {
         stat_fields(&st).and_then(|f| f.get(19)?.parse::<i64>().ok()).map_or(0.0, |t| self.boot + t as f64 / self.clk)
     }
 
+    /// File pages count as free on both sides: the kernel drops them first (MemAvailable says the same of the host).
+    fn memory(&mut self) -> Memory {
+        use crate::cachefw::{cgroup_max_mb, cgroup_room_up_mb, cgroup_used_mb};
+        const FILES: &[&str] = &["inactive_file", "active_file"];
+        let host = Some(crate::limits::mem_available_mb()).filter(|m| *m > 0.0);
+        let Some(cg) = &self.cg else { return Memory { phone: None, host } };
+        let phone = cgroup_max_mb(cg).zip(cgroup_used_mb(cg, FILES)).map(|(all, used)| (all, (all - used).max(0.0)));
+        let above = cg.parent().and_then(|d| cgroup_room_up_mb(d, Path::new("/sys/fs/cgroup"), FILES));
+        Memory { phone, host: [host, above].into_iter().flatten().reduce(f64::min) }
+    }
+
+    fn paused(&mut self) -> bool {
+        crate::pause::paused(&self.cfg.state)
+    }
+
     fn kill(&mut self, lpid: i64) -> bool {
         // SAFETY: kill(2) has no memory preconditions
         i32::try_from(lpid).is_ok_and(|p| p > 0 && unsafe { libc::kill(p, libc::SIGKILL) } == 0)
@@ -525,7 +584,19 @@ type Key = (i64, u64);
 pub struct Jetsam {
     cfg: Config,
     start: f64,
+    /// the last memory warning, and how many this shortage had
     warned: f64,
+    warnings: i32,
+    /// the last one with less than HALF left, and whether there has been less than REARM ever since
+    urgent_at: f64,
+    urgent: bool,
+    /// the last sweep ended something
+    held: bool,
+    /// the phone was paused at the last sweep, and when it was seen to go on
+    paused: bool,
+    resumed: f64,
+    /// an app left the screen
+    left_screen: f64,
     front_asked: f64,
     plists: HashMap<String, Option<plist::Dictionary>>,
     runner: HashMap<String, bool>,
@@ -638,22 +709,56 @@ impl Jetsam {
         }
         // an audio-mode app streaming output (issue #60)
         let audio = self.info(&r.exe).and_then(|d| d.get("UIBackgroundModes")?.as_array()).is_some_and(|a| a.iter().any(|m| m.as_string() == Some("audio")));
-        if audio && self.cfg.audio_out.join(r.lpid.to_string()).exists() {
+        if audio && self.cfg.state.join("simaudio-out").join(r.lpid.to_string()).exists() {
             fore.push("playing audio".into());
         }
         (back, fore)
     }
 
-    /// The simulator's memory-pressure event: touched when an app goes to the background, at most every WARN_EVERY s
-    fn memory_warning(&mut self, now: f64) {
-        if !self.cfg.warn || now - self.warned < self.cfg.k("WARN_EVERY") {
+    /// The simulator's memory-pressure event. All processes of the phone hear it at once and drop caches they need again
+    /// later, so it is sent only when memory is short, as on a device. While one shortage lasts, each pause is twice the
+    /// one before. The first time that less than HALF is left counts as a new shortage and does not wait for a pause; it
+    /// may come again after REARM, WARN_EVERY s after the last warning of that kind at the earliest, as memory may swing.
+    /// Not in a sweep that ended something (`ended`: the next one sees what that gave, and decides even if it ends more)
+    /// and not while the screen moves, unless less than HALF is left. Never to a paused phone: all its processes would
+    /// answer when it goes on.
+    fn memory_warning(&mut self, w: &mut dyn World, ended: bool) {
+        let now = w.now();
+        let held = std::mem::replace(&mut self.held, ended);
+        let ended = ended && !held;
+        if w.paused() {
+            self.paused = true;
             return;
         }
-        self.warned = now;
+        if std::mem::take(&mut self.paused) {
+            self.resumed = now;
+        }
+        let memory = w.memory();
+        let Some(left) = memory.left() else { return };
+        if left >= ENOUGH {
+            self.warnings = 0;
+        }
+        self.urgent &= left < REARM;
+        let moved = mtime(&self.cfg.data.join("tmp/x86sim-input")).unwrap_or(0.0).max(self.left_screen);
+        if left >= 1.0 || now - self.resumed < WARN_QUIET || (left >= HALF && (ended || now - moved < WARN_QUIET)) {
+            return;
+        }
+        let sharp = left < HALF && !self.urgent && now - self.urgent_at >= self.cfg.k("WARN_EVERY");
+        if sharp {
+            self.warnings = 0;
+        }
+        let pause = self.cfg.k("MAX").min(self.cfg.k("WARN_EVERY") * 2f64.powi((self.warnings - 1).max(0)));
+        if !sharp && now - self.warned < pause {
+            return;
+        }
+        (self.warned, self.warnings) = (now, self.warnings + 1);
+        if left < HALF {
+            (self.urgent, self.urgent_at) = (true, now);
+        }
         let Ok(c) = std::ffi::CString::new(self.cfg.data.join("var/run/memory_warning_simulation").into_os_string().into_encoded_bytes()) else { return };
         // SAFETY: a valid path; NULL times means now
         if unsafe { libc::utimes(c.as_ptr(), std::ptr::null()) } == 0 {
-            info!("memory warning");
+            info!("memory warning: {memory}");
         }
     }
 
@@ -784,7 +889,7 @@ impl Jetsam {
             // first seen in the background an app leaving the foreground.
             let st = &self.seen[&r.key];
             if !status && st.bg.is_none() && (!uisvc || st.fg_seen > 0.0) {
-                self.memory_warning(now);
+                self.left_screen = now;
             }
             let st = self.seen.get_mut(&r.key).unwrap();
             let since = *st.bg.get_or_insert(r.sm.as_ref().map_or(now, |m| m.0));
@@ -903,6 +1008,9 @@ impl Jetsam {
                 done.push(*lpid);
             }
         }
+        if self.cfg.warn {
+            self.memory_warning(w, !done.is_empty());
+        }
         if verbose {
             println!("{} suspended, {} tracked, {} killed", susp.len(), js.len(), killed.len());
         }
@@ -964,6 +1072,11 @@ struct Sweep {
     /// absent: as front
     #[serde(default, deserialize_with = "present")]
     fresh: Option<Option<Front>>,
+    /// {"phone": [MB of its limit, MB of them free], "host": MB free}
+    #[serde(default)]
+    memory: Memory,
+    #[serde(default)]
+    paused: bool,
     #[serde(default)]
     start_of: HashMap<String, f64>,
     #[serde(default)]
@@ -1007,6 +1120,14 @@ impl World for Simulated {
 
     fn start_of(&mut self, lpid: i64) -> f64 {
         self.s.start_of.get(&lpid.to_string()).copied().or_else(|| self.s.procs.iter().find(|p| p.1 == lpid).map(|p| p.3)).unwrap_or(0.0)
+    }
+
+    fn memory(&mut self) -> Memory {
+        self.s.memory
+    }
+
+    fn paused(&mut self) -> bool {
+        self.s.paused
     }
 
     fn kill(&mut self, lpid: i64) -> bool {
@@ -1093,42 +1214,174 @@ mod tests {
         assert!(!fore(&mut j, super::LAUNCH_MAX + 1.0).contains(&"bootstrapping".to_string()));
     }
 
-    /// A memory warning is a background transition: never from --status, nor a UI service first seen in the
-    /// background (Spotlight at boot); an app first seen there still raises one
-    #[test]
-    fn warning_requires_a_background_event_outside_status() {
-        let cfg = Config {
-            data: std::env::temp_dir().join(format!("x86sim-warning-{}", std::process::id())),
-            warn: true, knobs: KNOBS.into_iter().collect(), ..Default::default()
-        };
-        let check = |exe: &str, status: bool, first_in_front: bool| {
-            let mut j = Jetsam::new(cfg.clone(), 0.0);
-            let mut w = Simulated {
-                cfg: cfg.clone(),
-                s: Sweep {
-                    now: 1000.0, procs: vec![(1, 101, exe.into(), 1.0, 0.0)],
-                    susp: Some(vec![]), jetsam: Some(vec![]), front: None, fresh: None,
-                    start_of: HashMap::new(), status, verbose: false,
-                },
-                killed: vec![],
-            };
-            if first_in_front {
-                j.sweep(&mut w, false, status);
+    /// One sweep: what is left, whether the only app is in the background, the phone paused, the screen touched just now
+    #[derive(Clone, Copy, Default)]
+    struct Step {
+        now: f64,
+        memory: Memory,
+        back: bool,
+        paused: bool,
+        touch: bool,
+        /// the app stays although it was ended
+        stuck: bool,
+    }
+
+    /// `left` MB of the phone's 10000: short under 1500, urgent under 750, enough again at 2000
+    fn at(now: f64, left: f64) -> Step {
+        Step { now, memory: Memory { phone: Some((10_000.0, left)), host: None }, ..Default::default() }
+    }
+
+    /// A sweep every `step` s from `from` to before `to`
+    fn every(step: usize, from: u32, to: u32, left: f64) -> Vec<Step> {
+        (from..to).step_by(step).map(|t| at(t as f64, left)).collect()
+    }
+
+    /// When these sweeps sent a warning, and when they ended the app
+    fn warned_and_killed(steps: &[Step], status: bool) -> (Vec<f64>, Vec<f64>) {
+        let data = std::env::temp_dir().join(format!("x86sim-warning-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let (file, input) = (data.join("var/run/memory_warning_simulation"), data.join("tmp/x86sim-input"));
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        let mark = |path: &Path, t: f64| std::fs::File::create(path).unwrap().set_modified(std::time::UNIX_EPOCH + Duration::from_secs_f64(t)).unwrap();
+        let cfg = Config { data: data.clone(), warn: true, knobs: KNOBS.into_iter().collect(), ..Default::default() };
+        let mut j = Jetsam::new(cfg.clone(), 0.0);
+        let (mut warned, mut killed) = (vec![], vec![]);
+        for s in steps {
+            mark(&file, 1.0);
+            if s.touch {
+                mark(&input, s.now);
             }
-            w.s.now = 1002.0;
-            w.s.susp = Some(vec![(1, 1002.0)]);
+            let app = (1, 101, "/Applications/Example.app/Example".into(), 1.0, 0.0);
+            let s = Sweep {
+                now: s.now, procs: if killed.is_empty() || s.stuck { vec![app] } else { vec![] },
+                susp: Some(if s.back { vec![(1, s.now)] } else { vec![] }), jetsam: Some(vec![]), front: None, fresh: None,
+                memory: s.memory, paused: s.paused, start_of: HashMap::new(), status, verbose: false,
+            };
+            let mut w = Simulated { cfg: cfg.clone(), s, killed: vec![] };
             j.sweep(&mut w, false, status);
-            w.s.now = 1015.0; // past WARN_EVERY, still the same background interval
-            j.sweep(&mut w, false, status);
-            j.warned
+            killed.extend((!w.killed.is_empty()).then_some(w.s.now));
+            warned.extend((mtime(&file) != Some(1.0)).then_some(w.s.now));
+        }
+        std::fs::remove_dir_all(&data).unwrap();
+        (warned, killed)
+    }
+
+    fn warnings(steps: &[Step]) -> Vec<f64> {
+        warned_and_killed(steps, false).0
+    }
+
+    /// Every process of the phone hears a memory warning, at the same moment: none for an app that goes to the
+    /// background while there is memory, none from --status, none when nobody knows how much is left
+    #[test]
+    fn no_warning_while_there_is_memory() {
+        let home = |phone, host| [1000.0, 1002.0, 1015.0, 1080.0].map(|now| Step { now, memory: Memory { phone, host }, back: now > 1000.0, ..Default::default() });
+        assert!(warnings(&home(Some((10_000.0, 5000.0)), None)).is_empty());
+        assert!(warnings(&home(Some((10_000.0, 1500.0)), Some(1024.0))).is_empty());
+        assert!(warnings(&home(None, None)).is_empty());
+        assert!(warned_and_killed(&home(Some((10_000.0, 100.0)), Some(100.0)), true).0.is_empty());
+        // a crowded big host is not short, whatever part of it is left
+        assert!(warnings(&home(Some((12_288.0, 6000.0)), Some(3000.0))).is_empty());
+        // either side is enough, and the host's alone when the phone's is not known
+        assert_eq!(warnings(&home(Some((10_000.0, 1400.0)), Some(50_000.0))), [1000.0, 1080.0]);
+        assert_eq!(warnings(&home(Some((10_000.0, 9000.0)), Some(1000.0))), [1000.0, 1080.0]);
+        assert_eq!(warnings(&home(None, Some(1000.0))), [1000.0, 1080.0]);
+    }
+
+    #[test]
+    fn warnings_of_one_shortage_get_rarer() {
+        // each pause is twice the one before, 30 minutes at most
+        assert_eq!(warnings(&every(20, 1000, 8000, 1400.0)), [1000.0, 1060.0, 1180.0, 1420.0, 1900.0, 2860.0, 4660.0, 6460.0]);
+        // a little above the line is the same shortage; well above it ends it, and the next one starts anew
+        let between = |left| [every(2, 1000, 1070, 1400.0), every(2, 1070, 1100, left), every(2, 1100, 1200, 1400.0)].concat();
+        assert_eq!(warnings(&between(1600.0)), [1000.0, 1060.0, 1180.0]);
+        assert_eq!(warnings(&between(2500.0)), [1000.0, 1060.0, 1120.0, 1180.0]);
+    }
+
+    /// Less than half of the line left is a new shortage: at once, then after 60 s again. One, however often it moves
+    /// around the half; the next one after half as much again was left, and 60 s after the last at the earliest.
+    #[test]
+    fn a_sharp_drop_does_not_wait_for_the_pause() {
+        let mut steps = every(2, 1000, 1200, 1400.0);
+        for (from, to, left) in [(1200, 1300, 700.0), (1300, 1310, 1000.0), (1310, 1400, 700.0), (1400, 1450, 2500.0), (1450, 1460, 700.0)] {
+            steps.extend(every(2, from, to, left));
+        }
+        assert_eq!(warnings(&steps), [1000.0, 1060.0, 1180.0, 1200.0, 1260.0, 1380.0, 1450.0]);
+        let host = |steps: &[(f64, f64)]| warnings(&steps.iter().map(|&(now, left)| Step { now, memory: Memory { phone: None, host: Some(left) }, ..Default::default() }).collect::<Vec<_>>());
+        assert_eq!(host(&[(1000.0, 400.0), (1010.0, 900.0), (1062.0, 400.0)]), [1000.0, 1062.0]);
+        assert_eq!(host(&[(1000.0, 400.0), (1010.0, 900.0), (1050.0, 400.0)]), [1000.0]);
+        // the running pause (120 s from 1060 on) doesn't hold it back, unless it never got above 768 MB
+        assert_eq!(host(&[(1000.0, 400.0), (1060.0, 400.0), (1070.0, 900.0), (1130.0, 400.0)]), [1000.0, 1060.0, 1130.0]);
+        assert_eq!(host(&[(1000.0, 400.0), (1060.0, 400.0), (1070.0, 760.0), (1130.0, 400.0)]), [1000.0, 1060.0]);
+        // memory that swings between enough and nearly nothing every 6 s: not at every swing, once a minute
+        let swing: Vec<_> = (0..100).map(|n| at(1000.0 + 2.0 * n as f64, if n / 3 % 2 == 0 { 700.0 } else { 2500.0 })).collect();
+        assert_eq!(warnings(&swing), [1000.0, 1060.0, 1120.0, 1180.0]);
+    }
+
+    /// Not while the screen moves, unless less than half of the line is left: an app that just went to the background
+    /// and every touch hold it back
+    #[test]
+    fn warning_waits_until_the_screen_is_quiet() {
+        let home = |left| [1000.0, 1002.0, 1004.0, 1006.0].map(|now| Step { back: now > 1000.0, ..at(now, if now > 1000.0 { left } else { 5000.0 }) });
+        assert_eq!(warnings(&home(1400.0)), [1006.0]);
+        assert_eq!(warnings(&home(700.0)), [1002.0]);
+        let touched = |left| every(2, 1000, 1020, left).into_iter().map(|s| Step { touch: s.now <= 1010.0, ..s }).collect::<Vec<_>>();
+        assert_eq!(warnings(&touched(1400.0)), [1014.0]);
+        assert_eq!(warnings(&touched(700.0)), [1000.0]);
+        // held back, not lost; and not sent any more once the shortage is over
+        let over = [(1002.0, 1400.0), (1004.0, 1400.0), (1006.0, 5000.0)].map(|(now, left)| Step { back: true, ..at(now, left) });
+        assert!(warnings(&over).is_empty());
+    }
+
+    /// None while the phone is paused, however little is left; the first sweep 3 s after it went on decides by what is
+    /// left then
+    #[test]
+    fn a_paused_phone_gets_no_warning() {
+        let paused = |left, then| every(2, 1000, 1020, left).into_iter().map(|s| Step { paused: s.now < 1010.0, ..if s.now < 1010.0 { s } else { at(s.now, then) } }).collect::<Vec<_>>();
+        assert_eq!(warnings(&paused(1400.0, 1400.0)), [1014.0]);
+        assert_eq!(warnings(&paused(100.0, 100.0)), [1014.0]);
+        assert!(warnings(&paused(100.0, 5000.0)).is_empty());
+    }
+
+    /// Old background apps are ended by the clock, whether memory is short or not. They go first: the sweep after that
+    /// decides on the warning, only with less than half of the line left both happen in one
+    #[test]
+    fn apps_that_are_due_end_before_a_warning() {
+        const DUE: f64 = 1094.0; // the last app gets LAST, 90 s
+        let short_at_the_end = |left| {
+            let steps: Vec<_> = every(2, 1000, 1110, 5000.0).into_iter().map(|s| Step { back: s.now > 1000.0, ..at(s.now, if s.now < DUE { 5000.0 } else { left }) }).collect();
+            warned_and_killed(&steps, false)
         };
-        let service = "/Applications/Spotlight.app/Spotlight";
-        let app = "/Applications/Example.app/Example";
-        assert_eq!(check(app, true, false), 0.0);
-        assert_eq!(check(service, false, false), 0.0);
-        assert_eq!(check(service, false, true), 1002.0);
-        assert_eq!(check(app, false, true), 1002.0);
-        assert_eq!(check(app, false, false), 1002.0);
+        assert_eq!(short_at_the_end(5000.0), (vec![], vec![DUE]));
+        assert_eq!(short_at_the_end(1400.0), (vec![DUE + 2.0], vec![DUE]));
+        assert_eq!(short_at_the_end(700.0), (vec![DUE], vec![DUE]));
+        // a process that is ended in every sweep and never goes holds the warning back for one sweep, not for good
+        let stuck: Vec<_> = every(2, 1000, 1200, 5000.0).into_iter().map(|s| Step { back: s.now > 1000.0, stuck: true, ..at(s.now, if s.now < DUE { 5000.0 } else { 1400.0 }) }).collect();
+        assert_eq!(warnings(&stuck), [DUE + 2.0, DUE + 62.0]);
+    }
+
+    #[test]
+    fn memory_of_the_scope_and_the_host() {
+        let d = std::env::temp_dir().join(format!("x86sim-jetsam-cg-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let write = |f: &str, text: String| std::fs::write(d.join(f), text).unwrap();
+        let mb = |n: u64| (n << 20).to_string();
+        let mut live = Live::new(Config::default(), now());
+        let mut phone = |cg: Option<&Path>| {
+            live.cg = cg.map(Path::to_path_buf);
+            let m = live.memory();
+            assert!(m.host.is_some_and(|h| h > 0.0)); // (its side is known in every case)
+            m.phone
+        };
+        write("memory.max", mb(4100));
+        assert_eq!(phone(Some(&d)), None); // no memory.current
+        write("memory.current", mb(4090));
+        assert_eq!(phone(Some(&d)), Some((4100.0, 10.0)));
+        write("memory.stat", format!("anon 1\ninactive_file {}\nactive_file {}\n", mb(1000), mb(500)));
+        assert_eq!(phone(Some(&d)), Some((4100.0, 1510.0)));
+        assert_eq!(phone(None), None);
+        write("memory.max", "max\n".into());
+        assert_eq!(phone(Some(&d)), None);
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     /// issue #295: MTLCompilerService and pkd going (not by a reclaim) and starting are logged; the first sweep, other
@@ -1167,7 +1420,7 @@ mod tests {
                     (3, 103, "/Applications/Other.app/Spotlight".into(), 1.0, 0.0),
                 ],
                 susp: Some(vec![(1, 5.0), (2, 5.0), (3, 5.0)]), jetsam: Some(vec![]),
-                front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+                front: None, fresh: None, memory: Memory::default(), paused: false, start_of: HashMap::new(), status: false, verbose: false,
             },
             killed: vec![],
         };
@@ -1205,7 +1458,7 @@ mod tests {
                 now,
                 procs: daemons.iter().zip(1..).map(|(n, pid)| (pid, 100 + pid, format!("/usr/libexec/{n}"), 1.0, 0.0)).collect(),
                 jetsam: Some((1..=daemons.len() as i64).map(|pid| (pid, 5.0, vec![0, 3])).collect()),
-                susp: Some(vec![]), front: None, fresh: None, start_of: HashMap::new(), status: false, verbose: false,
+                susp: Some(vec![]), front: None, fresh: None, memory: Memory::default(), paused: false, start_of: HashMap::new(), status: false, verbose: false,
             };
             j.sweep(&mut Simulated { cfg: cfg.clone(), s, killed: vec![] }, false, false)
         };

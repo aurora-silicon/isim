@@ -65,6 +65,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "vkmtl_failtime.h"  // host/metalhostd (the build puts it beside this file)
+#include "vkmtl_fault.h"     // host/metalhostd, too
 
 #if !__has_feature(objc_arc)
 #error "simshim_carry.m is built with ARC (-fobjc-arc): its init hook is annotated for it"
@@ -626,11 +628,11 @@ __attribute__((visibility("hidden"))) uint32_t shim_carry_offers(id dev)
 // ---------------------------------------------------------------------------------------------------------------
 // Failures (VKMTL_CARRY_FAILURES)
 //
-// A command buffer completes here with its GPU times in ns and an NSError of a domain and a code alone. The record with the
-// same times is this command buffer's; the error then has Metal's code, and its description says why. With errorOptions
-// EncoderExecutionStatus Metal follows the encoders itself, by blits around them, and works out each one's state: completed,
-// affected (begun, not ended) or pending. It never says which one is at fault. metalhostd does where it knows, and that one
-// is Faulted.
+// A command buffer completes here with its GPU times in mach ticks and an NSError of a domain and a code alone. The record
+// with the same times (vkmtl_failtime.h) is this command buffer's; the error then has Metal's code, and its description says
+// why. With errorOptions EncoderExecutionStatus Metal follows the encoders itself, by blits around them, and works out each
+// one's state: completed, affected (begun, not ended) or pending. It never says which one is at fault. metalhostd does where
+// it knows, and that one is Faulted.
 
 // libsimshim links no Foundation: its classes are looked up at run time (every Metal client has it)
 #define CLS(n) ((Class)objc_getClass(#n))
@@ -646,24 +648,13 @@ static const char* failure_name(uint32_t code)
 	}
 }
 
-// a time as Apple's code passes it on may be cut or rounded
-static BOOL same_ns(uint64_t a, uint64_t b) { return a == b || a + 1 == b || b + 1 == a; }
-
 // the record of the command buffer that ran from `start` to `end`
 static BOOL failure_find(uint64_t start, uint64_t end, carry_failure* f)
 {
 	if (!__atomic_load_n(&carry_asked, __ATOMIC_ACQUIRE) || !(carry_bits & CARRY_FAILURES)) return NO;
-	const carry_failure* all = (const carry_failure*)((const char*)[carry_buf contents] + kFailureAt);
-	for (int i = 0; i < kFailures; i++) {
-		uint64_t seq = __atomic_load_n(&all[i].seq, __ATOMIC_ACQUIRE);
-		if (!seq) continue;
-		memcpy(f, &all[i], sizeof *f);
-		__atomic_thread_fence(__ATOMIC_SEQ_CST);
-		if (__atomic_load_n(&all[i].seq, __ATOMIC_SEQ_CST) != seq || !same_ns(f->start, start) || !same_ns(f->end, end)) continue;
-		f->text[sizeof f->text - 1] = 0;
-		return YES;
-	}
-	return NO;
+	if (!vkmtl_failtime_find((const char*)[carry_buf contents] + kFailureAt, kFailures, sizeof *f, start, end, f)) return NO;
+	f->text[sizeof f->text - 1] = 0;
+	return YES;
 }
 
 static NSError* failure_error(NSError* plain, const carry_failure* f)
@@ -676,7 +667,8 @@ static NSError* failure_error(NSError* plain, const carry_failure* f)
 	return [CLS(NSError) errorWithDomain:[plain domain] code:(NSInteger)f->code userInfo:info];
 }
 
-static char fault_key;  // NSData: which encoder of how many is at fault
+static char fault_key;      // NSData: which encoder of how many the command buffer's record says is at fault
+static char own_fault_key;  // the same, for what this side refused (shim_carry_fault)
 static void (*orig_done)(id, SEL, uint64_t, uint64_t, id);
 static void cb_done(id self, SEL _cmd, uint64_t start, uint64_t end, NSError* error)
 {
@@ -690,25 +682,40 @@ static void cb_done(id self, SEL _cmd, uint64_t start, uint64_t end, NSError* er
 	orig_done(self, _cmd, start, end, error);
 }
 
-static Ivar infos_ivar;  // the command buffer's list of MTLCommandBufferEncoderInfo, in the encoders' order
+static Class infos_class;  // the command buffer's class
+static Ivar infos_ivar;    // the command buffer's list of MTLCommandBufferEncoderInfo, in the encoders' order
 static void (*orig_infos)(id, SEL);
 static void cb_infos(id self, SEL _cmd)
 {
 	orig_infos(self, _cmd);
-	NSData* d = objc_getAssociatedObject(self, &fault_key);
+	NSData* d = objc_getAssociatedObject(self, &fault_key) ?: objc_getAssociatedObject(self, &own_fault_key);
 	NSArray* infos = d ? object_getIvar(self, infos_ivar) : nil;
 	uint32_t v[2];
 	if (!d) return;
 	memcpy(v, [d bytes], sizeof v);
-	// the two sides must count the same encoders, or the number names another one
-	if ([infos count] != v[1] || v[0] >= v[1]) {
+	uint32_t at = vkmtl_fault_pick(v[0], v[1], (uint32_t)[infos count]);
+	if (at == VKMTL_FAULT_NONE) {
 		carry_say("a failed command buffer: metalhostd counts %u encoders, Metal %lu: which one failed is not said", v[1], (unsigned long)[infos count]);
 		return;
 	}
-	((void (*)(id, SEL, NSInteger))objc_msgSend)([infos objectAtIndex:v[0]], @selector(setErrorState:), MTLCommandEncoderErrorStateFaulted);
+	((void (*)(id, SEL, NSInteger))objc_msgSend)([infos objectAtIndex:at], @selector(setErrorState:), MTLCommandEncoderErrorStateFaulted);
 }
 
-// The records go to the clients that asked: a process that commits has, before its first command buffer can fail.
+// The encoder of `cb` that takes commands now is at fault for something this side alone sees (simshim_blit.m). Metal lists an
+// encoder as it ends (-[_MTLCommandEncoder endEncoding] adds it, read in iOS 27.3), so the count is the open one's number.
+__attribute__((visibility("hidden"))) void shim_carry_fault(id cb)
+{
+	if (!infos_ivar || ![cb isKindOfClass:infos_class] || objc_getAssociatedObject(cb, &own_fault_key)) return;
+	uint32_t v[2] = { (uint32_t)[(NSArray*)object_getIvar(cb, infos_ivar) count], 0 };
+	objc_setAssociatedObject(cb, &own_fault_key, [NSData dataWithBytes:v length:sizeof v], OBJC_ASSOCIATION_RETAIN);
+}
+// `cb` fails with another error than that: only its record may name an encoder now
+__attribute__((visibility("hidden"))) void shim_carry_fault_forget(id cb)
+{
+	objc_setAssociatedObject(cb, &own_fault_key, nil, OBJC_ASSOCIATION_RETAIN);
+}
+
+// The records go to a process that asked: one that commits has, before its first command buffer can fail.
 static void (*orig_commit)(id, SEL);
 static void cb_commit(id self, SEL _cmd)
 {
@@ -767,6 +774,7 @@ static void carry_added(const struct mach_header* mh, intptr_t slide)
 	Class cb = objc_getClass("MTLSimCommandBuffer"), info = objc_getClass("_MTLCommandBufferEncoderInfo");
 	if (cb && put(cb, "didCompleteWithStartTime:endTime:error:", (IMP)cb_done, (IMP*)&orig_done)) {
 		put(cb, "commit", (IMP)cb_commit, (IMP*)&orig_commit);
+		infos_class = cb;
 		infos_ivar = class_getInstanceVariable(cb, "_encoderInfos");
 		if (infos_ivar && info && class_getInstanceMethod(info, @selector(setErrorState:)))
 			put(cb, "processEncoderInfos", (IMP)cb_infos, (IMP*)&orig_infos);

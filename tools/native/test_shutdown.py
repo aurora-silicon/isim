@@ -1,11 +1,14 @@
-"""build.sh shutdown: the links Darling left in /tmp for the stopped phone's sockets go, all others stay. Runs the real
-script against a stand-in Darling, in namespaces where /tmp is a folder of the test and no other process is seen."""
+"""build.sh shutdown: the links Darling left in /tmp for the stopped phone's sockets go, all others stay. build.sh boot: it
+says so when there is no folder for new ones, and when the native compiler's libraries are old. Runs the real script against a stand-in Darling, in namespaces where /tmp is a
+folder of the test and no other process is seen."""
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+
+from test_doctor import toolchain
 
 HERE = Path(__file__).resolve().parent
 APART = ["unshare", "-rmpf", "--mount-proc"]
@@ -76,6 +79,49 @@ class Shutdown(unittest.TestCase):
         (self.tmp / "stays").touch()
         self.assertEqual(self.stop("dprefix2"), ["3 other", "4 gone", "5", "6"])
 
+    def test_the_folders_of_one_user(self):
+        """where Darling keeps the links since v16: the first of sixteen names that was free. v15's folder is cleared, too"""
+        phone, other = "/tmp/work/dprefix/private/var/tmp/com.apple.launchd.a", "/tmp/work/dprefix2/var/run"
+        folders = [self.tmp / f".x86sim-afu-{n}" for n in (0, 3, 15)]
+        for f in folders:
+            f.mkdir(mode=0o700)
+            (f / "1").symlink_to(phone)
+            (f / "2 other").symlink_to(other)
+        files = self.phone / "private/var/tmp"
+        (files / "own").symlink_to(phone)
+        (self.tmp / ".x86sim-afu-1").symlink_to("/tmp/work/dprefix/private/var/tmp")
+        (self.tmp / ".x86sim-afu-2").write_text("no folder")
+        self.assertEqual(self.stop(), ["3 other", "4 gone", "5", "6"])
+        self.assertEqual([sorted(p.name for p in f.iterdir()) for f in folders], [["2 other"]] * 3)
+        self.assertTrue((files / "own").is_symlink(), "a link among the phone's own files")
+
+    def test_a_folder_removed_during_the_stop(self):
+        """the stop has it open, but can't list it any more: the folders after it are cleared all the same"""
+        first, second = (self.tmp / f".x86sim-afu-{n}" for n in (0, 1))
+        for f in (first, second):
+            f.mkdir(mode=0o700)
+        (second / "1").symlink_to("/tmp/work/dprefix/var/run")
+        self.stop(**self.stand_in("sitecustomize.py", "import os, sys\nsys.addaudithook(lambda event, args: event == 'os.listdir' and "
+                                  "type(args[0]) is int and os.readlink(f'/proc/self/fd/{args[0]}') == '/tmp/.x86sim-afu-0' and os.rmdir('/tmp/.x86sim-afu-0'))\n"))
+        self.assertFalse(first.exists())
+        self.assertEqual(list(second.iterdir()), [])
+
+    def test_another_users_numbered_folder_is_not_read(self):
+        """the test has one user, so the stop takes itself for another; it reads the shared folder only"""
+        (self.tmp / ".x86sim-afu-0").mkdir(mode=0o700)
+        self.stop(**self.stand_in("sitecustomize.py", "import os, sys\nos.geteuid = lambda: 12345\nsys.addaudithook(lambda event, args: event == 'os.listdir' and "
+                                  "type(args[0]) is int and print(os.readlink(f'/proc/self/fd/{args[0]}'), file=open('/tmp/read', 'a')))\n"))
+        self.assertEqual((self.tmp / "read").read_text(), "/tmp/.x86sim-afu\n")
+
+    def test_only_the_folder_of_one_user(self):
+        """no phone of v15 or before has run here"""
+        shutil.rmtree(self.links)
+        folder = self.tmp / ".x86sim-afu-0"
+        folder.mkdir(mode=0o700)
+        (folder / "1").symlink_to("/tmp/work/dprefix/var/run")
+        self.stop()
+        self.assertEqual(list(folder.iterdir()), [])
+
     def test_no_folder(self):
         shutil.rmtree(self.links)
         self.assertEqual(self.stop(), [])
@@ -97,8 +143,8 @@ class Shutdown(unittest.TestCase):
         f.chmod(0o755)
         return {"PATH": f"/tmp/first:{os.environ['PATH']}", "PYTHONPATH": "/tmp/first"}
 
-    def test_only_the_folder_it_opened_loses_links(self):
-        """whatever has the folder's name afterwards"""
+    def test_a_folder_swapped_during_the_stop(self):
+        """whoever made the folder puts a link to one of the user's own in its place, right before the first link goes"""
         (self.tmp / "mine").mkdir()
         for name in ("1", "2 gone", "5"):
             (self.tmp / "mine" / name).write_text("keep")
@@ -114,7 +160,7 @@ class Shutdown(unittest.TestCase):
                          ["1", "2 gone", "3 other", "4 gone", "5", "6"])
 
     def test_a_failure_loads_nothing_from_the_users_folder(self):
-        """the stop's Python program takes no module from there, not even when it fails"""
+        """Python looks for traceback.py when a program fails; the stop is run in /tmp"""
         (self.tmp / "traceback.py").write_text("open('/tmp/loaded', 'w')\n")
         self.stop(**self.stand_in("sitecustomize.py", "import os\ndef fail(folder):\n    raise RuntimeError\nos.listdir = fail\n"))
         self.assertIn("python3 failed", self.err)
@@ -123,7 +169,54 @@ class Shutdown(unittest.TestCase):
     def test_no_python(self):
         """the links stay, and the stop says so"""
         self.assertEqual(self.stop(**self.stand_in("python3", "#!/bin/sh\nexit 127\n")), ["1", "2 gone", "3 other", "4 gone", "5", "6"])
-        self.assertIn("python3 failed: the links of this phone in /tmp/.x86sim-afu stay", self.err)
+        self.assertIn("python3 failed: the links of this phone in /tmp/.x86sim-afu* stay", self.err)
+
+    TAKEN = "for i in {0..13}; do ln -s /tmp /tmp/.x86sim-afu-$i; done; touch /tmp/.x86sim-afu-14; mkdir /tmp/.x86sim-afu-15"
+
+    def boot(self, before="", **env):
+        """what a boot says on stderr; BEFORE: what is in /tmp by then. There is no mtlvk for the phone, which ends the boot soon after the check"""
+        jobs = self.tmp / "work/devices/iphone/LaunchDaemons"
+        jobs.mkdir(parents=True, exist_ok=True)
+        (jobs / "com.x86sim.metalhostd.plist").write_text("X86SIM_MTLVK_SOCKET")
+        (jobs.parent / "boot.sh").touch()
+        for f in ("mkdev.py", "panelhz.py"):
+            (self.tmp / "isim/tools/native" / f).touch()
+        run = f'mount --bind "$1" /tmp && cd /tmp || exit 1\n{before}\nISIM_ANY_ARCH=1 ISIM_WORK=/tmp/work bash /tmp/isim/tools/native/build.sh boot'
+        ours = ("ISIM_", "DPREFIX", "XDG_RUNTIME_DIR", "DBUS_")
+        r = subprocess.run([*APART, "bash", "-c", run, "test", str(self.tmp)], env={k: v for k, v in os.environ.items() if not k.startswith(ours)} | env,
+                           capture_output=True, text=True, timeout=60)
+        self.assertIn("mtlvk is not built", r.stdout + r.stderr, "the boot didn't come as far as the check")
+        return r.stderr
+
+    def warnings_of_a_boot(self, before):
+        return self.boot(before).count("warning: none of /tmp/.x86sim-afu-0 to -15 can be used")
+
+    def test_a_boot_without_a_folder_says_so(self):
+        """there are links, a file, and a folder of root's, who is another user here"""
+        self.assertEqual(self.warnings_of_a_boot(f"{self.TAKEN}; mount --bind /usr /tmp/.x86sim-afu-15"), 1)
+
+    def test_a_boot_with_its_own_folder_says_nothing(self):
+        self.assertEqual(self.warnings_of_a_boot(self.TAKEN), 0)
+
+    def test_a_boot_with_a_free_name_says_nothing(self):
+        self.assertEqual(self.warnings_of_a_boot(f"{self.TAKEN}; rmdir /tmp/.x86sim-afu-15"), 0)
+
+    def test_a_native_boot_with_old_compiler_libraries_says_so_and_goes_on(self):
+        tc, (library, _) = toolchain(self.tmp / "data", self.tmp / "isim")
+        env = {"ISIM_AGX_SOCKET": "/tmp/none.sock", "XDG_DATA_HOME": "/tmp/data"}
+        self.assertNotIn("helper libraries", self.boot(**env))
+        (tc / f"{library}.source").write_text("older")
+        line, = [s for s in self.boot(**env).splitlines() if "helper libraries" in s]
+        self.assertTrue(line.startswith("   warning: the native compiler is slower than it could be"))
+        self.assertIn("(cd /tmp/isim && tools/native/build.sh launcher && cli/x86sim dev setup metal --native)", line)
+        self.assertNotIn("helper libraries", self.boot(XDG_DATA_HOME="/tmp/data"))  # not a native phone
+
+    def test_a_native_boot_goes_on_when_it_cannot_say_so(self):
+        tc, (library, _) = toolchain(self.tmp / "data", self.tmp / "isim")
+        (tc / library).unlink()
+        with open(self.tmp / "isim/tools/native/cores.sh", "a") as f:  # what the boot does next, in words that boot() looks for
+            f.write("cores_ask() { echo mtlvk is not built; exit; }\n")
+        self.boot("exec 2>&-", ISIM_AGX_SOCKET="/tmp/none.sock", XDG_DATA_HOME="/tmp/data")
 
     def test_no_prefix(self):
         shutil.rmtree(self.phone)

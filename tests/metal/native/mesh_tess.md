@@ -260,10 +260,26 @@ A driver that runs such a pair says `OBS` in its accept record, which stands for
 | `drawMeshThreads` with a grid that is not whole object threadgroups | refused at the draw (`NativeMeshGrid`), as on G17S |
 
 The way was tried on an M4 and an A18 Pro first with the two functions written out in Metal (family `mesh_by_hand`): both drew all
-12 cases right, among them 500 object threadgroups with 512,000 places and 60,000 with 480,000. The rewritten functions have run
-on an M3 Pro and an A18 Pro, not yet on an M4; their cases are `mesh_object_*` and `modern_*object*`. The software renderer draws 25 of them right with those
+12 cases right, among them 500 object threadgroups with 512,000 places and 60,000 with 480,000. On 23 December 2026 an
+M3 Pro got all 48 cases of the rewritten functions right in one round, without a GPU fault, `mesh_object_*` and `modern_*object*` among them. `mesh_object_layer_each_clip`
+was compared with a wrong expected picture in that round; its pixels are the ones that passed on the two other Macs once that picture was corrected.
+An A18 Pro got 46 cases right, 43 of them in each of three rounds and three in one (`mesh_object_payload_largest`, `mesh_object_memory_largest`,
+`invocations_object_many`), without a GPU fault. `mesh_object_many` and `mesh_object_wide` were left out on the A18 Pro. An M4 has not run them yet,
+and no Mac `mesh_object_no_room`. The software renderer draws 25 of them right with those
 functions, a task record and launches of the driver's shape (`suite/soft_objects.py`); `mesh_object_no_room` is not among them, as it
 fills the driver's geometry heap.
+
+On an M5 Pro (the same day, kernel 7.4.0-aurora12) 41 cases of the native task stage were right, 39 of them in each of three rounds and
+`mesh_object_payload_largest` and `mesh_object_memory_largest` in one, and so was `mesh_object_wide` in one.
+`mesh_object_many`, with 66,000 object threadgroups in a draw, was not among them. On 7.4.0-aurora11, three hours before, it had ended with a
+GPU page fault: a write to an address in the range of the geometry heap that the kernel driver manages, where nothing is mapped.
+`modern_mesh_grid_1024x1023`, which has no object function, had the same fault once in the night before, and was right once on 7.4.0-aurora12.
+A kernel bug leads to this fault: a new program was given a geometry heap that a program before had grown, with that program's
+page count still in the heap's header (aurora-silicon/linux #7830). The same day `mesh_object_many` ran on two test kernels, ten times by itself
+and then right after 24 programs that grow their heaps, let them shrink and end. Without #7830 it was right ten times by itself, and the first draw after
+such programs faulted, 4 ms after the kernel had logged the stale header. With #7830 all 20 draws were right, and the header was reset each time.
+That fault has the same address as the two before and is of the same kind. Their logs do not say what was in the header, so that they had this cause is
+very likely, but not shown.
 
 **Object request and reply.** The request's descriptor adds `obj: <name>` and
 `object threads <T> payload <P> grid <G>` (0: unset) after `frag:`, the state an object-constants line,
@@ -332,7 +348,8 @@ textures and samplers are then heap indices in the driver block behind the mesh 
 `is_null_texture` compares; the recipe loads them with sources 240 and 254, and record ARGUMENTS names the heaps. An
 object function reads the same heaps for an argument buffer's textures and samplers (`object_section()`, and as a kernel on G15S,
 G16G and G17P `check_kernel()`); its bound ones stay refused. The loads of handles that do not depend on the thread are in the constant program, so on G17S most of these functions
-need a driver that takes `MC5`. The cases are `mesh_arguments_*` and `mesh_object_arguments` (right on an M5 Pro).
+need a driver that takes `MC5`. The cases are `mesh_arguments_*` and `mesh_object_arguments` (all right on an M3 Pro, an
+A18 Pro and an M5 Pro; an M4 has run neither yet).
 
 On G17S an object function that reads the size of its grid takes two addresses from the driver, in the first two pointers of its
 table (slots 35 and 36): of the grid in object threadgroups and of the threads of one. Its constant program multiplies them, and the
@@ -344,17 +361,17 @@ kernels of the other chips have both from their dispatch. The case is `mesh_obje
 |---|---|
 | `drawMeshThreadgroups` | object functions on G15S, G16G and G17P for a driver that does not take `OBS`; on G17S where the kernel binds no task mesh storage |
 | `drawMeshThreadgroupsWithIndirectBuffer`; any grid on G17S, one launch on G15S, G16G and G17P | direct grids past one launch on G15S, G16G and G17P (`NativeMeshGrid`) |
-| `drawMeshThreadgroupsWithIndirectBuffer` with an object function on G15S, G16G and G17P (right on an M3 Pro and an A18 Pro, not yet run on an M4) | the same on G17S (`IndirectObjectGrid`): the driver predicates the task launch with a flag Apple's object never reads |
-| object functions on G15S, G16G and G17P, as kernels (above; right on an M3 Pro and an A18 Pro, not yet run on an M4) | what the table above refuses |
+| `drawMeshThreadgroupsWithIndirectBuffer` with an object function on G15S, G16G and G17P (right on an M3 Pro and an A18 Pro; M4 pending) | the same on G17S (`IndirectObjectGrid`): the driver predicates the task launch with a flag Apple's object never reads |
+| object functions on G15S, G16G and G17P, as kernels (above; right on an M3 Pro and an A18 Pro; M4 pending) | what the table above refuses |
 | object functions on G17S, with a payload of any alignment up to 16 bytes and any size, or none, as the native task stage; threadgroups of 1 or 2 threads for a driver that takes `OT1` (right on an M5 Pro) | a ragged `drawMeshThreads` grid with an object |
 | `threadgroups_per_grid` in the mesh function of an object pipeline | |
-| `threadgroups_per_grid` and `threads_per_grid` in the object function; on G17S for a driver that takes `OGS` (right on an M3 Pro, an M5 Pro and an A18 Pro) | |
-| vertices of a position alone; every colour attachment a render pipeline takes; more than 256 primitives, up to 512, for a driver that takes `MP512` (right on an M3 Pro, an M5 Pro and an A18 Pro) | an explicit imageblock in the fragment function; a pipeline without rasterization, whose one result would be the mesh function's own stores to memory |
-| a pipeline that writes no colour, as a shadow map's, for a driver that takes `MZ`: without a fragment function, or with one that writes a depth, discards, stores to memory or does nothing (right on an M3 Pro, an M5 Pro and an A18 Pro) | |
-| triangle and line meshes; point meshes with `[[point_size]]`, and `[[point_coord]]` behind them, for a driver that takes `MPS` (right on an M3 Pro, an M5 Pro and an A18 Pro) | point meshes without `[[point_size]]`. The driver draws no point without it, and Metal leaves such a point's size undefined |
-| one to eight `[[clip_distance]]` values, for a driver that takes `MCD` (right on an M3 Pro, an M5 Pro and an A18 Pro) | |
-| `[[render_target_array_index]]` and `[[viewport_array_index]]` for a driver that takes `MLV`, through the AIR rewrite (`meshlayer.py`; right on an M3 Pro, an M5 Pro and an A18 Pro) | either one beside eight clip distances; either one where the primitives of a threadgroup may differ in it and corners × max primitives is more than 256, or an output's number is not constant |
-| `[[primitive_culled]]` triangle meshes on G15S, G16G, G17P and G17S, as degenerate triangles through the AIR rewrite (`meshcull.py`; right on an M3 Pro, an M5 Pro and an A18 Pro) | hardware cull masks, point and line meshes and functions the rewrite does not cover |
+| `threadgroups_per_grid` and `threads_per_grid` in the object function; on G17S for a driver that takes `OGS` (right on an M5 Pro) | |
+| vertices of a position alone; every colour attachment a render pipeline takes; more than 256 primitives, up to 512, for a driver that takes `MP512` (drawn right on G15S, G17P and G17S, G16G pending) | an explicit imageblock in the fragment function; a pipeline without rasterization, whose one result would be the mesh function's own stores to memory |
+| a pipeline that writes no colour, as a shadow map's, for a driver that takes `MZ`: without a fragment function, or with one that writes a depth, discards, stores to memory or does nothing (drawn right on G15S, G17P and G17S, G16G pending) | |
+| triangle and line meshes; point meshes with `[[point_size]]`, and `[[point_coord]]` behind them, for a driver that takes `MPS` (drawn right on G15S, G17P and G17S, G16G pending) | point meshes without `[[point_size]]`. The driver draws no point without it, and Metal leaves such a point's size undefined |
+| one to eight `[[clip_distance]]` values, for a driver that takes `MCD` (drawn right on G15S, G17P and G17S, G16G pending) | |
+| `[[render_target_array_index]]` and `[[viewport_array_index]]` for a driver that takes `MLV`, through the AIR rewrite (`meshlayer.py`; drawn right on G15S, G17P and G17S, G16G pending) | either one beside eight clip distances; either one where the primitives of a threadgroup may differ in it and corners × max primitives is more than 256, or an output's number is not constant |
+| `[[primitive_culled]]` triangle meshes on G15S, G16G, G17P and G17S, as degenerate triangles through the AIR rewrite (`meshcull.py`; drawn right on G15S, G17P and G17S, G16G pending) | hardware cull masks, point and line meshes and functions the rewrite does not cover |
 | `drawMeshThreads` (whole threadgroups, Metal's measured rule) | |
 | `threadgroups_per_grid` (field 23) without an object function, through the grid patch | |
 | per-vertex smooth, flat and linear outputs | |
@@ -380,7 +397,7 @@ A live constant input with no preamble is still rejected in `recipes.stage`.
 Any remaining constant program needs a driver that takes `MC5`, and runs as Apple wrote it. That
 includes the copy which waits on slot 1 alone: a mesh function that reads a payload and a texture, or a texture
 and no buffer before it (`mesh_payload_*`, `mesh_texture_*`), as in vertex functions, whose copies with
-that wait have always run. Hardware rows of these are pending.
+that wait have always run. Those cases were right on an M3 Pro, an A18 Pro and an M5 Pro; an M4 has not run them yet.
 
 ## Tessellation
 

@@ -316,6 +316,11 @@ pub const OFFERS_QUERY_LOD: u32 = 8;
 pub const OFFERS_PULL_MODEL: u32 = 16;
 /// 4 samples of the 32-bit float and integer colour formats: supports32BitMSAA
 pub const OFFERS_MSAA32: u32 = 32;
+/// A pass with several samples a pixel has 48 KB of tile memory, not 32 (offers.rs `tile_memory`): a render encoder's
+/// tileWidth and tileHeight
+pub const OFFERS_TILE_48K: u32 = 64;
+/// It has 64 KB; OFFERS_TILE_48K is set too
+pub const OFFERS_TILE_64K: u32 = 128;
 
 pub const MAX_COLOR: usize = 8;
 

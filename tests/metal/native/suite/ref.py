@@ -12,6 +12,8 @@ SAMPLES = {
     1: [(Fr(1, 2), Fr(1, 2))],
     2: [(Fr(3, 4), Fr(3, 4)), (Fr(1, 4), Fr(1, 4))],
     4: [(Fr(3, 8), Fr(1, 8)), (Fr(7, 8), Fr(3, 8)), (Fr(1, 8), Fr(5, 8)), (Fr(5, 8), Fr(7, 8))],
+    # Vulkan specification, "Standard sample locations".
+    8: [(Fr(x, 16), Fr(y, 16)) for x, y in ((9, 5), (7, 11), (13, 9), (5, 3), (3, 13), (1, 7), (11, 15), (15, 1))],
 }
 
 DONT_CARE = None

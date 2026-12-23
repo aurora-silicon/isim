@@ -16,7 +16,9 @@
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <sys/types.h>
 
 struct vkmtl_queue;
 typedef struct vkmtl_client {
@@ -64,6 +66,13 @@ static inline void vkmtl_client_release(vkmtl_client* c)
 	free(c);
 }
 static inline bool vkmtl_client_gone(vkmtl_client* c) { return c && atomic_load(&c->gone); }
+// Whether two connections are one app's: an app has more than one. No where that is not known, or where one has ended, as
+// its pid may be another app's by now.
+static inline bool vkmtl_client_same(vkmtl_client* a, vkmtl_client* b)
+{
+	if (!a || !b || vkmtl_client_gone(a) || vkmtl_client_gone(b)) return false;
+	return a == b || (atomic_load(&a->pid) > 0 && atomic_load(&a->pid) == atomic_load(&b->pid));
+}
 
 static inline void vkmtl_queue_begin(vkmtl_queue* q, vkmtl_client* c, void* of)
 {
@@ -133,5 +142,14 @@ static inline bool vkmtl_client_end(vkmtl_client* c, void (*drop)(void* queue))
 	for (vkmtl_queue* q = c->queues; q; q = q->next) drop(q->of);
 	pthread_mutex_unlock(&c->lock);
 	return true;
+}
+// Whether metalhostd ends the program whose message it refused (metalhostd.m, refuse). Not one that waits for the answer: it
+// gets an error and ends itself. Not for a deleteObject, which is dropped: the object is gone anyway, nobody waits, and the
+// program may have a new device by then. `pid` and `version` are the sender's by the message, `peer` the pid at the other end of the connection,
+// `now` the version of the process that has the pid at this moment (0: none).
+enum { VKMTL_DELETE_OBJECT = 14 };
+static inline bool vkmtl_refused_ends(uint64_t type, bool waits, pid_t pid, pid_t peer, pid_t self, uint32_t version, uint32_t now)
+{
+	return !waits && type != VKMTL_DELETE_OBJECT && pid > 1 && pid != self && pid == peer && version && version == now;
 }
 #endif

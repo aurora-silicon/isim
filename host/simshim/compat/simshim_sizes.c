@@ -97,11 +97,13 @@ static bool kind_of(id o, Class c)
 	return false;
 }
 
+void shim_rows_before_message(void);   // simshim_rows.c
 static Class c_buffer, c_texture, c_heap;
 static unsigned long device_allocated(id self, SEL s)
 {
 	(void) self; (void) s;
 	unsigned long total = 0;
+	shim_rows_before_message();  // (gathered rows keep their texture, which the app may have released)
 	pthread_mutex_lock(&sz_lock);
 	CFIndex n = CFDictionaryGetCount(sz_live);
 	const void** v = n ? malloc((size_t) n * sizeof *v) : NULL;

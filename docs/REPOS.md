@@ -5,7 +5,7 @@
 isim runs the arm64 iOS simulator runtime natively on Apple-silicon Macs running Linux. Its Darling is
 **`aurora-silicon/isim-darling`**, branch **`isim-native`**, checked out as `external/darling`. That tree's
 `.gitmodules` points the submodules it changes at `aurora-silicon/isim-darling-<name>` forks, each on branch
-`isim` (`isim-native` for dyld, darlingserver and xnu): xnu, darlingserver, dyld, libunwind, libkqueue, libpthread, libplatform, libxpc, objc4, foundation,
+`isim` (`isim-native` for dyld, darlingserver, xnu and libkqueue): xnu, darlingserver, dyld, libunwind, libkqueue, libpthread, libplatform, libxpc, objc4, foundation,
 corefoundation, cocotron, iokitd, nghttp2, sqlite, swift and metal, plus `isim-xcbuild`. Every other submodule
 comes from its upstream by HTTPS.
 
@@ -13,9 +13,9 @@ comes from its upstream by HTTPS.
 |---|---|---|
 | `.` (this repo) | https://github.com/aurora-silicon/isim.git | `native` |
 | `external/darling` | https://github.com/aurora-silicon/isim-darling.git | `isim-native` |
-| `external/darling/src/external/<name>` | https://github.com/aurora-silicon/isim-darling-<name>.git | `isim` (`isim-native`: dyld, darlingserver, xnu) |
-| `external/metal2vulkan` | https://github.com/aurora-silicon/isim-metal2vulkan.git (x86sim/metal2vulkan `0202d33c` with isim's changes) | `isim-native`, `8c351767` |
-| none: the driver of the native AGX build (docs/NATIVE.md) | https://github.com/aurora-silicon/mesa.git | tag `isim-native-15-pre1`, `f092eee8` |
+| `external/darling/src/external/<name>` | https://github.com/aurora-silicon/isim-darling-<name>.git | `isim` (`isim-native`: dyld, darlingserver, xnu, libkqueue) |
+| `external/metal2vulkan` | https://github.com/aurora-silicon/isim-metal2vulkan.git (x86sim/metal2vulkan `0202d33c` with isim's changes) | `isim-native`, `31394e3a` |
+| none: the driver of the native AGX build (docs/NATIVE.md) | https://github.com/aurora-silicon/mesa.git | tag `isim-native-16-pre1`, `27817ca1` |
 
 The native path uses each fork's `isim-native` branch: the `isim` branch plus the arm64 / 16 KiB fixes.
 `external/darling` pins isim-darling `isim-native`, which pins the others. `tools/native/build.sh fetch` is a
@@ -23,10 +23,11 @@ plain submodule update.
 
 | Repo | `isim-native` commit | On top of `isim` |
 |---|---|---|
-| isim-darling | `e970c01d` | `9f29f870` sourcekitdInProc only with an x86_64 slice; 8a667c15 submodule bump; 82f127e5 isim component set and DARLING_SWIFT; fbc1bf5b cross-build fixes (clang_version_check, DARLING_BUILD_CC); 2f4543c3 darlingserver bump; 2c9b0aa3 darlingserver bump; d46720e7 launcher passes DSERVER_SPIN_MIN_BATCHES; 93dc978b shellspawn waits on SIGCHLD (no 20 Hz poll); 6db10aa3 darlingserver and xnu bump; 253afb21 darlingserver and xnu bump (S2C mmap below 2^47); 7afd9248 launcher finds launchd without /proc/PID/task/PID/children; e970c01d xnu bump (vm_map alignment), dyld bump (faster start of simulator processes) and darlingserver bump (call tests build) |
+| isim-darling | `430f6ad4` | `9f29f870` sourcekitdInProc only with an x86_64 slice; 8a667c15 submodule bump; 82f127e5 isim component set and DARLING_SWIFT; fbc1bf5b cross-build fixes (clang_version_check, DARLING_BUILD_CC); 2f4543c3 darlingserver bump; 2c9b0aa3 darlingserver bump; d46720e7 launcher passes DSERVER_SPIN_MIN_BATCHES; 93dc978b shellspawn waits on SIGCHLD (no 20 Hz poll); 6db10aa3 darlingserver and xnu bump; 253afb21 darlingserver and xnu bump (S2C mmap below 2^47); 7afd9248 launcher finds launchd without /proc/PID/task/PID/children; e970c01d xnu bump (vm_map alignment), dyld bump (faster start of simulator processes) and darlingserver bump (call tests build); 9b287c3f, a4595f7d mldr: the host library tables are shared from its file, no libstdc++ in every process (less private memory); 56423749 tests check the generated host library tables; d4d3c88b, 4a559b48, 2c6670ea, 22df73c0, 82d59f5d, 47d3a843, 2eb55100, 430f6ad4 xnu and libkqueue bumps |
 | isim-darling-dyld | `7391bcd1` | 5a19fd7a, 67b222b9, 7d37250c: dyld_sim TSD/CPU-number rewrites and site records; 63739f9a: dyld_sim remembers the install names of cache dylibs; 7391bcd1: our own libsystem dylibs don't count as overridden cache dylibs |
 | isim-darlingserver | `848e2d65` | aa89a64, ad949be, 0503cda, ca43a6fe, e2be641c, 9fd40a57, ee0429a, ca956b2, 1f12111, 848e2d6: arm64 copyinmsg, bank assert, arm64 VA range, 16K memfd/frozen copy, target-arch exception codes (cross builds), kernel async runners free their stacks (no 64 KiB leak per thread that dies in a suspended call), env-gated RPC statistics (`$X86SIM_SCRATCH/ds-rpcstats.on`), main loop spins only while calls keep coming (`DSERVER_SPIN_MIN_BATCHES`), anonymous mach_vm_map honors the alignment mask, call tests stub the statistics |
-| isim-darling-xnu | `68119b13` | 5f8563d9, 17610576, 2f095ad5, 380234be, 35917630, 761a701e, 68119b13: aarch64 emulation build, mincore, hw.pagesize, own executable path and csops status cached per process, S2C mmap below DARWIN_ARM64_MMAP_LIMIT, vm_map and mach_vm_map honor the alignment mask of anywhere maps (anonymous vm_map goes the mach_vm_map way), so Dart heap pages are aligned and below 2^47 |
+| isim-darling-xnu | `b2611cb9` | 5f8563d9, 17610576, 2f095ad5, 380234be, 35917630, 761a701e, 68119b13: aarch64 emulation build, mincore, hw.pagesize, own executable path and csops status cached per process, S2C mmap below DARWIN_ARM64_MMAP_LIMIT, vm_map and mach_vm_map honor the alignment mask of anywhere maps (anonymous vm_map goes the mach_vm_map way), so Dart heap pages are aligned and below 2^47; 68119b13..b2611cb9: up to 4,096 threads can wait in dispatch_sync, and more wait for a place instead of ending the app; more than 256 serial queues can be busy, workers start while others wait, a deferred delete keeps its event and ends its source, the table of event sources grows, a worker's messages are in its own memory, each user has a folder of their own for the aliases of long socket paths, inotify_init returns its descriptor on arm64, a program that ends of a signal says where on arm64, a canceled XPC connection on the main queue loses its cancel handler far less often when a message arrives at the same moment |
+| isim-darling-libkqueue | `2425122f` | fd1bdeef..2425122f: an event that was already taken goes together with its source, file watches (EVFILT_VNODE) work on arm64 and are not inherited by a started program, no word of a dead port after its deletion |
 `external/dynarmic` belongs to the x86_64 JIT and is not fetched on aarch64 hosts.
 
 The rest of this file describes the x86_64 (JIT) reference setup isim grew out of. Its `external/darling` row

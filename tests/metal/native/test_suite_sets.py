@@ -22,7 +22,7 @@ LINES = (LINE, "dispatchThreadsPerTile: ", "unsupported vertex writable pointer 
          "a draw with Viewport ", "a draw under vertex amplification ", "an explicit imageblock of ", "draw: ",
          "a stage-in region set on the CPU, ",
          "unsupported fragment writable pointer (", "unsupported fragment cube texture write ", "a draw replayed for each view ", "object function that stores to memory",
-         "the pass keeps its colours in memory, not in the tile", "a tile function without a threadgroup barrier or threadgroup memory ")
+         "the pass keeps its colours in memory, not in the tile", "isim_cmd_dispatch_tile (")
 
 
 def built(at):
@@ -67,10 +67,11 @@ class SetTests(unittest.TestCase):
                                    *(f"replay_refused_{name}" for name in ("vertex", "argument", "patch", "mesh", "object",
                                                                            "zones_vertex", "zones_mesh")),
                                    "image_writes_cube", "image_writes_cube_array",
-                                   *(f"tile_samples_{name}_{n}x" for name in ("resolve", "each", "masks", "plain", "colors", "store",
-                                                                              "index", "edges") for n in (2, 4)),
                                    "tile_samples_wait_resolve_refused_2x", "tile_samples_wait_resolve_refused_4x",
-                                   "tile_layers_samples_2x", "tile_layers_samples_4x"])
+                                   "tile_samples_part_refused_4x", "tile_samples_whole_refused_4x",
+                                   "tile_samples_partial_refused_2x", "tile_samples_partial_refused_4x",
+                                   "tile_samples_sides_refused_2x", "tile_samples_three_refused_2x",
+                                   "tile_area_near_refused_1x", "tile_area_size_refused_1x"])
 
     def test_the_sets_are_what_their_files_pin(self):
         for name, rows in (("default", self.default), ("extended", self.extended)):
@@ -84,12 +85,15 @@ class SetTests(unittest.TestCase):
     def test_the_cases_of_one_chip(self):
         # An M5 must refuse what the other chips draw (mesh.check_runs_once).
         # And only an M5 keeps more than 8 bytes a sample in tile memory when a multisampled pass goes on (tile.md); the
-        # A18 Pro does not with two samples either.
+        # A18 Pro does not with two samples either. Nor do the others offer eight samples.
         resolve = "tile_samples_wait_resolve_"
+        eight = {name for name, _ in build.pinned("extended") if name.endswith("_8x")}
+        self.assertEqual(len(eight), 17)
         for chip in ("g15s", "g16g", "g17p"):
-            self.assertEqual(build.others(chip), {"vertex_writes_object_refused", resolve + "4x",
-                                                  resolve + ("2x" if chip == "g17p" else "refused_2x")})
-        self.assertEqual(build.others("g17s"), {"vertex_writes_object", "replay_refused_object", resolve + "refused_2x",
+            two = {resolve + "2x", "tile_samples_wait_three_2x", "tile_samples_wait_three_open_2x"} if chip == "g17p" else {resolve + "refused_2x"}
+            self.assertEqual(build.others(chip) - eight, {"vertex_writes_object_refused", resolve + "4x", *two})
+            self.assertLess(eight, build.others(chip))
+        self.assertEqual(build.others("g17s"), {"vertex_writes_object", "replay_refused_object", "rt_pairs_query", resolve + "refused_2x",
                                                 resolve + "refused_4x"})
         self.assertEqual(build.others(), build.others("g17s") | build.others("g16g") | build.others("g17p"))
         self.assertEqual(len(self.default), 633)   # what M5 rows are compared by
@@ -140,7 +144,8 @@ class RefusedRunner(unittest.TestCase):
                 ("refused by name", kernel + line + "exit 1", 0),
                 ("a tile function drawn", "echo 'mtlvk: direct AGX t/t (tile)'\n" + line + "exit 1", 0),
                 ("a tile pipeline not imported", tile + "not imported: " + LINE + "why (a.b)'\nexit 1", 0),
-                ("a tile pipeline the compiler refused", tile + "the compiler refused it: " + LINE + "why (a.b)'\nexit 1", 1),
+                ("a tile pipeline the worker refused", tile + "the compiler refused it: " + LINE + "why (a.b)'\nexit 1", 0),
+                ("a tile pipeline that failed", tile + "the compiler refused it: Exhausted: crashed'\nexit 1", 1),
                 ("a render pipeline alone", "echo 'mtlvk: direct AGX v/f'\n" + line + "exit 1", 1),
                 ("another reason", kernel + f"echo '{LINE}why (axb)'\nexit 1", 1),
                 ("an answer", kernel + "echo 'mtlvk selftest: PASS'\nexit 0", 1),

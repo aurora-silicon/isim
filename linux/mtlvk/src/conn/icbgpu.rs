@@ -11,7 +11,8 @@
 //! address in the command: compute `[0x48]`, render `[0x15c]`).
 //!
 //! Execution reads the commands back. Before an encoder that executes such a buffer (and before a blit that resets
-//! or copies one) the command buffer so far is committed and waited for; the execution then decodes each command
+//! or copies one) the command buffer so far is committed and waited for (where it waits for an event nobody has
+//! signalled, without holding up this connection's other requests: hold.rs); the execution then decodes each command
 //! of the range from the buffer's memory (pipeline, buffer bindings, threadgroup memory lengths, barrier, the
 //! dispatch's CDM grid and the draw's VDM Index List) into the same `Cmd` a CPU encoding makes, and replays it
 //! through the encoder (icb.rs). Apple's kernels and the replayed pipelines all run natively.
@@ -804,7 +805,7 @@ impl State {
     /// an encoder that executes a GPU-encoded buffer, and a blit that resets or copies one.
     pub(super) fn icb_flush_points(&self, body: &[u8], count: u32) -> HashSet<u32> {
         let mut out = HashSet::new();
-        if !self.icbs.values().any(|b| b.gpu.is_some()) {
+        if !self.icbs.values().any(|b| b.gpu.is_some()) && self.sparse.none() {
             return out;
         }
         let mut r = Rd::new(body);
@@ -830,6 +831,9 @@ impl State {
                         out.insert(n);
                     }
                 }
+                C_SPARSE_TEXTURE | C_SPARSE_BUFFER => {
+                    out.insert(n);
+                }
                 _ => {}
             }
         }
@@ -838,9 +842,8 @@ impl State {
 
     /// Commits the command buffer so far, waits for it, and starts `cb` over: GPU-encoded commands are then in
     /// memory. Mirrors the commands reached go up before and come back after, as around a whole command buffer.
-    /// What fails here is the work before the command `cb_commit` is at, so an error names not that one, but the one that
-    /// used a resource where Metal allows none (`invalid_at`), or none.
-    pub(super) fn icb_flush(&mut self, q: &CommandQueue, cb: &mut CommandBuffer, invalid_at: Option<u32>) -> Res<()> {
+    /// Some: not waited for, as an event nobody has signalled is in its way (hold.rs). `points`: its signals and waits.
+    pub(super) fn icb_flush(&mut self, queue: u64, q: &CommandQueue, cb: &mut CommandBuffer, invalid_at: Option<u32>, points: &mut Vec<hold::Point>) -> Res<Option<hold::Part>> {
         let at = std::mem::replace(&mut self.at_command, failed::NO_COMMAND);
         let mirrors: Vec<Mirror> = if self.mirror_all() {
             self.mirrors.values().cloned().collect()
@@ -850,24 +853,52 @@ impl State {
         for m in &mirrors {
             m.to_gpu();
         }
-        let done = std::mem::replace(cb, q.command_buffer().map_err(err("command buffer"))?);
+        let work = std::mem::replace(cb, q.command_buffer().map_err(err("command buffer"))?);
+        let points = std::mem::take(points);
         let t = std::time::Instant::now();
-        done.commit().map_err(err("commit"))?;
-        done.wait_until_completed().map_err(err("wait"))?;
+        let events = self.flow.waits(queue, &points);
+        let token = self.flow.begin(queue, points);
+        let flow = self.flow.clone();
+        work.add_completed_handler(move |work: &CommandBuffer| {
+            if matches!(work.status(), CommandBufferStatus::Completed) {
+                for m in &mirrors {
+                    m.to_host();
+                }
+            }
+            flow.done(token);
+        })
+        .and_then(|()| work.commit())
+        .inspect_err(|_| self.flow.done(token))
+        .map_err(err("commit"))?;
+        if events {
+            // as `wait_until_completed` does: not behind what its queue still has on the GPU
+            q.send_now(&work);
+            if !self.flow.wait(token) {
+                return Ok(Some(hold::Part { work, token }));
+            }
+        }
+        work.wait_until_completed().map_err(err("wait"))?;
         self.icb_wait_ns.set(self.icb_wait_ns.get() + t.elapsed().as_nanos() as u64);
-        if !matches!(done.status(), CommandBufferStatus::Completed) {
-            let (code, command, why) = failed::on_gpu(done.error(), invalid_at);
-            (self.failed_code, self.at_command) = (code, command);
-            return Err(format!("the work before GPU-encoded indirect commands or a sparse mapping: {why}"));
-        }
-        for m in &mirrors {
-            m.to_host();
-        }
+        self.part_ended(&work, invalid_at)?;
         if self.log {
             eprintln!("mtlvk: committed and waited before reading GPU-encoded commands");
         }
         self.at_command = at;
-        Ok(())
+        Ok(None)
+    }
+
+    /// Whether the work before GPU-encoded commands or a sparse mapping, which has ended, was done, so that the rest may
+    /// follow. What fails here is the work before the command `record` is at, so an error names not that one, but the one
+    /// that used a resource where Metal allows none (`invalid_at`), or none.
+    pub(super) fn part_ended(&mut self, work: &CommandBuffer, invalid_at: Option<u32>) -> Res<()> {
+        use metal2vulkan_runtime::CommandBufferError::{NotRun, WaitTimeout};
+        if matches!(work.status(), CommandBufferStatus::Completed) {
+            return Ok(());
+        }
+        self.given_up |= matches!(work.error(), Some(WaitTimeout | NotRun));
+        let (code, command, why) = failed::on_gpu(work.error(), invalid_at);
+        (self.failed_code, self.at_command) = (code, command);
+        Err(format!("the work before GPU-encoded indirect commands or a sparse mapping: {why}"))
     }
 }
 

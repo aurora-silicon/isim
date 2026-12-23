@@ -52,14 +52,16 @@ compile. The log has a line for every refusal, with the request and the reason
 of a shared server's log counts every refusal in it; the stats count the ones
 answered from memory ("remembered"). A failure that
 persists through every retry (a timeout under load) says nothing about the
-pipeline and is not remembered. A refused request's reply is REFUSAL and the
-reason, on one line (as the log names it): the client prints it, and mtlvk
-carries it into the error of the pipeline it refuses. Every client takes any
-reply but AGX1 as a refusal, so one that predates the record refuses as before.
+pipeline and is not remembered, nor is a refusal by Apple's tools where Darling
+does not see the folder on disk (Compiler.attempt). A refused request's reply is
+REFUSAL and the reason, on one line (as the log names it): the client prints it,
+and mtlvk carries it into the error of the pipeline it refuses. Every client
+takes any reply but AGX1 as a refusal, so one that predates the record refuses
+as before.
 The client exits 1 only for a refusal. A server out of reach, a broken or
-timed-out connection, or a failure that persisted through every retry
-("Exhausted: ...") exits 75 (EX_TEMPFAIL, as worker.py), which says nothing
-about the pipeline: mtlvk keeps a refusal, and asks again after anything else.
+timed-out connection, or a refusal that is not remembered ("Exhausted: ...")
+exits 75 (EX_TEMPFAIL, as worker.py), which says nothing about the pipeline:
+mtlvk keeps a refusal, and asks again after anything else.
 
 The container. The launchd jobs a compile never uses (IDLE_JOBS: usernoted,
 mediaremoted, locationd, launchservicesd, settingsd, eventmonitor,
@@ -175,6 +177,7 @@ if __name__ == "__main__" and sys.argv[1:2] not in (["serve"], ["import"], ["com
 
 # The server. Everything below runs only for `serve`.
 import argparse
+import base64
 from collections import OrderedDict
 from contextlib import contextmanager
 import fcntl
@@ -192,6 +195,7 @@ import pickle
 import plistlib
 import queue
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -203,16 +207,49 @@ import tempfile
 import threading
 import time
 import traceback
+import zlib
 
 DVIEW = "/Volumes/SystemRoot"
+# What applegpu-nt compiles once before it parks, so that no fork has to set up what a process needs once: an empty
+# kernel. llvm-as made it from this text, and the toolchain's own metallib makes it a library (Darling.warm_library):
+#   target triple = "air64-apple-macosx27.3.0"
+#   define void @k() { ret void }
+#   !air.kernel = !{!0} !air.version = !{!2} !air.language_version = !{!3}  ; a line each
+#   !0 = !{ptr @k, !1, !1} !1 = !{} !2 = !{i32 2, i32 9, i32 0} !3 = !{!"Metal", i32 4, i32 0, i32 0}
+WARM_AIR = zlib.decompress(base64.b85decode(
+    "c-oCsVN4t689sC1Gr@d!q_p7V?&1qHvNW1qO;&7dPquGi?wUzX7HL$<6igjTH<liTfuURH%Xu8>yvVJr$Uid4s8!WT`{7JX@(<KujyaBNA&ROBWf"
+    "roFVM#?3mn2i9AZ_o#Hcgr)?WFtezE5}W_rA~bywA6>*w%!>)e5)YfMI`!%PTByd<zyDU~SOIcYg2Hk3amy(?9;Q>1^bT4%Rp$hCPLsraBI*gLwz"
+    "sgw*k_Ctv@vp0e8C(?yNXHyBK8{jUcj#?y7)cRHe-ZPC0rXb~y?dTTI9y*qH*J7a8Vyk-kVeP6^|j{D9<j3(}ST`+HG>9o81W~fheR%_H}J?}qne"
+    "m~>x3rR+kb%wnD4QsI7^fIyrm-|C;uA?vhJjL{m=V!0Qx$n%x>aC|R?5Y{V4na=Ghw7<6c(2^1&cP5LUGn=5HJ%W14PNUB!=WQOi$`C#ZCJ#xXVR"
+    "jNm`dZl!?GA5!UIZZSe`H_qhV!gk+5g*o+REA!GA-|IFG#Ezjx_VU!d;vv)KQ4MY!iE!+$R5Fy9De**k_|@df}-4@*`yX*9K*iN_jGd^cAw47Mbe"
+    "4Q>v@Znk3>1vqybBJ^^F9%|LOW(8YRjd>%)RG1h`jvBWy@+%5GilA<zmtD#-D|7S^-?0Cge6)zW@`5XdyNco1xJbNZAf|kZC=$~mJ`q+#vtlZ?pq"
+    ")6X@Z@El+^nIRA9Yj9%mzoVbIekJ9pbM#7G%e&V4ugG3$incJBqc|i2>rRVWMXkU?O@ViWpbK0b;^JOgw3Tu#*wxB4F39gp$fsQtG;2L-)(*@gmy"
+    "c@xlBYU7e$g`(r6U7dU!ZVhREM=W)TF7wpOXF{9cNf^8OeB-C%hrh8W$pW%+QYP|J^BK9jGQ63-GNE&Zf##4%E<p<<_jNJ93Y8-94$%+~6Kow>SQ"
+    "_8YS9(IkROA=cu)71*|rH&nHKWj@1y*Fe>(ck&cLI#w{FcD6kJ@Y6|Y6!4DW(xuOF2`(SnYVSUmN3WE0{Zj6l5IuRkrrG4$lj8(DmZ3gs>c3&2r5"
+    "-3As+)VZ6QKQ>B1(3b{5f=A3fwdvTGi;T4`IaFdLA7&*VtUu6g-rRJFwfdr@^}vi7_RH9CvF`B4J_S&agK{fg-?IkYoCepS}j%;XkNZkfry`O#$x"
+    "ZSn}F56k*{WmNT}Cw#{jI{|u0V%95dI~=pkG0PkS4Bq9A4Vi!ISP)zp+@6r_#r_3gABvrZJblWfsF*(aD|*0_l`^{LChw(S7gdLkeMCSl7n2|r4d"
+    "L-spi+u@>}3_8a{*ID_i~CU%rRvTyOE`bI$z^aMdO!*AX~h^$v<l+#(c`fl=AZk{ChK@bH-F>Lba_5y&$I|AZGM&&w2waq`H!2&PlC9XI|&g12g%"
+    "ctbgDqA8Db`R$0GoCM&B@?E7wcVwjjRD5i5qGO7b~_<>+60*1IfE<2036TnQU#=hnpNEZ|}N53txyE@=8cT*1vggC%O_u-e?73lEkkBBJ?P?nwd*"
+    "wVOTLACAGxfayk1mrecGBbB{ETESI0JF^+`+=F={U8{*xu`YELtd8TeWtV;LH}bGVmkTtvZpr#iOHI7Q$jCvAE>vg#$G`Mi78gvw&&=a#I9ACQl("
+    "9U4$||mAhQBATI-mI9>-CY-<*>tEXsr^YZ`DXp(hRFK4KDd{wg!OpX%@Bqo2vJiyeZ`3%#qtw=+5?=qD-krhyv&&cJ~Z=qg8-b&O^?Q{ac4@O+Q;"
+    "nT1)SsWBML-!@BNmVJGF&q&@>{Ojes!S0=j4Z5}OG~fUJrSZUs=IsWIzv8a%Fht>D>@d{7i1VtMzGYP1t=*J#w$*w#nL59;R=x0fp;{`e_cdO-pv"
+    "`s))$O&7QeR{I18us#R9g9RX{GS-zt<0A*zdsKeh7Osy(2<9+la}2cMKW|w|9mAhf!otBj|#yf&H<JHvQ<J-~UuYyS1kKeiE9lDW-)AYZNyqntf#"
+    "i7qHxAD}e)KnY>1*?i9I&fme_fP;9N~p_>HlRYbIvPMMVuxIqg3wFAyEa3S2)HM|m_??hODv=m_14oD1my3sbUMxk9ddITf<?k1bs!*M0FuMKD-F"
+    "{OmeO2aLCOgIX*vo6@X(m9FIj5^y4?v#U30u9hP9aE6#1NA;f*WBbTg&w=fyXi>3GRiCC{WU-)BfAo^^TvTgLO03Iw0h;L29BmHu)BlA=9;&;V|P"
+    "6Ch6L<?N*$arM9~S#ys=+SN_K+5##QYs4_L5+Gu%+8eTI#KR&ec1Le%jn_7wluvGpT3^PAy$7*7mo^PgC|Pri7vJMc#6rBg2iL~-QO3qK9K_U2gF"
+    "+H<n|B!BtM;K<35k^epq{{d=)8W;"))
+WARM_INPUTS = ("pipeline.mtlp-json", "pipeline.metallib")
+WARM_AGAIN = 300  # seconds without it after it has failed
+WARM_SCRIPT = b'{"pipelines":{"compute_pipelines":[{"compute_function":"k"}]}}'
 # The Apple tools every request runs: parked when the toolchain can park them. OPTIONAL ones run only when the
 # toolchain has them, each run a new process.
 PARKED = ("metallib", "applegpu-nt")
 OPTIONAL = ("metal",)
+FORK_FAILED = 254  # a parked tool's answer when its fork did not get as far as the tool's code (FAILED, oncc-zygote.c)
 # One persistent shell per job slot. Each line is one command; the shell answers
 # with its exit status. Darling starts a process in a running container in about
-# 10 ms, a new `darling shell` in about 90 ms.
-LOOP = r'while IFS= read -r line; do ( eval "$line" ) </dev/null >/dev/null 2>&1; echo "rc $?"; done'
+# 10 ms, a new `darling shell` in about 90 ms. It first says its own process, which leads the group of all it runs.
+LOOP = r'echo "pid $$"; while IFS= read -r line; do ( eval "$line" ) </dev/null >/dev/null 2>&1; echo "rc $?"; done'
 # Launchd jobs of the container that a compile never uses. Darling's launchd starts them at every boot (RunAtLoad or
 # KeepAlive) and they stay up: about a quarter of an idle server's memory and almost all of its wakeups (usernoted and
 # mediaremoted each pump a D-Bus connection that is not there, every 50 ms). Nothing the Apple tools or the shells load
@@ -258,7 +295,8 @@ FULL = "No space left on device"
 
 
 class Exhausted(ValueError):
-    """A temporary failure that persisted through every retry: refused, and never remembered."""
+    """A temporary failure that persisted through every retry, or a refusal that a lack of room may explain
+    (Compiler.attempt): refused, and never remembered."""
 
 
 class Remembered(ValueError):
@@ -272,36 +310,49 @@ REFUSALS_KEPT = 4096
 class Shell:
     """A persistent shell in the Darling container: one command per line, answered with "rc N"."""
 
+    leads = None  # its number in the container, once it has said it
+    hung = False  # a command of it went on past its time
+
     def __init__(self, darling, env, script=LOOP, errors=subprocess.DEVNULL):
         self.proc = subprocess.Popen([*darling, "shell", "/bin/bash", "--noprofile", "--norc", "-c", script],
                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
                                      env=env, start_new_session=True)
+        self.heard = b""  # read from its stdout, not yet used
 
     def answer(self, timeout, line=None):
-        """Send LINE (if any) and wait for the next "rc N"."""
+        """Send LINE (if any) and wait for the next "rc N", at most TIMEOUT seconds. A tool that hangs has the pipe
+        open, and killing our end of the shell does not end it in the container: so this waits for the answer alone,
+        never for the end of the output. close() closes the shell's stdin, at which a parked tool ends (oncc-zygote.c);
+        what a LOOP runs is ended by Darling.back. A shell whose answer could not be read is closed: the next command
+        would take that answer for its own."""
         if line is not None and "\n" in line:
             raise ValueError("invalid command")
-        expired = threading.Event()
-
-        def expire():
-            expired.set()
-            self.kill()
-
-        timer = threading.Timer(timeout, expire)
-        timer.start()
+        end, ready, why = time.monotonic() + timeout, select.poll(), "compiler shell exited"
         try:
+            ready.register(self.proc.stdout, select.POLLIN)
             if line is not None:
                 self.proc.stdin.write(line.encode() + b"\n")
                 self.proc.stdin.flush()
-            answer = self.proc.stdout.readline()
+            while b"\n" not in self.heard or self.heard.startswith(b"pid "):
+                if b"\n" in self.heard:
+                    said, _, self.heard = self.heard.partition(b"\n")
+                    self.leads = int(said[4:])
+                    continue
+                if not ready.poll(max(0, end - time.monotonic()) * 1000):
+                    why, self.hung = f"Apple compiler timed out after {timeout} s", True
+                    break
+                more = os.read(self.proc.stdout.fileno(), 4096)
+                if not more:
+                    break
+                self.heard += more
         except (BrokenPipeError, ValueError):
-            answer = b""
-        finally:
-            timer.cancel()
-        if not answer.startswith(b"rc "):
+            pass
+        except OSError as exc:
+            why = f"compiler shell lost: {exc}"
+        answer, ended, self.heard = self.heard.partition(b"\n")
+        if not ended or not answer.startswith(b"rc "):
             self.close()
-            raise Temporary(f"Apple compiler timed out after {timeout} s" if expired.is_set()
-                            else "compiler shell exited")
+            raise Temporary(why)
         return int(answer[3:])
 
     def run(self, command, timeout):
@@ -330,6 +381,8 @@ class Shell:
 class Zygote(Shell):
     """One Apple tool parked by liboncczygote.dylib after start-up. Each line names a request directory; the tool
     forks, and the child carries on there as if it had been started in it."""
+
+    unwarmed = None  # the inputs it parks at, if it should have compiled something before that and has not
 
     def __init__(self, darling, env, command, timeout):
         super().__init__(darling, env, command)
@@ -471,6 +524,10 @@ class Darling:
         self.keeping = threading.Lock()
         self.kept = OrderedDict()  # outputs by `repeat` key, the last used last
         self.unparked = set()  # argument lists whose tool would not park: new processes
+        self.warming = threading.Lock()
+        self.warmed = None  # the library that warm_library made
+        self.cold = []  # when a compile before a tool parks has failed (failed_warm)
+        self.replacing = threading.Lock()  # held while a tool is parked in another one's place (park_again)
         # The container's prefix when it is this worker's own (DPREFIX): IDLE_JOBS are disabled there (lean()).
         self.dprefix = Path(dprefix) if dprefix else None
 
@@ -579,6 +636,24 @@ class Darling:
                 shell = self.start()
             yield shell
         finally:
+            self.back(shell)
+
+    def back(self, shell):
+        """SHELL's slot is free again. A tool that hung in it is ended in the container, or one that needed longer than
+        anyone waits for it: it would stay there for as long as the container, and every retry would add one."""
+        try:
+            if shell and shell.hung and shell.leads:
+                left, other = "no shell", None
+                try:
+                    other = Shell(self.darling, self.env)
+                    left = other.run(f"kill -9 -- -{shell.leads}", 10)
+                except TEMPORARY as exc:
+                    left = exc
+                finally:
+                    if other:
+                        other.close()
+                log(f"a tool that took too long {f'may still run in the container ({left})' if left else 'was ended'}")
+        finally:
             self.idle.put(shell if shell and shell.alive() else None)
 
     def warm(self):
@@ -590,7 +665,7 @@ class Darling:
                 shells[i].run(f"{self.prefix} exec {shlex.quote(self.bin['applegpu-nt'])} --version", self.timeout)
         finally:
             for s in shells:
-                self.idle.put(s if s and s.alive() else None)
+                self.back(s)
 
     def pool(self, key):
         with self.starting:
@@ -618,11 +693,96 @@ class Darling:
         self.zdir.mkdir(mode=0o700, exist_ok=True)
         (self.zdir / "tmp").mkdir(mode=0o700, exist_ok=True)
         where = shlex.quote(dview(self.zdir))
-        command = (f"cd {where} && TMPDIR={shlex.quote(dview(self.zdir / 'tmp'))} {self.prefix}:"
-                   f"{shlex.quote(dview(self.zygote))} ONCC_ZYGOTE_PARK={shlex.quote(':'.join(inputs))} "
-                   f"ONCC_ZYGOTE_ERR=.{name}.err exec {shlex.quote(self.bin[name])} "
-                   + " ".join(shlex.quote(a) for a in args))
-        return Zygote(self.darling, self.env, command, self.timeout)
+
+        def start(ahead=""):
+            command = (f"cd {where} && TMPDIR={shlex.quote(dview(self.zdir / 'tmp'))} {self.prefix}:"
+                       f"{shlex.quote(dview(self.zygote))} ONCC_ZYGOTE_PARK={shlex.quote(':'.join(inputs))} {ahead}"
+                       f"ONCC_ZYGOTE_ERR=.{name}.err exec {shlex.quote(self.bin[name])} "
+                       + " ".join(shlex.quote(a) for a in args))
+            return Zygote(self.darling, self.env, command, self.timeout)
+
+        def without():
+            zygote = start()
+            zygote.unwarmed = inputs
+            return zygote
+
+        if name != "applegpu-nt" or set(inputs) != set(WARM_INPUTS):
+            return start()
+        begun = time.monotonic()
+        library = self.warm_library()
+        if not library:
+            return without()
+        zygote = None
+        with tempfile.TemporaryDirectory(prefix="warm.", dir=self.zdir, ignore_cleanup_errors=True) as ahead:
+            for path, data in zip(WARM_INPUTS, (WARM_SCRIPT, library)):
+                (Path(ahead) / path).write_bytes(data)
+            try:
+                zygote = start(f"ONCC_ZYGOTE_WARM={shlex.quote(dview(ahead))} ")
+                output = Path(ahead) / args[args.index("-o") + 1]
+                if output.is_file() and output.stat().st_size:
+                    return zygote
+                why = "it wrote nothing"
+            except Temporary as exc:
+                why = str(exc)
+        if zygote:
+            zygote.close()
+        log(f"{name}: a compile before it parks failed ({why}), parked without")
+        with self.warming:
+            self.failed_warm(begun)
+        return without()
+
+    def failed_warm(self, begun):
+        """A compile before a tool parks has failed, one that began at BEGUN. Load may have been the cause, so there is
+        another try after WARM_AGAIN; the second failure is for good. Several that ran at once are one."""
+        if not self.cold or begun > self.cold[-1]:
+            self.cold.append(time.monotonic())
+
+    def warms(self):
+        """Whether a tool may compile something before it parks (failed_warm)."""
+        return not self.cold or len(self.cold) == 1 and time.monotonic() - self.cold[0] >= WARM_AGAIN
+
+    def park_again(self, pool, parked, name, args):
+        """PARKED, back from a request, parked without a compile before it, and one may be tried again: put a tool that
+        parks with it in its slot of POOL. The request does not wait for that. PARKED stays if none parks. One tool at a
+        time (the caller has taken `replacing`), as parking may take long under load: the others serve the requests."""
+        def replace():
+            zygote = parked
+            try:
+                zygote = self.park(name, args, None, parked.unwarmed)
+            except Exception as exc:  # the one that is there works
+                parked.unwarmed = None
+                log(f"{name}: not parked again ({exc})")
+            else:
+                log(f"{name}: parked again, {'without' if zygote.unwarmed else 'after'} a compile")
+            finally:
+                self.replacing.release()
+                pool.put(zygote)
+            if zygote is not parked:
+                parked.close()
+
+        try:
+            threading.Thread(target=replace, name="park-again", daemon=True).start()
+        except RuntimeError:  # no thread to be had now
+            self.replacing.release()
+            pool.put(parked)
+
+    def warm_library(self):
+        """WARM_AIR as a library, made once, or None: this toolchain's metallib does not take it, or applegpu-nt failed
+        with it (failed_warm)."""
+        with self.warming:
+            if not self.warms():
+                return None
+            if self.warmed is None:
+                begun = time.monotonic()
+                try:
+                    with tempfile.TemporaryDirectory(prefix="warm.", dir=self.zdir, ignore_cleanup_errors=True) as d:
+                        (Path(d) / "compute.air").write_bytes(WARM_AIR)
+                        self.run_tool(d, "metallib", "compute.air", "-o", "pipeline.metallib")
+                        self.warmed = (Path(d) / "pipeline.metallib").read_bytes()
+                except (*TEMPORARY, ValueError) as exc:
+                    log(f"no library to compile before applegpu-nt parks ({exc})")
+                    self.failed_warm(begun)
+            return self.warmed
 
     def forked(self, name, args, directory):
         """NAME run by its parked process for ARGS in DIRECTORY: its exit status, or None for a new process."""
@@ -640,9 +800,15 @@ class Darling:
                     self.unparked.add(key)
                     log(f"{name} {' '.join(args)}: not parked ({exc}), new processes instead")
                     return None
+            FORKS.ran = True
             return self.backend.run(name, zygote, dview(directory), self.timeout)
         finally:
-            pool.put(zygote if zygote and zygote.alive() else None)
+            if not zygote or not zygote.alive():
+                pool.put(None)
+            elif zygote.unwarmed and self.warms() and self.replacing.acquire(blocking=False):
+                self.park_again(pool, zygote, name, args)
+            else:
+                pool.put(zygote)
 
     def prepark(self, tools):
         """Park TOOLS before any request asks for them: (name, args, inputs, slots) each, `slots` of the tool's
@@ -706,9 +872,13 @@ class Darling:
                     pool.put(None)
 
     def sees(self, directory):
-        """Whether Darling has DIRECTORY too: a container's mounts are those of when its holder started."""
+        """Whether Darling has DIRECTORY too: a container's mounts are those of when its holder started. Temporary if
+        the shell could not look, as one that cannot fork."""
         with tempfile.NamedTemporaryFile(dir=directory) as probe, self.shell() as shell:
-            return not shell.run(f"[ -f {shlex.quote(dview(Path(probe.name)))} ]", self.timeout)
+            rc = shell.run(f"[ -f {shlex.quote(dview(Path(probe.name)))} ]", self.timeout)
+        if rc not in (0, 1):
+            raise Temporary(f"the shell could not look ({rc})")
+        return rc == 0
 
     def move(self, work):
         """Park the tools in WORK from now on. They keep files of their own there while they compile."""
@@ -735,19 +905,22 @@ class Darling:
     def tool(self, directory, *args):
         """batch.tool: run a named Apple tool in DIRECTORY, ValueError on failure. A generator process asks the
         server for it (Generators), so every compile shares these shells and parked tools. A run it has made before
-        (`repeat`) is answered from memory: every tile pipeline compiles the same internal vertex function."""
+        (`repeat`) is answered from memory: every tile pipeline compiles the same internal vertex function. Where only
+        new processes may run it does run again, as what is in memory may be a fork's, and is replaced."""
         key, output = repeat(directory, args, self.toolchain)
         with self.keeping:
-            kept = self.kept.get(key)
+            kept = None if getattr(FORKS, "off", False) else self.kept.get(key)
             if kept is not None:
                 self.kept.move_to_end(key)
         if kept is not None:
+            FORKS.ran = True  # a fork may have written it
             output.write_bytes(kept)
             return
         self.run_tool(directory, *args)
         if key and output.is_file() and output.stat().st_size <= KEEP_BYTES:
             with self.keeping:
                 self.kept[key] = output.read_bytes()
+                self.kept.move_to_end(key)
                 while len(self.kept) > KEEP:
                     self.kept.popitem(last=False)
 
@@ -766,7 +939,11 @@ class Darling:
                    f" 2>{shlex.quote(dview(err))}")
         start = time.monotonic()
         try:
-            rc = self.forked(name, rest, directory) if self.zygote and name in PARKED else None
+            forks = self.zygote and name in PARKED and not getattr(FORKS, "off", False)
+            rc = self.forked(name, rest, directory) if forks else None
+            if rc is not None and 128 <= rc < FORK_FAILED:  # a signal: the fork may be to blame, not the pipeline
+                log(f"{name} crashed in a fork ({rc}), once more in a new process")
+                rc = None
             if rc is None:
                 with self.shell() as shell:
                     rc = self.backend.run(name, shell, command, self.timeout)
@@ -780,6 +957,7 @@ class Darling:
                 raise Temporary(f"{name} failed ({rc}) and did not say why")
             if NAMELESS in text or FULL in text:
                 raise Temporary(f"{name}: {text}")
+            FORKS.refused = True
             raise ValueError(text)
         err.unlink(missing_ok=True)
 
@@ -806,14 +984,27 @@ class Times(threading.local):
 TIMES = Times()
 # `ahead` is set in a thread that compiles ahead of need (a prefetch), `job` to the compile it does (Job).
 PRIORITY = threading.local()
+# In a compile's thread: `ran` where a tool of it has run in a fork of a parked one, or its output came from memory
+# (Darling.tool); `off` while neither may be. `refused` where one of Apple's tools has refused its input.
+FORKS = threading.local()
+
+
+@contextmanager
+def new_processes():
+    """The tools that this thread runs are new processes, not forks of parked ones."""
+    FORKS.off = True
+    try:
+        yield
+    finally:
+        FORKS.off = False
 
 
 class Job:
-    """A compile on its way: its end, its reply (None: refused), and whether a live request has joined it, which a
-    compile ahead of need starts without."""
+    """A compile on its way: its end, its reply (None: refused, and why), and whether a live request has joined it,
+    which a compile ahead of need starts without."""
 
     def __init__(self):
-        self.done, self.data, self.wanted = threading.Event(), None, False
+        self.done, self.data, self.why, self.wanted = threading.Event(), None, None, False
 
 
 class Generator:
@@ -1156,8 +1347,9 @@ def version_later(tools, mesa, toolchain, chip, contents=None):
     for name in ("asset.json", "bin/air-nt", "bin/air-lld", "lib/libapplegpu-nt.dylib", "lib/libMTLPasses.dylib",
                  "libmetalshim.dylib"):
         large.append((name, toolchain / name))
-    # The front end that rewrites mesh functions (meshcull.py, meshlayer.py), when the toolchain has one.
-    for name in ("bin/metal", "lib/metalfe/libmetal.dylib"):
+    # What parks the tools and leaves out a step of theirs, and the front end that rewrites mesh functions (meshcull.py,
+    # meshlayer.py), when the toolchain has them.
+    for name in ("liboncczygote.dylib", "bin/metal", "lib/metalfe/libmetal.dylib"):
         if (toolchain / name).is_file():
             large.append((name, toolchain / name))
     for path in sorted((toolchain / "lib/applegpu-nt").glob("*.metallib")):
@@ -1407,6 +1599,8 @@ class Cache:
 class Compiler:
     memory = None  # the compiles' folder in memory, while they use one (use_memory)
     made = None  # the one this server made, to remove at its end
+    unseen = False  # Darling does not see the folder on disk (check_work)
+    stayed = False  # the log says that the compiles stay in memory for that reason (leave_memory)
 
     def __init__(self, args):
         import batch
@@ -1607,6 +1801,19 @@ class Compiler:
         self.darling.rest()
         self.generators.stop()
 
+    def check_work(self):
+        """Find out whether Darling sees the folder on disk, and say so in the log if not, as with a socket in /dev/shm,
+        of which Darling has its own. Pipelines then compile in memory alone (attempt)."""
+        self.unseen = False
+        try:
+            self.unseen = not self.darling.sees(self.work)
+        except (OSError, Temporary) as exc:
+            log(f"cannot tell whether Darling sees {self.work}: {exc}")
+        if self.unseen:
+            effect = ("every compile stays in memory, and a pipeline that Apple's tools refuse there is compiled again "
+                      "whenever it is asked for" if self.memory else "no pipeline can be compiled")
+            log(f"Darling does not see {self.work}: {effect}. Put the socket in another folder, or name one with --work")
+
     def use_memory(self, top):
         """Keep the compiles' files in a folder in TOP (memory_folder), if it has room and Darling sees it: a compile
         makes and removes some twenty small files, which cost more than our own code does when they are on a disk."""
@@ -1639,29 +1846,54 @@ class Compiler:
         return self.memory or self.work
 
     def leave_memory(self):
-        """The compiles' folder in memory is gone or nearly full: the next ones use the one on disk."""
+        """The compiles' folder in memory is gone or nearly full: the next ones use the one on disk, unless Darling does
+        not see that. Every compile would fail there, and in memory only those for which there is no room."""
         with self.moving:
-            if self.memory:
-                log(f"{self.memory} is gone, or was full or nearly full: the compiles' files go to {self.work}")
+            why = f"{self.memory} is gone, or was full or nearly full"
+            if self.memory and self.unseen:
+                if not self.stayed:
+                    log(f"{why}, but Darling does not see {self.work}: the compiles' files stay in memory")
+                self.stayed = True
+            elif self.memory:
+                log(f"{why}: the compiles' files go to {self.work}")
                 self.memory = None
                 self.darling.move(self.work)
 
     def attempt(self, request, digest, again=False):
-        """One compile of the request. Only the folder on disk refuses a pipeline: in the one in memory, a tool fails for
-        want of room as it does for a bad pipeline, and its files, which took the room, may be deleted by the time
-        anyone looks. What the disk then compiles was the folder's fault, and the server leaves it.
-        Apple's back end and linker crash where they find no room, which is a temporary failure: AGAIN, the compile
-        after one, is on disk. The server stays in memory then, as a tool can crash for other reasons."""
-        folder = self.work if again else self.folder(len(request))
+        """One compile of the request. Only new processes with their files on disk refuse a pipeline, as two other things
+        make a tool fail the way a bad pipeline does. The folder in memory may have no room: the files that took it may
+        be deleted by the time anyone looks. And a fork has whatever state its parked tool is in, which an output of one
+        that Darling.tool has kept may have too. What is then compiled after all was not the pipeline's fault, and the
+        server leaves memory.
+        Apple's back end and linker crash where they find no room, and a fork may hang: temporary failures, and AGAIN,
+        the compile after one, is by new processes on disk too. The server stays in memory then, as a tool can crash for
+        other reasons.
+        Where Darling does not see the folder on disk, the new processes have their files in memory as well, in a
+        folder of this compile's own. What they compile is right. What they refuse may still have had no room: that is
+        not the last word on the pipeline (Exhausted), which is compiled again when it is asked for again. A refusal by
+        the generator alone is: want of room is an OSError there, never a refusal (batch.MACHINE)."""
+        if not again:
+            folder, FORKS.ran = self.folder(len(request)), False
+            try:
+                return self.compile_in(folder, request, digest)
+            except ValueError as exc:
+                if folder == self.work and not FORKS.ran:
+                    raise
+                said = " ".join(str(exc).split())
+        last, FORKS.refused = self.unseen and self.memory or self.work, False
         try:
-            return self.compile_in(folder, request, digest)
+            with new_processes():
+                data = self.compile_in(last, request, digest)
         except ValueError as exc:
-            if folder == self.work:
+            if last == self.work or not FORKS.refused:
                 raise
-            said = " ".join(str(exc).split())
-        data = self.compile_in(self.work, request, digest)
-        log(f"{digest.hex()[:16]} compiled on disk, but was refused in memory: {said}")
-        self.leave_memory()
+            why = f"{type(exc).__name__}: {exc}"
+            raise Exhausted(f"refused in memory alone, where there may have been no room: {why}") from exc
+        if not again:
+            log(f"{digest.hex()[:16]} compiled by new processes {'on disk' if last == self.work else 'in memory'}, "
+                f"but was refused before: {said}")
+            if folder != self.work:
+                self.leave_memory()
         return data
 
     def compile_in(self, folder, request, digest):
@@ -1731,6 +1963,7 @@ class Compiler:
                             log(f"{digest.hex()[:16]} not cached: {type(exc).__name__}: {exc}")
                     job.data = data
                 except Exception as exc:
+                    job.why = str(exc)
                     self.remember(key, exc)
                     raise
                 finally:
@@ -1746,7 +1979,8 @@ class Compiler:
                 data, state = job.data, "joined"
                 if data is None:
                     self.recall(key)  # the compile it joined was refused: its reason
-                    raise ValueError("concurrent compile of the same request failed")
+                    # not for good, then, and no more so for this request
+                    raise Exhausted(job.why or "the compile of the same request ended without an answer")
         with self.lock:
             self.stats[state] += 1
         if state in ("compiled", "joined") and getattr(self, "history", None) is not None:
@@ -1942,6 +2176,7 @@ def serve(args):
     compiler.darling.warm()
     if args.memory:
         compiler.use_memory(args.memory)
+    compiler.check_work()
     compiler.darling.prepark(common_tools(args.chip, args.jobs))
     with Server(str(args.socket), Handler) as server:
         server.compiler, server.timeout_s = compiler, args.timeout + 30
@@ -1949,14 +2184,17 @@ def serve(args):
         compiler.touch = server.touch
         if args.pidfile:
             args.pidfile.write_text(f"{os.getpid()}\n")
+        # where the cache and the toolchain are, for tools/native (isim, native-env.sh)
+        names = {args.socket.with_name(args.socket.name + ".cache"): compiler.cache and compiler.cache.root,
+                 args.socket.with_name(args.socket.name + ".toolchain"): args.toolchain}
+        for name, folder in names.items():
+            name.unlink(missing_ok=True)
+            if folder:
+                name.symlink_to(folder.resolve())
         live = payload_live()
         log(f"ready on {args.socket} for {args.chip} after {time.monotonic() - started:.2f} s "
             f"({f'payload {live}, ' if live else ''}{args.jobs} shells, tools {'parked' if compiler.darling.zygote else 'new processes'}, "
             f"cache {compiler.cache.root if compiler.cache else 'off'})")
-        name = args.socket.with_name(args.socket.name + ".cache")  # where the cache is, for tools/native/isim
-        name.unlink(missing_ok=True)
-        if compiler.cache:
-            name.symlink_to(compiler.cache.root.resolve())
 
         def finish(*_):
             raise SystemExit(0)
@@ -1990,8 +2228,8 @@ def serve(args):
         try:
             server.serve_forever(poll_interval=None)
         finally:
-            args.socket.unlink(missing_ok=True)
-            name.unlink(missing_ok=True)
+            for name in (args.socket, *names):
+                name.unlink(missing_ok=True)
             if compiler.pool:
                 compiler.pool.shutdown(wait=False, cancel_futures=True)
             compiler.darling.close()

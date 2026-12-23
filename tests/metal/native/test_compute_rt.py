@@ -449,6 +449,12 @@ class IntersectionFunctionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "intersection function table profile"):
             compute.inspect(*kernel(), "k", ift=True)
 
+    def test_leaf_programs_are_numbered_after_their_kernel(self):
+        for first in ({}, {1: 0}, {1: 1}, {1: 7}):  # a kernel made first of all has no field 1
+            with patch.object(intersection.ftab, "metadata", return_value=flatbuffer({0: {2: b"compute"} | first})):
+                self.assertEqual([intersection.numbered(b"kernel", i) for i in (1, 2, 6)],
+                                 [first.get(1, 0) + i for i in (1, 2, 6)])
+
     def test_leaf_launch_resources_and_commit(self):
         md = {0: 32, 1: 5, 2: [{0: 3, 2: 4}, {0: 6, 2: 1, 3: 4}], 3: 16,
               4: [{0: 0, 1: 0x90000a}, {0: 5, 1: 7, 2: 2}], 13: b"data"}

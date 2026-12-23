@@ -45,11 +45,12 @@ def body(src, name):
 #   version HEX    xt_tile_rpd_version                  texel F       xt_texel: "1 SIZE ALIGN" or "0"
 #   sample F0..F7  xt_imageblock_sample_length          consts        the types and struct sizes
 #   struct SIZE ALIGN F0..F7  xt_tile_sample_length     bytes F       xt_tile_bytes
-#   tile SAMPLES LENGTH W H F0..F7  xt_tile_size: "WxH"
+#   tile SAMPLES MEMORY LENGTH W H F0..F7  xt_tile_size: "WxH"    memory OFFERS  shim_tile_memory
 DRIVER = r"""
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "simshim_features.h"
 #include "simshim_tilestream.h"
 static uint8_t buf[1 << 16];
 static uint64_t unhex(const char* s)
@@ -109,12 +110,15 @@ int main(void)
 		} else if (!strcmp(w, "bytes")) {
 			printf("%u\n", xt_tile_bytes((uint32_t)strtoul(strtok(NULL, " "), NULL, 0)));
 		} else if (!strcmp(w, "tile")) {
-			uint32_t f[XT_TILE_RPD_COLORS], samples = (uint32_t)strtoul(strtok(NULL, " "), NULL, 0);
+			uint32_t f[XT_TILE_RPD_COLORS], samples = (uint32_t)strtoul(strtok(NULL, " "), NULL, 0),
+				memory = (uint32_t)strtoul(strtok(NULL, " "), NULL, 0);
 			uint64_t length = strtoull(strtok(NULL, " "), NULL, 0), tw = strtoull(strtok(NULL, " "), NULL, 0),
 				th = strtoull(strtok(NULL, " "), NULL, 0);
 			for (int i = 0; i < XT_TILE_RPD_COLORS; i++) f[i] = (uint32_t)strtoul(strtok(NULL, " "), NULL, 0);
-			xt_tile_size(f, samples, length, &tw, &th);
+			xt_tile_size(f, samples, memory, length, &tw, &th);
 			printf("%llux%llu\n", (unsigned long long)tw, (unsigned long long)th);
+		} else if (!strcmp(w, "memory")) {
+			printf("%u\n", shim_tile_memory((unsigned)strtoul(strtok(NULL, " "), NULL, 0)));
 		} else if (!strcmp(w, "consts")) {
 			printf("%#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x\n", XT_FIRST, XT_BUFFER, XT_BUFFER_OFFSET, XT_BYTES,
 				XT_TEXTURE, XT_SAMPLER, XT_TGMEM, XT_DISPATCH, XT_REFUSE, XT_PASS, XT_PASS_COUNTS, XT_LAST,
@@ -377,12 +381,18 @@ class TileStream(unittest.TestCase):
             if kind == "format":
                 self.assertEqual(self.ask(f"bytes {row[0]}"), [row[1]], line)
                 continue
-            colors, samples, length, size, want = row
+            colors, samples, memory, length, size, want = row
             f = [int(v) for v in colors.split(",") if v != "-"]
             f = " ".join(map(str, f + [0] * (8 - len(f))))
-            self.assertEqual(self.ask(f"tile {samples} {length} {size.replace('x', ' ')} {f}"), [want], line)
+            self.assertEqual(self.ask(f"tile {samples} {int(memory) << 10} {length} {size.replace('x', ' ')} {f}"), [want], line)
         self.assertGreater(seen["format"], 40)
-        self.assertGreater(seen["pass"], 30)
+        self.assertGreater(seen["pass"], 60)
+        # The memory comes from what mtlvk says the GPU offers (linux/mtlvk/src/offers.rs `tile_step` has the same steps)
+        header = read("host", "simshim", "compat", "simshim_features.h")
+        offers = {n: int(v) for n, v in re.findall(r"#define SHIM_OFFERS_(\w+) (\d+)u", header)}
+        small, large = offers["TILE_48K"], offers["TILE_48K"] | offers["TILE_64K"]
+        self.assertEqual(self.ask("memory 0", f"memory {small - 1}", f"memory {small}", f"memory {large}"),
+                         ["32768", "32768", "49152", "65536"])
         self.assertEqual(self.ask("bytes 0", "bytes 252"), ["0", "8"], "no attachment; a format not known")
         # A tile function's explicit imageblock starts where tile memory's colours end, by the same bytes
         for name, (value, _) in isr2_targets.METAL.items():
@@ -482,14 +492,31 @@ class TileInstall(unittest.TestCase):
         self.assertIn("xt_install_tile_size();", body(src, "tile_added"))
         encoder = body(src, "cb_render_encoder")
         self.assertIn("cb_render_was)(self, _cmd, d)", encoder)
-        self.assertIn("shim_tile_size(d, ", encoder)
+        self.assertIn("shim_tile_size([(id<MTLCommandBuffer>)self device], d, &w, &h);", encoder)
+        self.assertIn("*(NSUInteger*)((char*)enc + off_tile_width) = w;", encoder)
+        self.assertIn("*(NSUInteger*)((char*)enc + off_tile_height) = h;", encoder)
         size = body(src, "shim_tile_size")
         for want in ("colorAttachments", "depthAttachment", "stencilAttachment", "defaultRasterSampleCount",
-                     "imageblockSampleLength", "tileWidth", "tileHeight", "xt_tile_size("):
+                     "imageblockSampleLength", "tileWidth", "tileHeight", "xt_tile_size(",
+                     "shim_tile_memory(shim_carry_offers(dev))"):
             self.assertIn(want, size)
         # Metal 4's encoder is libsimshim's own: the same answer
         mtl4 = read("host", "simshim", "compat", "simshim_mtl4.m")
-        self.assertIn("shim_tile_size(p, &_tileWidth, &_tileHeight);", mtl4)
+        self.assertIn("shim_tile_size([cb device], p, &_tileWidth, &_tileHeight);", mtl4)
+
+    def test_a_pass_names_the_size_that_depends_on_the_tile_memory(self):
+        """With several samples a pixel the answer goes by what the client knows of the tile memory. mtlvk takes the size from
+        the pass, so that both go by one, also where the client was told of no memory (X86SIM_CARRY=0). mtlvk counts on
+        32 KB for a pass that names none, as an older libsimshim does (conn/tile.rs `open_sizes`)."""
+        src = read("host", "simshim", "compat", "simshim_tile.m")
+        encoder, size = body(src, "cb_render_encoder"), body(src, "shim_tile_size")
+        order = ["BOOL by_memory = shim_tile_size(", "struct xt_pass c = ", "if (by_memory) c.tile_width = w, c.tile_height = h;",
+                 "objc_setAssociatedObject(enc, &k_pass, "]
+        self.assertEqual(sorted(order, key=encoder.index), order)
+        # A pass that names none is an older client's (`older_client`), so every pass with several samples names it, also one
+        # that has no colour. metal2vulkan counts the samples in the same order (`RenderPassDescriptor::samples`)
+        order = ["if (!any) any = t;", "depthAttachment", "stencilAttachment", "defaultRasterSampleCount", "return samples > 1;"]
+        self.assertEqual(sorted(order, key=size.index), order)
 
     def test_a_pass_sends_what_it_names_before_its_first_tile_dispatch(self):
         """MetalSerializer's copy of a render pass descriptor has no tileWidth, tileHeight, imageblockSampleLength or

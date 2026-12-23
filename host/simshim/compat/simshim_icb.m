@@ -37,6 +37,7 @@
 #include <string.h>
 #include <xpc/xpc.h>
 #include "simshim_icbwire.h"
+void shim_rows_before_message(void);   // simshim_rows.c
 
 #pragma clang diagnostic ignored "-Wunguarded-availability"
 #pragma clang diagnostic ignored "-Wunguarded-availability-new"
@@ -94,6 +95,7 @@ static int ic_call(id dev, const void* op, size_t n, struct xi_reply* r, char* w
 	xpc_object_t msg = xpc_dictionary_create(NULL, NULL, 0);
 	xpc_dictionary_set_uint64(msg, "messageType", 12);
 	xpc_dictionary_set_data(msg, "command", op, n);
+	shim_rows_before_message();
 	xpc_object_t reply = xpc_connection_send_message_with_reply_sync(conn, msg);
 	xpc_release(msg);
 	if (!reply || xpc_get_type(reply) != XPC_TYPE_DICTIONARY) {
@@ -313,6 +315,7 @@ static void ic_delete(id dev, uint32_t ref, int send)
 		xpc_object_t x = xpc_data_create_with_dispatch_data(data);
 		xpc_dictionary_set_value(msg, "command", x);
 		xpc_release(x);
+		shim_rows_before_message();
 		xpc_connection_send_message(conn, msg);
 		xpc_release(msg);
 	}

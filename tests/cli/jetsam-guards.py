@@ -7,6 +7,7 @@ openurl answers given, the rest read for real). Issue #60 and its audit:
   - an app LLDB attached to (its debug socket newer than the process) is not reclaimed
   - an app with the audio background mode is not reclaimed while it streams output (simaudio-out/<pid>)
   - without a fresh openurl answer right before the kill, RunningBoard's old view alone kills nothing
+  - a memory warning goes out only when memory is short, not whenever an app goes to the background
   - openurl's "dump" lines are parsed per pid (`x86sim ctl jetsam --front`)
     tests/cli/jetsam-guards.py"""
 import json, os, plistlib, re, shutil, subprocess, sys, tempfile, time
@@ -43,16 +44,16 @@ START = time.time() - 600
 BG = (1, 4, 0)   # visible endowment, running, no visible scene: what #60's app read
 
 
-def sweeps(procs, answers, fresh=True, n=2, gap=11):
+def sweeps(procs, answers, fresh=True, n=2, gap=11, memory=None, **env):
     """n sweeps gap s apart over these processes ({dpid: (lpid, exe)}) and openurl answers ({dpid: (visible, task,
-    scenes)}); returns the Linux pids killed"""
+    scenes)}) and memory ({"phone": [MB of its limit, MB free], "host": MB free}); returns the Linux pids killed"""
     front = {"front": None, "layout": None, "pids": {str(d): list(a) for d, a in answers.items()}, "dumps": {}}
     base = time.time()
     sc = {"sweeps": [{"now": base + i * gap, "procs": [[d, l, exe, START, 0.0] for d, (l, exe) in procs.items()],
-                      "susp": [], "jetsam": [], "front": front, "fresh": front if fresh else None} for i in range(n)]}
+                      "susp": [], "jetsam": [], "front": front, "fresh": front if fresh else None, "memory": memory or {}} for i in range(n)]}
     path = os.path.join(T, "scenario.json")
     json.dump(sc, open(path, "w"))
-    r = subprocess.run([X86SIM, "ctl", "jetsam", "--simulate", path], env=ENV, capture_output=True, text=True, timeout=30)
+    r = subprocess.run([X86SIM, "ctl", "jetsam", "--simulate", path], env=dict(ENV, **env), capture_output=True, text=True, timeout=30)
     if r.returncode:
         print(r.stdout + r.stderr)
     return {int(x) for x in re.findall(r"^sweep \d+ killed: \[(.*)\]$", r.stdout, re.M) for x in x.split(", ") if x}
@@ -98,7 +99,18 @@ check("app without the audio mode not kept by a stream", sweeps({101: (5101, UND
 # 5. no fresh answer right before the kill: the old view alone kills nothing
 reset()
 check("no fresh openurl answer: not killed on the old view", sweeps({101: (5101, UNDER_TEST)}, {101: BG}, fresh=False) == set())
-# 6. openurl's dump lines
+# 6. memory warnings: the file every process of the phone watches is touched when memory is short, and only then
+warning = os.path.join(DEV, "data/var/run/memory_warning_simulation")
+os.makedirs(os.path.dirname(warning))
+APP = {101: (5101, UNDER_TEST)}
+for what, procs, phone, host, told in (("an app in the background, memory free: no memory warning", APP, 5000, 9000, False),
+                                       ("the phone near its limit: a memory warning", {}, 1000, 9000, True),
+                                       ("the host short of memory: a memory warning", {}, 9000, 900, True)):
+    open(warning, "w").close()
+    os.utime(warning, (START, START))
+    sweeps(procs, {101: BG}, memory={"phone": [12000, phone], "host": host}, X86SIM_JETSAM_WARN="1")
+    check(what, (os.stat(warning).st_mtime > START + 1) == told)
+# 7. openurl's dump lines
 open(os.path.join(DEV, "data/tmp/x86sim-frontmost"), "w").write(
     "\npid 7 1 4 0\ndump 7 state <RBSProcessState| task:running\n  endowments: x>\ndump 7 bks 8 (null)\npid 8 0 3 0\n")
 r = subprocess.run([X86SIM, "ctl", "jetsam", "--front"], env=ENV, capture_output=True, text=True, timeout=30)

@@ -4,7 +4,9 @@ one ("Error creating pipeline state ... from DecodeETC2_RGB8": SIGABRT on a Godo
 makes the kernel's pipeline before MTLSimDriver's copy runs; a refusal is one line, "isim: blit helper <kernel>
 refused: <reason>", and the copy's command buffer fails with an NSError naming it instead. The kernel table against
 MTLSimDriver's switch (iOS 27.3: -[MTLSimBlitCommandEncoder copyFromBuffer:...options:] by pixel format value), the
-line, the error, the methods and types it installs by, and the build. Source checks only: no toolchain needed."""
+line, the error, the methods and types it installs by, and the build.
+A blit of a memoryless texture is not encoded either, and its command buffer ends with InvalidResource, as on a device
+(coverage app: sync/error_invalid_resource, mtl4/feedback_error). Source checks only: no toolchain needed."""
 import pathlib
 import re
 import unittest
@@ -95,8 +97,57 @@ class SimshimBlit(unittest.TestCase):
         self.assertIn('objc_setAssociatedObject(cb, &bh_key, refused, OBJC_ASSOCIATION_RETAIN)', refused)
         self.assertNotIn('bh_copy_orig', refused)
         self.assertLess(copy.index('bh_ready('), copy.index('bh_copy_orig('), 'the kernel is made before the copy runs')
+        self.assertLess(copy.index('if (ml_refused(self, texture, nil)) return;'), copy.index('bh_ready('))
         done = body(sources(), 'bh_done')
         self.assertIn('bh_done_orig(self, _cmd, start, end, refused ? refused : error)', done)
+
+    def test_every_blit_of_a_memoryless_texture_is_refused(self):
+        refused = body(sources(), 'ml_refused')
+        self.assertIn('if ([a storageMode] != MTLStorageModeMemoryless && [b storageMode] != MTLStorageModeMemoryless) return NO;', refused)
+        self.assertIn('@"MTLCommandBufferErrorDomain" code:MTLCommandBufferErrorInvalidResource', refused)
+        self.assertIn('shim_carry_fault(cb);', refused)
+        calls = re.search(r'\bml_calls\[\] = \{(.*?)\n\};', self.src, re.S).group(1)
+        calls = calls.replace('REGION_SEL "', '"' + re.search(r'#define REGION_SEL "(.*)"', self.src).group(1))
+        calls = calls.replace('REGION "', '"' + re.search(r'#define REGION "(.*)"', self.src).group(1))
+        calls = re.sub(r'"\s*"', '', calls)
+        rows = re.findall(r'\{ "([\w:]+)", "([^"]+)",\s*\(IMP\)(\w+), \(IMP\*\)&(\w+) \}', calls)
+        copy = ''.join(re.findall(r'"([^"]*)"', re.search(r'k_copy\[\] = (.*?);', self.src, re.S).group(1)))
+        # MTLBlitCommandEncoder's calls that name a texture (MTLBlitCommandEncoder.h), with and without options
+        region = 'copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:'
+        to_texture, to_buffer = 'toTexture:destinationSlice:destinationLevel:destinationOrigin:', \
+            'toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:'
+        self.assertEqual({sel for sel, *_ in rows} | {copy}, {
+            'copyFromTexture:toTexture:', 'generateMipmapsForTexture:', copy, copy[:-len('options:')],
+            'copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:',
+            region + to_texture, region + to_texture + 'options:', region + to_buffer, region + to_buffer + 'options:'})
+        code = re.sub(r'//.*', '', self.src)
+        kinds = {'id': '@', 'NSUInteger': 'Q', 'MTLBlitOption': 'Q', 'MTLSize': '{=QQQ}', 'MTLOrigin': '{=QQQ}'}
+        for sel, types, imp, orig in rows:
+            with self.subTest(sel):
+                self.assertEqual(orig, imp + '_orig')
+                # the function, its original and the type string take the same arguments
+                takes = re.search(r'static void %s\(id self, SEL _cmd, ([^)]*)\)' % imp, code).group(1)
+                takes = [a.split()[0] for a in takes.split(',')]
+                passes = re.search(r'static void \(\*%s\)\(id, SEL, ([^)]*)\);' % orig, code).group(1)
+                self.assertEqual(takes, [a.strip() for a in passes.split(',')])
+                self.assertEqual(types, 'v@:' + ''.join(kinds[a] for a in takes))
+                self.assertEqual(sel.count(':'), len(takes))
+                self.assertIn('ml_refused(self, ', body(sources(), imp))
+        self.assertIn('[t mipmapLevelCount] < 2 || ', body(sources(), 'ml_mipmaps'), 'one level: nothing to do and no error')
+        self.assertIn('ml_install(enc);', body(sources(), 'blit_added'))
+        # another failure of the command buffer is the one to tell
+        self.assertRegex(body(sources(), 'bh_done'), r'if \(error && \[refused code\] == MTLCommandBufferErrorInvalidResource\) \{\s*'
+                                                     r'refused = nil;\s*shim_carry_fault_forget\(self\);')
+        self.assertRegex(body(sources(), 'bh_copy'), r'if \(cb && \(!before \|\| \[before code\] == MTLCommandBufferErrorInvalidResource\)\) \{\s*'
+                                                     r'objc_setAssociatedObject\(cb, &bh_key, refused, OBJC_ASSOCIATION_RETAIN\);\s*shim_carry_fault_forget\(cb\);')
+
+    def test_its_encoder_is_the_one_at_fault(self):
+        fault = body(sources(), 'shim_carry_fault')
+        self.assertIn('if (!infos_ivar || ![cb isKindOfClass:infos_class] || objc_getAssociatedObject(cb, &own_fault_key)) return;', fault)
+        self.assertRegex(fault, r'object_getIvar\(cb, infos_ivar\) count\], 0 \};')
+        # what the record says goes first, and this side's own is gone once the command buffer fails for something else
+        self.assertIn('objc_getAssociatedObject(self, &fault_key) ?: objc_getAssociatedObject(self, &own_fault_key)', body(sources(), 'cb_infos'))
+        self.assertIn('objc_setAssociatedObject(cb, &own_fault_key, nil, OBJC_ASSOCIATION_RETAIN);', body(sources(), 'shim_carry_fault_forget'))
 
     def test_mtlsimdriver_gets_the_made_pipeline_only_inside_its_copy(self):
         cps = body(sources(), 'bh_cps')

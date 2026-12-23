@@ -594,6 +594,7 @@ impl Boot {
             });
         }
         let hot = if prefetch { hot.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>().join(" ") } else { String::new() };
+        container::check_socket_links();
         self.start_container(&st, &prefix, &cmdfile, &hot)?;
         // the container must start the phone: one that did not is stopped (its scope goes with it), and this boot
         // ends with the reason (exit 1) instead of watching a phone "starting" for good

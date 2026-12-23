@@ -27,6 +27,13 @@ class Calls(unittest.TestCase):
         self.assertGreater(len(found), 25)
         self.assertEqual([c[:3] for c in found if "-I" not in c[3] and "cd / && python3" not in c[2]], [])
 
+    def test_the_launchers_are_isolated(self):
+        """its Rust code starts python with a list of arguments"""
+        source = HERE.parents[1] / "tools/launcher/core/src"
+        found = [m.group() for f in source.rglob("*.rs") for m in re.finditer(r"\[[^\[\]]*\"-(?:c\", \"import |m\", \"venv)", f.read_text())]
+        self.assertGreater(len(found), 2)
+        self.assertEqual([c for c in found if "\"-I\"" not in c], [])
+
     def run_in_a_folder_with_modules(self, script):
         """what SCRIPT prints, started in a folder with files named like the modules it imports"""
         with tempfile.TemporaryDirectory(prefix="isim-python-") as t:
@@ -54,8 +61,8 @@ class Calls(unittest.TestCase):
         self.assertEqual((r.stdout, r.stderr), ("org.example\n", ""))
 
     def test_the_metal_servers_socket(self):
-        line = self.part("build.sh", "sock=$(python3", '.plist")').replace("/LaunchDaemons/", "/")
-        r = self.run_in_a_folder_with_modules(f'DEV=app\n{line}\necho "$sock"')
+        function = self.part("build.sh", "mtlvk_sock()", "}").replace("/LaunchDaemons/", "/")
+        r = self.run_in_a_folder_with_modules(f"DEV=app\n{function}\nmtlvk_sock")
         self.assertEqual((r.stdout, r.stderr), ("/a/socket\n", ""))
 
     def test_the_look_for_a_snapshot(self):

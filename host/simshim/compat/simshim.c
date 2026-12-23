@@ -2585,6 +2585,7 @@ static bool shim_etc_holds(uint64_t format, uint64_t table, id desc)
 			"decoded as MTLSimDriver does\n", shim_etc_why,
 			(long) ((t1.tv_sec - t0.tv_sec) * 1000 + (t1.tv_nsec - t0.tv_nsec) / 1000000));
 	}
+	const char* said = a == 1 ? "the host holds it" : a == 0 ? "the host does not hold it" : shim_etc_unanswered;
 #else
 	int a = -1;
 	if (!shim_etc_unanswered) {
@@ -2592,6 +2593,7 @@ static bool shim_etc_holds(uint64_t format, uint64_t table, id desc)
 		fprintf(stderr, "simshim: format holds: not asked on this platform (metalhostd's connection guard is "
 			"unmeasured here); every ETC2 and EAC texture is decoded as MTLSimDriver does\n");
 	}
+	const char* said = shim_etc_unanswered;
 #endif
 	bool holds = a == 1;
 	if (shim_etc_nknown < sizeof(shim_etc_known) / sizeof(shim_etc_known[0]))
@@ -2600,7 +2602,7 @@ static bool shim_etc_holds(uint64_t format, uint64_t table, id desc)
 		fprintf(stderr, "simshim: MTLPixelFormat %llu (usage %#llx, type %llu, storage mode %llu) %s %llu: %s\n",
 			(unsigned long long) format, (unsigned long long) usage, (unsigned long long) type,
 			(unsigned long long) ((options >> 4) & 0xf), holds ? "keeps its blocks, not" : "is decoded to",
-			(unsigned long long) table, holds ? "the host holds it" : a == 0 ? "the host does not hold it" : shim_etc_unanswered);
+			(unsigned long long) table, said);
 	pthread_mutex_unlock(&shim_etc_lock);
 	return holds;
 }
@@ -2693,7 +2695,8 @@ static id shim_etc_view3(id self, SEL sel, uint64_t pf, uint64_t type, shim_etc_
 // caller's bytes are left as they were. A bytesPerRow shorter than the region's row of blocks is refused, with a line. The
 // six-argument getBytes is wrapped; the four-argument one reaches it through shim_getbytes4 (bytesPerImage 0, slice 0),
 // which goes in wherever both methods are of MTLTexture's prototype, which the install checks here too. Both forms of
-// replaceRegion: are wrapped: nothing shows the four-argument one going through the six-argument one.
+// replaceRegion: are wrapped. In iOS 27.3's MTLSimDriver the four-argument one calls the six-argument one, so its blocks go
+// through two scratches, and arrive the same.
 #define SHIM_ETC_GUARD 4096
 typedef struct { uint64_t origin[3], size[3]; } shim_etc_region;   // MTLRegion
 static bool shim_etc_blocks(id self, uint64_t pf)
@@ -2988,24 +2991,27 @@ void shim_link_load(void);   // simshim_link.m
 void shim_carry_load(void);   // simshim_carry.m
 void shim_blit_load(void);   // simshim_blit.m
 void shim_sizes_load(void);   // simshim_sizes.c
+void shim_pipelines_load(void);   // simshim_pipelines.m
 void shim_reflect_load(void);   // simshim_reflect.m
+void shim_rows_load(void);   // simshim_rows.c
 bool shim_link_on(void);   // simshim_link.m
 bool shim_mtl4_on(void);   // simshim_mtl4.m
 bool shim_carry_on(void);   // simshim_carry.m
 bool shim_respond_on(void);   // simshim_respond.c
 bool shim_sizes_on(void);   // simshim_sizes.c
 bool shim_reflect_on(void);   // simshim_reflect.m
+bool shim_rows_on(void);   // simshim_rows.c
 // The hook groups a system process (Apple's client: not a user-installed app) may install, in one place. The hooks
 // line carries this list, test_simshim_hooks reads it, and boot-run fails a row whose system process names a group
 // outside it: a new group is a user app's only until it is added here.
-#define SHIM_SYSTEM_GROUPS "mtl4,tile,lossless,carry,blit"
+#define SHIM_SYSTEM_GROUPS "mtl4,tile,lossless,carry,blit,pipelines,rows"
 // Boot rows (tools: boot-run) see which of libsimshim's hook groups each process installs: with
 // SIMULATOR_ISIM_HOOKLOG set (a path in the device), one line per process that loads Metal, appended with one write
 // once MTLSimDriver is in: "simshim: hooks pid=<pid> user=<0|1> groups=<a,b|-> system=<SHIM_SYSTEM_GROUPS>
 // exe=<path>". user is
 // simshim_userapp.h's answer; groups are this process's decisions: link (simshim_link.m), rid (real resource IDs and
 // argument buffers tier 2: shim_names_texture_ids), mtl4, tile, lossless (with the families), carry, respond, blit
-// (simshim_blit.m, every process), sizes, reflect. Apple's client processes must have no link, rid, respond, sizes or reflect (int-3.5 cand3: the
+// (simshim_blit.m, every process), sizes, reflect, rows (where the driver is one simshim_rows.c knows; its first row still decides). Apple's client processes must have no link, rid, respond, sizes or reflect (int-3.5 cand3: the
 // linked-function client in SpringBoard took the foreground layers off Home's app icons). Unset: nothing.
 static void shim_hooks_report(void)
 {
@@ -3025,9 +3031,10 @@ static void shim_hooks_report(void)
 	struct { const char* name; bool on; } g[] = {
 		{ "link", shim_link_on() }, { "rid", shim_names_texture_ids() }, { "mtl4", shim_mtl4_on() }, { "tile", true },
 		{ "lossless", shim_fam_mode != 0 }, { "carry", shim_carry_on() }, { "respond", shim_respond_on() },
-		{ "blit", true }, { "sizes", shim_sizes_on() }, { "reflect", shim_reflect_on() },
+		{ "blit", true }, { "sizes", shim_sizes_on() }, { "reflect", shim_reflect_on() }, { "pipelines", true },
+		{ "rows", shim_rows_on() },
 	};
-	char groups[96] = "";
+	char groups[128] = "";
 	for (size_t i = 0; i < sizeof g / sizeof *g; i++)
 		if (g[i].on)
 			snprintf(groups + strlen(groups), sizeof groups - strlen(groups), "%s%s", *groups ? "," : "", g[i].name);
@@ -3078,7 +3085,9 @@ static void* shim_metal_dlopen(const char* path, int mode)
 		shim_carry_load();
 		shim_blit_load();
 		shim_sizes_load();
+		shim_pipelines_load();
 		shim_reflect_load();
+		shim_rows_load();
 		shim_hooks_report();
 	}
 	return h;

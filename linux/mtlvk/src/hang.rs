@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// What one committed command buffer carries, built while its commands are decoded.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Summary {
     pub passes: u32,
     /// The first colour (or depth) target size of each render pass, up to a few.

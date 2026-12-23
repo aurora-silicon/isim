@@ -1,5 +1,6 @@
 // touchlat -stress CASE [N]: what an app may do while its pipelines are still being made. No UIKit: it can also be
 // spawned (tools/native/openurl.py req '{"cmd":"spawn", ...}'). The last line is "stress CASE: ok" or "stress CASE: BAD".
+// One that ends of a signal says why in lines with "reason:" (reason.h).
 //
 // rounds N   8 threads make N pipelines in turns (render and compute, waited for and through the completion handler),
 //            draw or dispatch with each and compare the result with the constant that pipeline was made with, while 3
@@ -16,6 +17,12 @@
 // crowd N    N threads (default 80: more than the 64 worker threads a process has on a translated phone) ask for a pipeline
 //            each at the same moment, while another one draws. All must be made, and the drawing must go on meanwhile. It
 //            says something only with a renderer that takes seconds for a pipeline, so that they are all on the way at once.
+// handlers N N rounds (default 5) of bursts through the completion handler, new pipelines each time. Each handler runs once, none
+//            beside another, all come; one that is refused or cannot be linked gives its error; a handler makes a pipeline
+//            itself, waiting for it, and asks for the next; while a handler takes its time, other threads get pipelines they
+//            wait for, and no other handler runs. Only told, since Metal promises neither: how many ran after one that was
+//            asked for later, and how many while something an earlier one held was still there. To judge a change, compare
+//            these two with a phone without it.
 // locks      a surface the GPU writes, locked by the CPU meanwhile (locks.m).
 // locks-loop the same over and over for two minutes, for a test that stops or ends another program meanwhile.
 // exit N     N processes that end with 12 pipelines on the way, after 0 to 300 ms; after each a new process must draw.
@@ -24,6 +31,7 @@
 #include <crt_externs.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include "reason.h"
 
 int stress(const char* self, NSString* what, unsigned n);
 int killed(const char* self, unsigned n);
@@ -37,7 +45,10 @@ static NSString* const SOURCE =
 	 "fragment float4 f() { return float4(k & 255, k >> 8 & 255, k >> 16 & 255, 255) / 255; }\n"
 	 "fragment float4 refused() { return float4(k & 255, 0, 0, 1); }\n"
 	 "fragment float4 thrown() { return float4(k & 255, 0, 0, 1); }\n"
-	 "kernel void c(device uint* out [[buffer(0)]]) { out[0] = k * 3 + 1; }\n";
+	 "kernel void c(device uint* out [[buffer(0)]]) { out[0] = k * 3 + 1; }\n"
+	 "kernel void refused_kernel(device uint* out [[buffer(0)]]) { out[0] = k; }\n"
+	 "struct nobody { float4 at [[user(written_by_no_vertex_function)]]; };\n"
+	 "fragment float4 unlinked(nobody in [[stage_in]]) { return in.at * k; }\n";
 
 static id<MTLFunction> constant(id<MTLLibrary> lib, NSString* name, uint32_t k) {
 	MTLFunctionConstantValues* c = [MTLFunctionConstantValues new];
@@ -226,6 +237,141 @@ static void twelve(id<MTLDevice> dev, id<MTLLibrary> lib, _Atomic unsigned* coun
 	}
 }
 
+// A burst of pipelines through the completion handler and what their handlers saw.
+typedef struct {
+	const char* name;
+	CFAbsoluteTime begun, first, last;
+	_Atomic int inside;
+	_Atomic unsigned beside, answers, without;
+	_Atomic unsigned kept;  // handlers that ran while the object of one that had run was still there
+	int lost;             // the last one without a pipeline, or -1
+	unsigned order[256];  // by answer: which one it was. Plain: only one handler at a time writes it
+} burst;
+
+static void answered(burst* b, unsigned which, id state, NSError* e) {
+	if (b->inside++) b->beside++;
+	b->last = CFAbsoluteTimeGetCurrent();
+	if (!b->answers) b->first = b->last;
+	if (!state) b->lost = (int)which;
+	if (!state && (!b->without++ || !e)) printf("stress handlers: %s: %u of the burst: %s\n", b->name, which, e ? e.localizedDescription.UTF8String : "neither a pipeline nor an error");
+	b->order[b->answers % 256] = which;
+	usleep(arc4random_uniform(1500));
+	b->inside--;
+	b->answers++;
+}
+
+// Waits for the burst's `n` answers: all with a pipeline but `lost` (-1: all), each once.
+static bool all_answered(burst* b, unsigned n, int lost) {
+	for (int i = 0; i < 6000 && b->answers < n; i++) usleep(10000);
+	usleep(20000);
+	unsigned back = 0, twice = 0;
+	for (unsigned i = 1; i < n && i < b->answers; i++) {
+		back += b->order[i] < b->order[i - 1];
+		for (unsigned j = 0; j < i; j++) twice += b->order[j] == b->order[i];
+	}
+	bool good = b->answers == n && !twice && !b->beside && b->without == (lost >= 0) && b->lost == lost;
+	printf("stress handlers: %-28s %2u of %2u answers (%u without a pipeline), first after %.2f s, last after %.2f s; %u twice, %u beside another%s; told only: %u after a later one, %u while an earlier one's object was there; order",
+		b->name, b->answers, n, b->without, b->first - b->begun, b->last - b->begun, twice, b->beside, good ? "" : "  BAD", back, b->kept);
+	for (unsigned i = 0; i < n && i < b->answers; i++) printf(" %u", b->order[i]);
+	printf("\n");
+	return good;
+}
+
+static void ask(id<MTLDevice> dev, id<MTLLibrary> lib, burst* b, unsigned which, NSString* name, uint32_t k) {
+	if ([name isEqual:@"c"] || [name isEqual:@"refused_kernel"])
+		[dev newComputePipelineStateWithFunction:constant(lib, name, k) completionHandler:^(id<MTLComputePipelineState> p, NSError* e) { answered(b, which, p, e); }];
+	else
+		[dev newRenderPipelineStateWithDescriptor:description_of(lib, name, k) completionHandler:^(id<MTLRenderPipelineState> p, NSError* e) { answered(b, which, p, e); }];
+}
+
+static _Atomic bool alive[256];
+@interface held : NSObject { @public unsigned number; } @end
+@implementation held
+- (void)dealloc { alive[number] = false; }
+@end
+// The handler is all that holds the object. `kept` counts the handlers that find one of a handler before them still there.
+static void ask_holding(id<MTLDevice> dev, id<MTLLibrary> lib, burst* b, unsigned which, uint32_t k) {
+	@autoreleasepool {
+		held* object = [held new];
+		object->number = which;
+		alive[which] = true;
+		[dev newComputePipelineStateWithFunction:constant(lib, @"c", k) completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
+			for (unsigned i = 0; i < b->answers; i++) if (alive[b->order[i]]) { b->kept++; break; }
+			(void)object;
+			answered(b, which, p, e);
+		}];
+	}
+}
+
+// A handler that makes a pipeline and waits for it, and asks for the next `left`.
+static void chain(id<MTLDevice> dev, id<MTLLibrary> lib, burst* b, unsigned which, unsigned left, uint32_t k) {
+	[dev newComputePipelineStateWithFunction:constant(lib, @"c", k) completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
+		id<MTLRenderPipelineState> q = [dev newRenderPipelineStateWithDescriptor:description_of(lib, @"f", k) error:NULL];
+		if (left) chain(dev, lib, b, which + 100, left - 1, k + 1);
+		answered(b, which, q ? p : nil, e);
+	}];
+}
+
+static int handlers(id<MTLDevice> dev, id<MTLLibrary> lib, unsigned n) {
+	unsigned bad = 0;
+	for (unsigned round = 0; round < n; round++) {
+		uint32_t k = arc4random() >> 9;
+		burst* b = calloc(8, sizeof *b);   // never freed: a late answer still finds it
+		const char* names[] = { "24 compute", "24 render", "compute, one refused", "both kinds, one not linked", "from two threads", "handlers that make more", "one that takes its time", "handlers that hold something" };
+		for (int i = 0; i < 8; i++) b[i].name = names[i], b[i].lost = -1;
+#define BEGIN(i) (b[i].begun = CFAbsoluteTimeGetCurrent(), &b[i])
+		BEGIN(0); for (unsigned i = 0; i < 24; i++) ask(dev, lib, &b[0], i, @"c", k++);
+		bad += !all_answered(&b[0], 24, -1);
+		BEGIN(1); for (unsigned i = 0; i < 24; i++) ask(dev, lib, &b[1], i, @"f", k++);
+		bad += !all_answered(&b[1], 24, -1);
+		// without a renderer that refuses the kernel all 12 are made
+		id probe = [dev newComputePipelineStateWithFunction:constant(lib, @"refused_kernel", k) error:NULL];
+		BEGIN(2); for (unsigned i = 0; i < 12; i++) ask(dev, lib, &b[2], i, i == 5 ? @"refused_kernel" : @"c", k++);
+		bad += !all_answered(&b[2], 12, probe ? -1 : 5);
+		BEGIN(3); for (unsigned i = 0; i < 16; i++) ask(dev, lib, &b[3], i, i == 6 ? @"unlinked" : i & 1 ? @"c" : @"f", k++);
+		bad += !all_answered(&b[3], 16, 6);
+		BEGIN(4);
+		for (unsigned t = 0; t < 2; t++) {
+			uint32_t from = k + t * 12;
+			[NSThread detachNewThreadWithBlock:^{ for (unsigned i = 0; i < 12; i++) ask(dev, lib, &b[4], i * 2 + t, @"c", from + i); }];
+		}
+		k += 24;
+		bad += !all_answered(&b[4], 24, -1);
+		BEGIN(5); for (unsigned i = 0; i < 6; i++) chain(dev, lib, &b[5], i, 3, k += 4);
+		bad += !all_answered(&b[5], 24, -1);
+		uint32_t from = k += 24;
+		k += 24;
+		BEGIN(6);
+		[dev newComputePipelineStateWithFunction:constant(lib, @"c", from) completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
+			dispatch_group_t others = dispatch_group_create();
+			__block _Atomic unsigned got = 0;
+			b[6].inside++;   // until this one is through
+			for (uint32_t t = 0; t < 8; t++) {
+				dispatch_group_enter(others);
+				[NSThread detachNewThreadWithBlock:^{
+					for (uint32_t i = 0; i < 2; i++) got += !![dev newRenderPipelineStateWithDescriptor:description_of(lib, @"f", from + 8 + t * 2 + i) error:NULL];
+					dispatch_group_leave(others);
+				}];
+			}
+			for (uint32_t i = 1; i < 8; i++) ask(dev, lib, &b[6], i, @"c", from + i);
+			bool late = dispatch_group_wait(others, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC));
+			printf("stress handlers: while a handler ran, 8 threads got %u of 16 pipelines in %.2f s\n", got, CFAbsoluteTimeGetCurrent() - b[6].begun);
+			sleep(1);
+			b[6].inside--;
+			answered(&b[6], 0, late || got != 16 ? nil : p, e);
+		}];
+		bad += !all_answered(&b[6], 8, -1);
+		BEGIN(7); for (unsigned i = 0; i < 24; i++) ask_holding(dev, lib, &b[7], i, k++);
+		bad += !all_answered(&b[7], 24, -1);
+		if (!round)
+			[dev newComputePipelineStateWithFunction:constant(lib, @"c", k + 9) completionHandler:^(id<MTLComputePipelineState> p, NSError* e) {
+				printf("stress handlers: a handler's queue is \"%s\"%s\n", dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL), p && !e ? "" : " BAD");
+			}];
+		sleep(round ? 0 : 1);
+	}
+	return bad != 0;
+}
+
 static int waits(id<MTLDevice> dev, id<MTLLibrary> lib, unsigned n) {
 	static _Atomic unsigned begun, returned, seen, answered, made;
 	id<MTLSharedEvent> event = [dev newSharedEvent];
@@ -302,12 +448,17 @@ static int crowd(id<MTLDevice> dev, id<MTLLibrary> lib, unsigned n) {
 			usleep(4000);
 		}
 	}];
+	printf("stress crowd: %u threads wait\n", n);
 	sleep(1);
 	unsigned before = frames;
 	longest = 0;
+	printf("stress crowd: %u frames; all ask now\n", before);
 	CFAbsoluteTime begun = CFAbsoluteTimeGetCurrent();
 	for (unsigned i = 0; i < n; i++) dispatch_semaphore_signal(go);
-	for (int i = 0; i < 18000 && answered < n; i++) usleep(10000);
+	for (int i = 0; i < 18000 && answered < n; i++) {
+		if (i && !(i % 50)) printf("stress crowd: %u of %u answered, %u frames\n", answered, n, frames - before);
+		usleep(10000);
+	}
 	double now = CFAbsoluteTimeGetCurrent(), pause = now - last;
 	if (pause < longest) pause = longest;
 	printf("stress crowd: %u of %u pipelines after %.2f s; %u frames meanwhile, longest pause %.2f s\n", made, n, now - begun, frames - before, pause);
@@ -338,6 +489,8 @@ static int children(const char* self, const char* what, unsigned n) {
 
 int stress(const char* self, NSString* what, unsigned n) {
 	int r = 1;
+	setvbuf(stdout, NULL, _IOLBF, 0);   // what was said before a crash is there
+	reason_wanted();
 	if ([what isEqual:@"exit"]) r = children(self, "exiting", n ?: 50);
 	else if ([what isEqual:@"freed"]) r = children(self, "freeing", n ?: 10);
 	else if ([what isEqual:@"killed"]) r = killed(self, n ?: 20);
@@ -349,6 +502,7 @@ int stress(const char* self, NSString* what, unsigned n) {
 			id<MTLLibrary> lib = [dev newLibraryWithSource:SOURCE options:nil error:&e];
 			if (!lib) { printf("stress: no library: %s\n", dev ? e.localizedDescription.UTF8String : "no device"); return 3; }
 			if ([what isEqual:@"rounds"]) r = rounds(dev, lib, n ?: 4000);
+			else if ([what isEqual:@"handlers"]) r = handlers(dev, lib, n ?: 5);
 			else if ([what isEqual:@"waits"]) r = waits(dev, lib, n ?: 50);
 			else if ([what isEqual:@"crowd"]) r = crowd(dev, lib, n ?: 80);
 			else if ([what isEqual:@"locks"]) r = locks(dev);

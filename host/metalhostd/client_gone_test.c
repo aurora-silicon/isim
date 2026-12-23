@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <sys/prctl.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -23,6 +24,13 @@ static int bad;
 static int round_;
 static double now(void) { struct timespec s; clock_gettime(CLOCK_MONOTONIC, &s); return s.tv_sec + s.tv_nsec / 1e9; }
 static void rest(int us) { struct timespec s = { us / 1000000, us % 1000000 * 1000L }; nanosleep(&s, NULL); }
+// A process that ends with this one, also where this one gives up.
+static pid_t starts_process(void)
+{
+	pid_t pid = fork();
+	if (!pid) prctl(PR_SET_PDEATHSIG, SIGKILL);
+	return pid;
+}
 static bool all(int fd, void* p, size_t n, bool out)
 {
 	for (ssize_t r; n; n -= (size_t) r, p = (char*) p + r) {
@@ -35,7 +43,7 @@ static int connected(const char* path)
 {
 	struct sockaddr_un a = { .sun_family = AF_UNIX };
 	snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
-	for (int i = 0; i < 200; i++, rest(20000)) {
+	for (int i = 0; i < 1500; i++, rest(20000)) {  // a busy computer takes seconds to start the other side
 		int s = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
 		if (!connect(s, (struct sockaddr*) &a, sizeof(a))) return s;
 		close(s);
@@ -67,7 +75,10 @@ static event* events;
 static int renderer;
 static bool abandons, forgets;
 static _Atomic uint64_t last_id = 1;
-enum { HEAVY = 900001, HEAVY_BYTES = 256 << 20, HEAVY_FILLS = 6 };  // the buffer that keeps the GPU busy
+#ifndef HEAVY_FILLS
+#define HEAVY_FILLS 6  // enough for the CPU driver; a GPU that fills 100 GB/s and more needs some 240 to be busy as long
+#endif
+enum { HEAVY = 900001, HEAVY_BYTES = 256 << 20 };  // the buffer that keeps the GPU busy
 
 static void tell(uint32_t op, uint64_t seq, const void* p, uint32_t n)
 {
@@ -283,7 +294,7 @@ static pid_t starts(what_it_does what)
 	int p[2];
 	char c;
 	if (pipe(p)) exit(2);
-	pid_t pid = fork();
+	pid_t pid = starts_process();
 	if (!pid) {
 		int s = connected(door);
 		uint64_t q = asks(s, (ask) { QUEUE }), r = asks(s, (ask) { QUEUE }), e = asks(s, (ask) { EVENT });
@@ -307,7 +318,7 @@ static reader locks(uint32_t surface)
 	int p[2];
 	if (pipe(p)) exit(2);
 	reader r = { .begun = now() };
-	if (!(r.pid = fork())) {
+	if (!(r.pid = starts_process())) {
 		surf_work* t = surf_work_map(table);
 		surf_work_wait w = {0};
 		double waited = 0;
@@ -344,7 +355,7 @@ int main(int argc, char** argv)
 	snprintf(door, sizeof(door), "%s/door", argv[1]);
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	alarm(60 + (unsigned) rounds);
-	pid_t metalhostd = fork();
+	pid_t metalhostd = starts_process();
 	if (!metalhostd) server(argv[2]);
 	surf_work* t = surf_work_map(table);
 	int s = connected(door);  // the app that lives: one queue, and an event of its own

@@ -327,7 +327,10 @@ services), reading the records Darling's `libsystem_kernel` keeps in the contain
 (`/private/var/run/x86sim-suspended/<pid>`, `/private/var/run/x86sim-jetsam/<pid>`: band, dirty flags, background
 state). An app is killed only on a positive background signal (RunningBoard suspended it, `PRIO_DARWIN_BG`, its
 role, RunningBoard's state as the openurl job reports it) and never while it is visible or was in front at the last
-touch; an app going to the background also raises the simulator's memory warning. Daemons every app launch talks to
+touch. The simulator's memory warning, which every process of the phone hears at once, is raised only when less than
+15 % of the phone's own limit or less than 1 GB on the host is left, after what is due has been ended: at most once a
+minute and ever more rarely while the shortage lasts, not while the screen moves, and never while the phone is paused.
+Less than half of either is a new shortage and warns at once, that too at most once a minute. Daemons every app launch talks to
 get a longer grace, as do all daemons while an app is in front; something relaunched right after a kill doubles its
 grace each time. While an `x86sim test` run holds a device (a shared lock on its `tmp/x86sim-xctest`), the test and
 install services (testmanagerd, installd, ...) are not reclaimed, also between its test processes, and other daemons

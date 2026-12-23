@@ -47,7 +47,7 @@ pub fn venv() -> PathBuf {
 }
 
 fn healthy() -> bool {
-    Command::new(venv().join("bin/python")).args(["-c", "import cryptography, pymobiledevice3"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+    Command::new(venv().join("bin/python")).args(["-I", "-c", "import cryptography, pymobiledevice3"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
 }
 
 /// The venv's path, raw and resolved, must be under HOME before it is removed
@@ -70,10 +70,10 @@ pub fn ensure_venv(say: Say) -> Result<()> {
         std::fs::remove_dir_all(&v)?;
     }
     let py3 = super::super::which("python3").context("python3 not found on PATH (pymobiledevice3 runs on Python): install python, then run this again")?;
-    let o = Command::new(&py3).args(["-c", "import os,sys; print(os.path.realpath(sys.executable))"]).output()?;
+    let o = Command::new(&py3).args(["-I", "-c", "import os,sys; print(os.path.realpath(sys.executable))"]).output()?;
     let py = String::from_utf8_lossy(&o.stdout).trim().to_string();
     say(&format!("venv python: {py}"));
-    sh(Command::new(&py).args(["-m", "venv"]).arg(&v))?;
+    sh(Command::new(&py).args(["-I", "-m", "venv"]).arg(&v))?;
     let mut c = Command::new(v.join("bin/pip"));
     c.args(["install", "pymobiledevice3"]);
     anyhow::ensure!(stream(c, say)? == 0, "pip install pymobiledevice3 failed");

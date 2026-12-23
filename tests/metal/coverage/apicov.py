@@ -141,6 +141,9 @@ HOOK_SITES = {
     ("simshim.c", "shim_fam_added"),        # MTLSimDevice: init, initGPUFamilySupport, supportsFamily:, ... it has
     ("simshim.c", "shim_fam_rid_hook"),     # MTLSimTextures and MTLSimSamplerStates -gpuResourceID (own or inherited)
     ("simshim.c", "shim_getbytes_install"),  # MTLSimTexture's four-argument getBytes, which it has
+    ("simshim_pipelines.m", "pipelines_install"),  # MTLCompiler's three pipeline methods, MTLSimDevice's -serialQueue (inherited)
+    ("simshim_blit.m", "ml_install"),       # MTLSimBlitCommandEncoder's copies with a texture, by ml_calls
+    ("simshim_rows.c", "rows_install"),     # MTLSimTexture's six-argument replaceRegion:, which it has
     ("simshim_mtl4.m", "hook_present_of"),  # the drawable's own -present
     ("simshim_mtl4.m", "sp_descriptors"),   # MTLTextureDescriptor and MTLHeapDescriptor: placement sparse page sizes
     ("simshim_arkit.c", "ar_install"),      # ARKit configurations' metaclasses

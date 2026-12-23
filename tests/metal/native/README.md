@@ -289,11 +289,21 @@ each tool starts once and parks after dyld, its plugins and its argument
 parsing, at its first access to an input file. Each compile is then a fork of
 the parked tool that changes to the compile's directory and continues there,
 so Apple's code runs as it would in a new process started in that directory.
-This removes the process start, dyld and plugin load from every compile. A
-fork that calls `exit()` hands its exit status to the parked tool and ends at
-once, without atexit handlers or static destructors, so a compile does not
-wait for the tool's teardown. A tool that does not park, or a toolchain without the dylib, runs as a new
-process in a pool of shells that stay up (`--no-park` forces that). Each of
+This removes the process start, dyld and plugin load from every compile. Before
+it parks, `applegpu-nt` compiles an empty kernel, so what it sets up once per
+process is in every fork too. If that fails, as it may under load, the tool
+parks without it, and is replaced by one that parks with it after the first
+compile that uses it once five minutes have passed, one tool at a time. A second
+failure is the last: the tools then stay as they are. The dylib also spares
+`applegpu-nt` the IDs it makes for Apple's pipeline archives, each at the cost
+of compiling its function once more; nothing here reads them. A fork that calls `exit()` hands its exit
+status to the parked tool and ends at once, without atexit handlers or static
+destructors, so a compile does not wait for the tool's teardown. A parked tool
+whose stdin closes kills its fork and exits: `--timeout` has passed, or the
+server is gone. A tool that does not park, or a toolchain without the dylib,
+runs as a new process in a pool of shells that stay up (`--no-park` forces
+that); after `--timeout` that shell is killed in the container, with all it
+started. Each of
 the `--jobs` parallel compiles runs the generator's Python in a process of
 its own, so their Python runs on as many cores. The processes fork from one
 that loaded the generator and its instruction tables at start-up, and they
@@ -304,8 +314,11 @@ tool run, so all compiles share one set of shells and parked tools.
 The compiles' files are in memory, in a folder of the server's own in
 `XDG_RUNTIME_DIR`. The server uses a folder next to its socket instead if
 Darling does not see that one, or once it is gone or has less than 64 MB
-free. It removes its folder at the end, and at its start those of servers
-that were killed. `--work` names another.
+free. If Darling sees the folder in memory but not the one next to the socket
+(one in `/dev/shm`, say), the log says so at the start, every compile stays in
+memory, and a refusal by Apple's tools is not remembered. The server removes its
+folder at the end, and at its start those of servers that were killed. `--work`
+names another.
 Identical requests in flight compile once. Replies go to a private cache,
 keyed by the request, the chip, the contents of the toolchain files and
 the generator sources, so they outlive a restart and a reinstall of the
@@ -373,8 +386,10 @@ Known issues:
   115-120 on 24 threads: the first shell exited while Apple's compiler was asked for its version. 62 starts since then
   at loads of 50-130 all worked. A failed start is logged with Darling's own words ("Darling did not start after ...")
   and tried once more. When it happens again, keep that line.
-- Under such load a tool of Apple's once could not read its own name ("Cannot detect flavor"). That one message is
-  retried like a crash. Every other error of a compiler is a refusal: answered, remembered, and not compiled again.
+- Under such load a tool of Apple's once could not read its own name ("Cannot detect flavor"). That message, a full
+  disk's, and a failure without any message are retried like a crash. Every other error of a compiler is a refusal, once
+  new processes (not forks of parked tools) with their files on disk have the same: it is answered, remembered, and the
+  pipeline is not compiled again.
 
 ## Run on arm64 Linux
 

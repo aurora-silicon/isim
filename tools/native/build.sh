@@ -24,7 +24,8 @@
 #                `cli/x86sim runtime fetch $ISIM_RUNTIME_BUILD` (Apple's CDN, no Apple ID); linked as $ISIM_WORK/rt
 #   device       tools/native/mkdev.py $ISIM_DEVICE $ISIM_JOBSET (seeded from $ISIM_WORK/golden/<key> when one exists)
 #   golden       make $ISIM_WORK/golden/<key> from a settled cold boot of the job set (docs/native/GOLDEN.md)
-#   boot         boot the device in Darling (background) and wait for its first frame
+#   boot         boot the device in Darling (background) and wait for its first frame. mtlvk is started for it, and again
+#                whenever it ends while the phone runs (mtlvk-watch.sh)
 #   home         wait for the home screen (backboardd dismissing the boot logo) and print the time since boot
 #   screenshot   the latest frame of the device's SimFramebuffer ring as a PNG in $ISIM_WORK/shots/
 #   measure      PSS / process count / CPU of the running container
@@ -400,17 +401,17 @@ do_device() {
 # --- boot / screenshot / measure / shutdown --------------------------------------------------------------------
 # ISIM_SCOPE=1: everything the device starts on the host lives in one systemd --user slice (docs/native/RESUME.md)
 SLICE=isim-$(systemd-escape "$(basename "$DEV")" 2>/dev/null || basename "$DEV").slice
-scoped() {
-	if [ "${ISIM_SCOPE:-0}" = 1 ]; then
-		command -v systemd-run >/dev/null || die "ISIM_SCOPE=1 needs systemd-run"
-		# v254+ expands $VARIABLES in the command line (the boot's `sh -c` has $?): not here
-		local x=()
-		! systemd-run --help 2>/dev/null | grep -q -- --expand-environment || x=(--expand-environment=no)
-		exec systemd-run --user --scope --quiet --collect "${x[@]}" --slice="$SLICE" \
-			-p MemoryAccounting=yes -p CPUAccounting=yes -- "$@"
-	fi
-	exec "$@"
+scope_words() { # SCOPED: the words that start a program there, none without ISIM_SCOPE=1
+	SCOPED=()
+	[ "${ISIM_SCOPE:-0}" = 1 ] || return 0
+	command -v systemd-run >/dev/null || die "ISIM_SCOPE=1 needs systemd-run"
+	# v254+ expands $VARIABLES in the command line (the boot's `sh -c` has $?): not here
+	local x=()
+	! systemd-run --help 2>/dev/null | grep -q -- --expand-environment || x=(--expand-environment=no)
+	SCOPED=(systemd-run --user --scope --quiet --collect "${x[@]}" --slice="$SLICE"
+		-p MemoryAccounting=yes -p CPUAccounting=yes --)
 }
+scoped() { scope_words; exec "${SCOPED[@]}" "$@"; }
 # darlingserver answers every Mach call and trap of the device's processes. Upstream it raises itself to nice -10 so a
 # call does not queue behind the work of the very processes waiting for it (willi/darlingserver#20); a rootless
 # holder cannot lower a nice value, so there it stays at 0 (the boot log's "failed to set darlingserver's nice
@@ -440,43 +441,82 @@ ds_scope() {
 # outside Darling and listens on the socket metalhostd's job names. Its pipeline cache and lowerings go into the
 # device's data dir (ISIM_MTLVK_CACHE, keyed there by GPU driver and mtlvk build), so a golden carries them.
 mtlvk_bin() { echo "${ISIM_MTLVK_BIN:-$X/linux/mtlvk/target/release/mtlvk}"; }
+mtlvk_sock() { # the socket this device's metalhostd connects to
+	python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
+		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist"
+}
+# It runs under mtlvk-watch.sh, which starts it again when it ends while the phone runs. Both are in the device's slice,
+# each in a scope of its own: a suspended phone gets no new mtlvk, and what ends mtlvk's scope (the kernel is out of
+# memory) leaves the watch.
 start_mtlvk() {
+	stop_mtlvk
 	grep -q X86SIM_MTLVK_SOCKET "$DEV/LaunchDaemons/com.x86sim.metalhostd.plist" 2>/dev/null || return 0
-	local bin sock p t0 cache=${ISIM_MTLVK_CACHE:-$DEV/data/var/isim/mtlvk}
+	local bin sock p= t0 cache=${ISIM_MTLVK_CACHE:-$DEV/data/var/isim/mtlvk}
 	bin=$(mtlvk_bin)
 	[ -x "$bin" ] || die "the device uses Metal but mtlvk is not built (step mtlvk, or ISIM_MTLVK_BIN)"
-	sock=$(python3 -I -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb"))["EnvironmentVariables"]["X86SIM_MTLVK_SOCKET"])' \
-		"$DEV/LaunchDaemons/com.x86sim.metalhostd.plist")
+	sock=$(mtlvk_sock)
 	mkdir -p "$W/run" "$W/runs"
-	stop_mtlvk
 	rm -f "$sock"
 	# Mesa's own shader cache (NIR/ISA, under the pipeline cache) goes next to it, so a golden carries both
 	local env=(MTLVK_CACHE_ROOT="$cache" MESA_SHADER_CACHE_DIR="$cache/mesa")
 	[ "$cache" != 0 ] || env=(MTLVK_PIPELINE_CACHE=0)
 	[ "${ISIM_MTLVK_EARLY:-0}" != 1 ] || env+=(MTLVK_EARLY_LISTEN=1)
 	t0=$(date +%s.%N)
-	(scoped setsid env "${env[@]}" "$bin" "$sock") < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
-	p=$!
-	echo "$p $(realpath "$bin")" > "$W/run/mtlvk.pid"
+	scope_words
+	"${SCOPED[@]}" setsid bash "$N/mtlvk-watch.sh" "$(realpath "$W")" "$DEV" "${DPREFIX:-$W/dprefix}" $$ "$bin" "$sock" \
+		"${SCOPED[@]}" setsid env "${env[@]}" < /dev/null > "$W/runs/mtlvk.log" 2>&1 &
+	echo "$! $sock" > "$W/run/mtlvk-watch.pid"
 	for _ in $(seq 300); do [ -S "$sock" ] && break; sleep 0.05; done
-	[ -S "$sock" ] || die "mtlvk did not listen on $sock (see $W/runs/mtlvk.log)"
-	# the subshell, systemd-run, setsid and env exec in turn, so $! is mtlvk itself (setsid forks only for a group
-	# leader)
+	[ -S "$sock" ] || { stop_mtlvk; die "mtlvk did not listen on $sock (see $W/runs/mtlvk.log)"; }
+	read -r p _ 2>/dev/null < "$W/run/mtlvk.pid" || true
+	# systemd-run, setsid and env exec in turn, so the pid the watch wrote is mtlvk itself (setsid forks only for a
+	# group leader)
 	[ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$(realpath "$bin")" ] || echo "   (warning: pid $p is not mtlvk yet)"
 	echo "   mtlvk pid $p on $sock, listening after $(python3 -I -c "import sys,time;print('%.2f' % (time.time() - float(sys.argv[1])))" "$t0") s (cache ${cache})"
 }
-# stop the mtlvk this script started (same pid, still that binary); it quiesces on SIGTERM, writing its pipeline
-# cache, so wait for it (at most 5 s)
+# mtlvk_watch: the pid of this work dir's mtlvk-watch.sh; fails when none runs. The pid may be another process by now,
+# such as another phone's watch, so the work dir it was given (the word after the script's name) has to be this one
+mtlvk_watch() {
+	local p c i
+	read -r p _ 2>/dev/null < "$W/run/mtlvk-watch.pid" && mapfile -d '' -t c 2>/dev/null < "/proc/$p/cmdline" || return 1
+	for i in "${!c[@]}"; do
+		[ "${c[i]##*/}" = mtlvk-watch.sh ] || continue
+		[ "${c[i + 1]-}" -ef "$W" ] && echo "$p"
+		return
+	done
+	return 1
+}
+# the watch ends and mtlvk goes on; fails when there is none. First thing in whatever ends a phone: that is no reason
+# for a new mtlvk. A suspended one takes the signal as it thaws, before anything else.
+unwatch_mtlvk() { local p; p=$(mtlvk_watch) && kill "$p" 2>/dev/null; }
+# is_mtlvk PID PROGRAM SOCKET: whether that is the mtlvk on this socket. They are the last two words of its command, also
+# while systemd-run, setsid or env still stands in front, and after an update has replaced the program's file. A program
+# given by a relative path, or by a link that leads elsewhere now, is known by what the process runs
+is_mtlvk() {
+	local c
+	mapfile -d '' -t c 2>/dev/null < "/proc/$1/cmdline" && [ ${#c[@]} -ge 2 ] && [ "${c[-1]}" = "$3" ] || return 1
+	[ "${c[-2]}" = "$2" ] || [ "${c[-2]}" -ef "$2" ] || [ "$(readlink "/proc/$1/exe" 2>/dev/null)" = "$2" ]
+}
+# stop the mtlvk this script started, never another phone's that has its pid by now; it quiesces on SIGTERM, writing
+# its pipeline cache, so wait for it (at most 5 s)
 stop_mtlvk() {
-	local p bin
-	[ -f "$W/run/mtlvk.pid" ] || return 0
-	read -r p bin < "$W/run/mtlvk.pid" || return 0
-	bin=${bin:-$(realpath "$(mtlvk_bin)")}
-	if [ -n "$p" ] && [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$bin" ]; then
-		kill "$p" 2>/dev/null || true
-		for _ in $(seq 50); do [ "$(readlink "/proc/$p/exe" 2>/dev/null)" = "$bin" ] || break; sleep 0.1; done
+	local p bin sock=
+	# not before its watch has ended: run/mtlvk.pid names the last one then
+	for _ in $(seq 60); do unwatch_mtlvk || break; sleep 0.05; done
+	! p=$(mtlvk_watch) || kill -KILL "$p" 2>/dev/null || true
+	read -r _ sock 2>/dev/null < "$W/run/mtlvk-watch.pid" || true
+	rm -f "$W/run/mtlvk-watch.pid" "$W/run/mtlvk.watch"
+	if [ -f "$W/run/mtlvk.pid" ] && read -r p bin < "$W/run/mtlvk.pid"; then
+		bin=${bin:-$(realpath "$(mtlvk_bin)")}
+		[ -n "$sock" ] || sock=$(mtlvk_sock 2>/dev/null) || true   # a phone of v15 or before has no watch
+		rm -f "$W/run/mtlvk.pid"   # before its end, so that no watch takes that for a crash
+		if [ -n "$p" ] && is_mtlvk "$p" "$bin" "$sock"; then
+			kill "$p" 2>/dev/null || true
+			for _ in $(seq 50); do is_mtlvk "$p" "$bin" "$sock" || break; sleep 0.1; done
+			! is_mtlvk "$p" "$bin" "$sock" || kill -KILL "$p" 2>/dev/null || true
+		fi
 	fi
-	rm -f "$W/run/mtlvk.pid"
+	[ -z "$sock" ] || rm -f "$sock"   # mtlvk leaves it behind
 }
 
 # the render stack that draws this boot's pixels: a hash of the binaries `boot` runs (mtlvk, the Vulkan driver of
@@ -505,6 +545,7 @@ do_boot() {
 	mkdir -p "$W/runs" "$W/run"
 	# one container per holder: a parked (frozen) device of this work dir goes now, and a frozen darlingserver can't
 	# answer the shutdown, so thaw it first
+	unwatch_mtlvk || true
 	thaw_prev
 	"$W/bin/darling" shutdown >/dev/null 2>&1 || true
 	[ ! -d "$DEV/data/var/log" ] || mv "$DEV/data/var/log" "$W/runs/$T-prevlogs"
@@ -539,6 +580,10 @@ do_boot() {
 		"$W/bin/darling" --bind-dev "$(sed -n 1p "$DEV/.isim-stable")" "$(sed -n 2p "$DEV/.isim-stable")" \
 			|| die "could not bind the device at /opt/isim/dev"
 	fi
+	socket_links_check
+	local slow
+	slow=$(native_helpers) || slow=
+	[ -z "$slow" ] || echo "   warning: $slow" >&2 || :   # stderr may be closed
 	cores_ask   # mtlvk and every process of the phone inherit it
 	start_mtlvk
 	step "boot: $DEV (log $W/runs/$T.log)"
@@ -592,36 +637,54 @@ thaw_prev() {
 	sl=isim-$(systemd-escape "$(basename "$prev")" 2>/dev/null || basename "$prev").slice
 	[ "$(systemctl --user show -p FreezerState --value "$sl" 2>/dev/null)" != frozen ] || systemctl --user thaw "$sl" || true
 }
+# at a boot: says so if no folder is left for the phone's links to sockets (drop_socket_links, below). Darling takes the
+# first of these names that is free or the user's own folder; without one, only sockets with short paths work
+socket_links_check() {
+	local f
+	for f in /tmp/.x86sim-afu-{0..15}; do
+		if [ ! -L "$f" ] && { [ ! -e "$f" ] || { [ -d "$f" ] && [ -O "$f" ]; }; }; then return 0; fi
+	done
+	echo "   warning: none of /tmp/.x86sim-afu-0 to -15 can be used, other users have them. This phone's services with long socket paths won't work. Have one removed, then start the phone again" >&2
+}
 # drop_socket_links PREFIX: Darling reaches a socket whose path is too long for Linux through a short link to its directory
-# in /tmp/.x86sim-afu, and removes none (libsystem_kernel's duct.c). So a stop removes those to its own prefix, once that
-# container's darlingserver is gone; the next boot makes what it needs. Other links stay: those phones may run.
-# The folder is shared by all users, as /tmp is. It is opened once, not through a link, and all the rest goes through the
-# open folder; only the user's own links go (the launcher's container.rs does the same). python3 starts in /, not in the
-# folder the user is in.
+# in /tmp/.x86sim-afu-<0 to 15>, the first of them that is this user's, and removes none (libsystem_kernel's duct.c). So a
+# stop removes those to its own prefix, once that container's darlingserver is gone; the next boot makes what it needs.
+# Other links stay: those phones may run. Up to v15 all users shared /tmp/.x86sim-afu, and it still has links of theirs.
+# Another user may have made a folder of such a name, and can put something else in its place at any time. So each is
+# opened once, not through a link, and all the rest goes through the open folder; only the user's own links go. rm and find
+# would look its path up again (the launcher's container.rs does the same as here). python3 starts in /, as it takes modules from the folder it starts in.
 drop_socket_links() {
 	local p=${1%/} real s i
 	real=$(realpath -e "$p" 2>/dev/null) || return 0
 	for i in {1..50}; do
 		for s in /proc/[0-9]*; do ! is_server "${s#/proc/}" "$p" || { sleep 0.1; continue 2; }; done
-		(cd / && python3 - "$p" "$real") <<-'EOF' || echo "   python3 failed: the links of this phone in /tmp/.x86sim-afu stay" >&2
+		(cd / && python3 - "$p" "$real") <<-'EOF' || echo "   python3 failed: the links of this phone in /tmp/.x86sim-afu* stay" >&2
 			import os, sys
 			ours = tuple(d + "/" for d in sys.argv[1:])
-			try:
-			    folder = os.open("/tmp/.x86sim-afu", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-			except OSError:
-			    sys.exit()  # there is none, or something else has its name
-			for name in os.listdir(folder):
+			for n in ("", *(f"-{i}" for i in range(16))):
 			    try:
-			        mine = os.lstat(name, dir_fd=folder).st_uid == os.geteuid()
-			        if mine and (os.readlink(name, dir_fd=folder) + "/").startswith(ours):
-			            os.unlink(name, dir_fd=folder)
+			        folder = os.open("/tmp/.x86sim-afu" + n, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
 			    except OSError:
-			        pass  # no link, or gone meanwhile
+			        continue  # there is none, it is another user's, or something else has its name
+			    try:
+			        # Darling puts none of this user's links into another user's numbered folder
+			        names = os.listdir(folder) if not n or os.fstat(folder).st_uid == os.geteuid() else []
+			    except OSError:
+			        names = []  # its owner has just removed it
+			    for name in names:
+			        try:
+			            mine = os.lstat(name, dir_fd=folder).st_uid == os.geteuid()
+			            if mine and (os.readlink(name, dir_fd=folder) + "/").startswith(ours):
+			                os.unlink(name, dir_fd=folder)
+			        except OSError:
+			            pass  # no link, or gone meanwhile
+			    os.close(folder)
 		EOF
 		return 0
 	done
 }
 do_shutdown() {
+	unwatch_mtlvk || true
 	# a frozen darlingserver can't answer the shutdown: thaw first
 	if [ "$(scope_prop FreezerState)" = frozen ]; then systemctl --user thaw "$SLICE" || true; fi
 	thaw_prev

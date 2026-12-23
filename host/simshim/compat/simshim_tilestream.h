@@ -244,27 +244,28 @@ static inline uint32_t xt_tile_bytes(uint32_t format)
 }
 
 // The tile size of a render pass, what its encoder's tileWidth and tileHeight answer. `width` and `height` are the
-// descriptor's: an app that names a size gets it (or a refusal of the pass by name). Where it names none, the largest
-// tile whose pixels fit 32 KB of tile memory, the smallest native chip's: a pixel holds its colours, or
-// imageblockSampleLength where that is more, in steps of 8 bytes. With one sample the tile is square, as the native
-// path's tile passes are; mtlvk begins a pass that dispatches a tile function with this same size (conn/tile.rs
-// `tile_size`; tile_size.tsv holds both to one list). With more samples it is Borealis's own choice, which has at most
-// 2048 samples a tile (agx_select_tile_size), so 32x16 at four samples.
-static inline void xt_tile_size(const uint32_t formats[XT_TILE_RPD_COLORS], uint32_t samples, uint64_t sample_length,
-                                uint64_t* width, uint64_t* height)
+// descriptor's: an app that names a size gets it (or a refusal by name). Where it names none, the largest tile whose
+// pixels fit its memory. With one sample a pixel that is 32 KB, the smallest native chip's, and a pixel holds its colours,
+// or imageblockSampleLength where that is more, in steps of 8 bytes. The tile is square, as the native path's tile passes
+// are, and mtlvk begins a pass that dispatches a tile function with this same size. With more samples Borealis takes a
+// size of its own whatever a pass asks for, so the answer is its rule (agx_select_tile_size): the colours alone in
+// `memory` bytes, which the driver tells (simshim_features.h shim_tile_memory), and at most 2048 samples a tile, so 32x16
+// at four. The pass then names this size to mtlvk (simshim_tile.m cb_render_encoder), which works out the driver's too
+// (conn/tile.rs `tile_size`); tile_size.tsv holds both to one list.
+static inline void xt_tile_size(const uint32_t formats[XT_TILE_RPD_COLORS], uint32_t samples, uint32_t memory,
+                                uint64_t sample_length, uint64_t* width, uint64_t* height)
 {
 	uint64_t held = 0;
 	if (*width || *height) return;
 	for (int i = 0; i < XT_TILE_RPD_COLORS; i++) held += xt_tile_bytes(formats[i]);
-	if (sample_length > held) held = sample_length < 1024 ? sample_length : 1024;
-	held = (held + 7) / 8 * 8;
 	*width = *height = 16;
 	if (samples <= 1) {
-		if (held * 1024 <= 32768) *width = *height = 32;
+		if (sample_length > held) held = sample_length < 1024 ? sample_length : 1024;
+		if ((held + 7) / 8 * 8 * 1024 <= 32768) *width = *height = 32;
 		return;
 	}
-	if (!held) held = 8;
-	if (samples * 1024 <= 2048 && held * samples * 1024 <= 32768) *width = *height = 32;
-	else if (samples * 512 <= 2048 && held * samples * 512 <= 32768) *width = 32;
+	held = held ? (held + 7) / 8 * 8 * samples : 8 * samples;
+	if (samples * 1024 <= 2048 && held * 1024 <= memory) *width = *height = 32;
+	else if (samples * 512 <= 2048 && held * 512 <= memory) *width = 32;
 }
 #endif

@@ -1378,6 +1378,76 @@ MC_TEST(render, tile_size, "MTLRenderCommandEncoder tileWidth;MTLRenderCommandEn
 	return MC_PASS;
 }
 
+// The same with 2 and 4 samples a pixel and one to three RGBA16Float colours. How much a tile holds then depends on the GPU, so
+// the size is any of Metal's; it is the pass's own if the function runs with it and each thread is at the place it says.
+static NSString* const TILE_SAMPLES_SRC = MC_MSL
+	"kernel void at(imageblock<COLORS, imageblock_layout_implicit> img, ushort2 l [[thread_position_in_threadgroup]],\n"
+	"  uint2 g [[threadgroup_position_in_grid]], constant uint2& size [[buffer(0)]]) {\n"
+	"  COLORS v = img.read(l); uint2 p = g * size + uint2(l); v.a += half4(p.x, p.y, g.x, g.y);\n"
+	"  img.write(v, l, ushort((1 << img.get_num_samples()) - 1)); }\n";
+
+// A half that is no less than 1
+static float tile_half(uint16_t v) {
+	int e = v >> 10 & 31;
+	return e < 15 || v >> 15 ? -1 : (1024 + (v & 1023)) / 1024.0f * (float)(1 << (e - 15));
+}
+
+MC_TEST(render, tile_size_samples, "MTLRenderCommandEncoder tileWidth;MTLRenderCommandEncoder tileHeight;MTLRenderCommandEncoder dispatchThreadsPerTile:") {
+	for (int k = 0; k < 6; k++) {
+		int colours = 1 + k % 3;
+		NSUInteger samples = k < 3 ? 2 : 4;
+		NSString* fields = colours == 1 ? @"half4 a [[color(0)]];" : colours == 2 ? @"half4 a [[color(0)]]; half4 b [[color(1)]];"
+			: @"half4 a [[color(0)]]; half4 b [[color(1)]]; half4 c [[color(2)]];";
+		NSError* err = nil;
+		id<MTLLibrary> lib = mc_lib(dev, [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nstruct COLORS { %@ };\n%@", fields, TILE_SAMPLES_SRC], &err);
+		MC_NOTNIL(lib, err);
+		MTLTileRenderPipelineDescriptor* d = [MTLTileRenderPipelineDescriptor new];
+		d.tileFunction = [lib newFunctionWithName:@"at"];
+		d.rasterSampleCount = samples;
+		d.threadgroupSizeMatchesTileSize = YES;
+		id<MTLTexture> to = mc_tex(dev, MTLPixelFormatRGBA16Float, 64, 48, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+		MTLRenderPassDescriptor* p = [MTLRenderPassDescriptor renderPassDescriptor];
+		for (int i = 0; i < colours; i++) {
+			d.colorAttachments[i].pixelFormat = MTLPixelFormatRGBA16Float;
+			MTLTextureDescriptor* md = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:64 height:48 mipmapped:NO];
+			md.textureType = MTLTextureType2DMultisample; md.sampleCount = samples; md.storageMode = MTLStorageModePrivate; md.usage = MTLTextureUsageRenderTarget;
+			p.colorAttachments[i].texture = [dev newTextureWithDescriptor:md];
+			p.colorAttachments[i].loadAction = MTLLoadActionClear;
+			p.colorAttachments[i].clearColor = MTLClearColorMake(256, 512, 768, 1024);
+			p.colorAttachments[i].storeAction = i ? MTLStoreActionStore : MTLStoreActionMultisampleResolve;
+			p.colorAttachments[i].resolveTexture = i ? nil : to;
+		}
+		id<MTLRenderPipelineState> made = [dev newRenderPipelineStateWithTileDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&err];
+		MC_NOTNIL(made, err);
+		id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+		id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:p];
+		NSUInteger w = re.tileWidth, h = re.tileHeight;
+		uint32_t size[2] = { (uint32_t)w, (uint32_t)h };
+		BOOL known = (w == 32 && (h == 32 || h == 16)) || (w == 16 && h == 16);
+		if (known) {
+			[re setRenderPipelineState:made];
+			[re setTileBytes:size length:sizeof size atIndex:0];
+			[re dispatchThreadsPerTile:MTLSizeMake(w, h, 1)];
+		}
+		[re endEncoding];
+		[detail appendFormat:@"%lux%lu ", (unsigned long)w, (unsigned long)h];
+		MC_CHECK(known && w * h * samples <= 2048, @"%d colours, %lu samples: no tile size", colours, (unsigned long)samples);
+		NSString* e = mc_run(cb);
+		MC_CHECK(!e, @"%d colours, %lu samples: %@", colours, (unsigned long)samples, e);
+		uint16_t px[64 * 4];
+		for (int y = 0; y < 48; y++) {
+			[to getBytes:px bytesPerRow:sizeof px fromRegion:MTLRegionMake2D(0, y, 64, 1) mipmapLevel:0];
+			for (int x = 0; x < 64; x++) {
+				const float want[4] = { 256 + x, 512 + y, 768 + (int)(x / w), 1024 + (int)(y / h) };
+				for (int i = 0; i < 4; i++)
+					MC_CHECK(tile_half(px[4 * x + i]) == want[i], @"%d colours, %lu samples: (%d, %d) channel %d is %g", colours,
+					         (unsigned long)samples, x, y, i, tile_half(px[4 * x + i]));
+			}
+		}
+	}
+	return MC_PASS;
+}
+
 // The threadgroup memory of a pass's tiles, which is one memory over all encoders of a parallel encoder. The first one keeps
 // a number for each pixel there and adds it to the colour. The second one only sets a length, or adds the number again: this
 // stack does not carry the memory from the one to the other, so the command buffer has to fail and name the argument. It

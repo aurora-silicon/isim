@@ -394,6 +394,125 @@ MC_TEST(compute, visible_function_table, "MTLComputePipelineDescriptor setLinked
 	return MC_PASS;
 }
 
+// Two visible functions in a table of a pipeline state of their own, *p.
+static id<MTLVisibleFunctionTable> vft_and_pipeline(id<MTLDevice> dev, id<MTLComputePipelineState>* p, NSError** err)
+{
+	id<MTLLibrary> l = mc_lib(dev, SRC_VFT, err);
+	id<MTLFunction> twice = [l newFunctionWithName:@"vf_twice"], plus9 = [l newFunctionWithName:@"vf_plus9"];
+	if (!twice || !plus9) return nil;
+	MTLComputePipelineDescriptor* pd = [MTLComputePipelineDescriptor new];
+	pd.computeFunction = [l newFunctionWithName:@"vf_call"];
+	MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+	lf.functions = @[ twice, plus9 ];
+	pd.linkedFunctions = lf;
+	*p = [dev newComputePipelineStateWithDescriptor:pd options:MTLPipelineOptionNone reflection:nil error:err];
+	MTLVisibleFunctionTableDescriptor* vd = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
+	vd.functionCount = 2;
+	id<MTLVisibleFunctionTable> t = [*p newVisibleFunctionTableWithDescriptor:vd];
+	[t setFunction:[*p functionHandleWithFunction:twice] atIndex:0];
+	[t setFunction:[*p functionHandleWithFunction:plus9] atIndex:1];
+	return t;
+}
+// A committed command buffer that runs `p` on 0, 1, 2 … in *a, with `t` bound beside it.
+static id<MTLCommandBuffer> vft_commit(id<MTLDevice> dev, id<MTLComputePipelineState> p, id<MTLVisibleFunctionTable> t, id<MTLBuffer>* a)
+{
+	const int n = 256;
+	*a = mc_buf(dev, n * 4);
+	for (int i = 0; i < n; i++) ((int32_t*)(*a).contents)[i] = i;
+	id<MTLCommandBuffer> cb = [mc_queue(dev) commandBuffer];
+	id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+	[ce setComputePipelineState:p];
+	[ce setBuffer:*a offset:0 atIndex:0];
+	[ce setVisibleFunctionTable:t atBufferIndex:1];
+	[ce dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+	[ce endEncoding];
+	[cb commit];
+	return cb;
+}
+// Waits for it. nil: it has the kernel's results, or *failed with an error of Metal's; else what is wrong.
+static NSString* vft_either(id<MTLCommandBuffer> cb, id<MTLBuffer> a, int (^want)(int), BOOL* failed)
+{
+	[cb waitUntilCompleted];
+	*failed = cb.status == MTLCommandBufferStatusError;
+	if (*failed) return [cb.error.domain isEqual:MTLCommandBufferErrorDomain] ? nil : [NSString stringWithFormat:@"failed with %@", cb.error];
+	if (cb.status != MTLCommandBufferStatusCompleted || cb.error) return [NSString stringWithFormat:@"status %lu, %@", (unsigned long)cb.status, cb.error];
+	for (int i = 0; i < 256; i++)
+		if (((int32_t*)a.contents)[i] != want(i))
+			return [NSString stringWithFormat:@"a[%d] = %d, want %d", i, ((int32_t*)a.contents)[i], want(i)];
+	return nil;
+}
+
+// A table that outlives its pipeline state: the app lets go of the pipeline state and its handles, keeps the table, and binds
+// it beside a kernel that has no table. What a device does with it is not documented and not known here, so either is right:
+// the kernel's results, or a command buffer that failed with an error of Metal's. Never right: a Metal that is gone for the
+// next command buffer, or for the other apps.
+MC_TEST(compute, table_outlives_pipeline, "MTLComputePipelineState newVisibleFunctionTableWithDescriptor:;"
+        "MTLComputeCommandEncoder setVisibleFunctionTable:atBufferIndex:;MTLCommandBuffer error") {
+	NSError* err = nil;
+	id<MTLComputePipelineState> plain = mc_cps(dev, MC_MSL
+		@"kernel void vf_none(device int* a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] = 3 * a[i] + 1; }\n",
+		@"vf_none", &err);
+	MC_NOTNIL(plain, err);
+	int (^want)(int) = ^int(int i) { return 3 * i + 1; };
+	id<MTLVisibleFunctionTable> t = nil;
+	@autoreleasepool {
+		id<MTLComputePipelineState> p = nil;
+		t = vft_and_pipeline(dev, &p, &err);
+		MC_NOTNIL(t, err);
+	}
+	// (a whole command buffer: what let go of the pipeline state has arrived everywhere when it is done)
+	NSString* e = vft_dispatch(dev, plain, nil, want);
+	MC_CHECK(!e, @"with no table: %@", e);
+
+	id<MTLBuffer> a = nil;
+	id<MTLCommandBuffer> cb = vft_commit(dev, plain, t, &a);
+	BOOL failed = NO;
+	e = vft_either(cb, a, want, &failed);
+	MC_CHECK(!e, @"%@", e);
+	[detail appendString:failed ? [@"the command buffer fails: " stringByAppendingString:cb.error.localizedDescription] : @"the table is taken"];
+	e = vft_dispatch(dev, plain, nil, want);
+	MC_CHECK(!e, @"; the next command buffer: %@", e);
+	return MC_PASS;
+}
+
+// The app lets go of the pipeline state right after the commit, while the command buffer that binds its table is on its way: 50
+// times, each at a moment of its own, or as many as 8 seconds have. Either is right each time, as above; what must not happen is
+// that Metal goes with it. Where all rounds end the same way, the moment was most likely never met.
+MC_TEST(compute, table_bound_as_pipeline_goes, "MTLComputePipelineState newVisibleFunctionTableWithDescriptor:;"
+        "MTLComputeCommandEncoder setVisibleFunctionTable:atBufferIndex:;MTLCommandBuffer error") {
+	NSError* err = nil;
+	id<MTLComputePipelineState> plain = mc_cps(dev, MC_MSL
+		@"kernel void vf_none(device int* a [[buffer(0)]], uint i [[thread_position_in_grid]]) { a[i] = 3 * a[i] + 1; }\n",
+		@"vf_none", &err);
+	MC_NOTNIL(plain, err);
+	int (^want)(int) = ^int(int i) { return 3 * i + 1; };
+	enum { ROUNDS = 50 };
+	int fails = 0, round = 0;
+	CFAbsoluteTime until = CFAbsoluteTimeGetCurrent() + 8;
+	for (; round < ROUNDS && CFAbsoluteTimeGetCurrent() < until; round++) {
+		@autoreleasepool {
+			id<MTLVisibleFunctionTable> t = nil;
+			id<MTLBuffer> a = nil;
+			id<MTLCommandBuffer> cb = nil;
+			@autoreleasepool {
+				id<MTLComputePipelineState> p = nil;
+				t = vft_and_pipeline(dev, &p, &err);
+				MC_CHECK(t, @"round %d: no table: %@", round, err);
+				cb = vft_commit(dev, plain, t, &a);
+				usleep(round * 20);
+			}
+			BOOL failed = NO;
+			NSString* e = vft_either(cb, a, want, &failed);
+			MC_CHECK(!e, @"round %d: %@", round, e);
+			fails += failed;
+		}
+	}
+	NSString* e = vft_dispatch(dev, plain, nil, want);
+	MC_CHECK(!e, @"the next command buffer: %@", e);
+	[detail appendFormat:@"%d of %d command buffers fail", fails, round];
+	return MC_PASS;
+}
+
 // Pipeline-independent function handles (Metal 3): one handle of vf_twice, made with
 // MTLFunctionOptionPipelineIndependent, from the device, in the tables of two pipeline states that link it in different
 // places; vf_plus9, made without the option, has none.

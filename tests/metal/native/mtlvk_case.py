@@ -39,7 +39,7 @@ class MtlvkCase(unittest.TestCase):
         if not {"MTLVK_DEVICE_ID", "MTLVK_DEVICE", "ISIM_AGX_ICD"} & env.keys():
             env["MTLVK_DEVICE_ID"] = "cpu"
         with open(self.log, "wb") as out:
-            p = subprocess.Popen([MTLVK, d / "s"], env=env, stdout=out, stderr=out)
+            p = self.process = subprocess.Popen([MTLVK, d / "s"], env=env, stdout=out, stderr=out)
         self.addCleanup(p.wait)
         self.addCleanup(p.kill)
         self.sock = socket.socket(socket.AF_UNIX)

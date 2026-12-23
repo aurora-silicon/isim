@@ -42,6 +42,51 @@ extern int VKMTLTileSample(uint64_t ask, uint64_t* sample);
 extern vkmtl_client* VKMTLClientEnter(vkmtl_client* client);
 extern void VKMTLClientGone(vkmtl_client* client);
 
+extern pid_t x86_xpc_connection_get_pid(xpc_connection_t c) __asm__("_xpc_connection_get_pid");
+extern void x86_xpc_dictionary_get_audit_token(xpc_object_t e, audit_token_t* token) __asm__("_xpc_dictionary_get_audit_token");
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void* buffer, int size);  // <libproc.h> is not in the iOS SDK
+extern int proc_name(int pid, void* buffer, uint32_t size);
+
+// x86Sim: a program that outlived the metalhostd it was talking to (killed, or gone with mtlvk). libxpc brings its next
+// message to this one, which has none of the program's objects. So the message is refused:
+// - deleteObject, which has no answer, is dropped: the object is gone anyway. The connection stays, as cancelling it would
+//   throw away what the program sent right after, unseen: maybe a command buffer that it waits for.
+//   For any other message the connection is cancelled.
+// - A program that waits for the answer gets an error, and MTLSimDriver aborts it ("Connection to SimMetalHost ... was
+//   lost"). It is started again and has Metal, or software drawing.
+// - A program that sent a message without an answer learns nothing. backboardd sent a command buffer that way, waited for its
+//   end, and the screen was frozen until the phone was started again. So such a program is ended here
+//   (vkmtl_refused_ends, vkmtl_client.h). This is meant for a program whose second connection said hello and found no
+//   application, too: what it sent is lost just the same.
+// - Only the sender itself: the message's audit token has its pid and the pid's version, which a later process with the
+//   same pid does not have.
+// tvOS and watchOS have no guard while metalhostd serves (see patch_entry): there the screen can freeze as before.
+static uint32_t pid_version(pid_t pid) {  // 0: no such process
+	struct { uint8_t uuid[16]; uint64_t id, parent; int32_t version, parent_version; uint64_t reserved[2]; } of = { 0 };
+	enum { UNIQUE_IDENTIFIER = 17 };  // PROC_PIDUNIQIDENTIFIERINFO
+	return proc_pidinfo(pid, UNIQUE_IDENTIFIER, 0, &of, sizeof of) == (int)sizeof of ? (uint32_t)of.version : 0;
+}
+static bool refuse(xpc_connection_t r, xpc_object_t e) {  // whether the connection is cancelled
+	const uint64_t type = xpc_dictionary_get_uint64(e, "messageType");
+	audit_token_t token = { { 0 } };
+	x86_xpc_dictionary_get_audit_token(e, &token);
+	const pid_t pid = (pid_t)token.val[5];
+	xpc_object_t answer = xpc_dictionary_create_reply(e);  // NULL: the sender waits for none
+	const bool waits = answer != NULL;
+	if (!waits && type == VKMTL_DELETE_OBJECT) return false;
+	const pid_t peer = x86_xpc_connection_get_pid(r);
+	xpc_connection_cancel(r);
+	if (answer) xpc_release(answer);
+	if (waits) return true;
+	char name[64] = "";
+	proc_name(pid, name, sizeof name);
+	const bool ends = vkmtl_refused_ends(type, waits, pid, peer, getpid(), token.val[7], pid_version(pid));
+	const int failed = ends && kill(pid, SIGKILL) ? errno : 0;
+	fprintf(stderr, "metalhostd: pid %d (%s) would wait forever for its refused messageType %llu: %s\n", pid, name, type,
+		!ends ? "not ended, as it is gone or another process sent it" : failed ? strerror(failed) : "ended, so that it starts again");
+	return true;
+}
+
 #define RT_MTLSIMIMPL "/System/Library/PrivateFrameworks/MTLSimImplementation.framework/MTLSimImplementation"
 
 #if defined(__arm64__)
@@ -50,9 +95,7 @@ extern void VKMTLClientGone(vkmtl_client* client);
 // pointer (+0x10) only in the connection's init message ("connectionType"). A secondary connection's init names its
 // primary's "processRef"; when MTLSimGlobalContext has no application for it, the pointer stays NULL and the next
 // command (deleteObject, newObjectCommand_DEPRECATED, ...) reads through it: metalhostd SIGSEGV (guest NULL read in
-// MTLSimImplementation) and every client loses Metal. Instead such a connection is cancelled (the
-// client sees XPC_ERROR_CONNECTION_INVALID) and logged.
-extern pid_t x86_xpc_connection_get_pid(xpc_connection_t c) __asm__("_xpc_connection_get_pid");
+// MTLSimImplementation) and every client loses Metal. Instead such a message is refused (refuse, above) and logged.
 static void (*real_set_event_handler)(xpc_connection_t, xpc_handler_t);
 // x86Sim: whose work it is, and when an app is gone (vkmtl_client.h). An app's process is gone, however it ended, or has
 // let go of its device: then its connections end, and each one's last event is XPC_ERROR_CONNECTION_INVALID.
@@ -124,8 +167,8 @@ static void answer_tile_sample(xpc_connection_t r, xpc_object_t e) {
 // answers on the connection's own queue: one after the other for a whole app, also when several of its threads ask at once.
 // Message 51 is the same request with the same answer, given from a worker queue of MTLSimImplementation's own, one for
 // each request (docs/protocols/METAL.md); MTLSimDriver sends it for shared event waits only. The thread that asks waits for
-// its answer either way, so what it does next still comes after its pipeline. Pipelines with a completion handler still
-// come one after the other (measured: 12 of 200 ms each take 2.5 s, and 0.33 s from 12 threads).
+// its answer either way, so what it does next still comes after its pipeline. Those with a completion handler come from
+// several threads too (libsimshim, simshim_pipelines.m).
 // No more than VKMTL_PLACES do so at once (vkmtl_places.h says why). The others keep message 12.
 //
 // A server aborts at a message it does not know, so all of them keep 12 where this runtime's does not answer 51. MTLSimDriver
@@ -173,6 +216,7 @@ static void pipeline_on_worker(xpc_object_t e) {
 }
 static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 	xpc_handler_t hc = for_client(h);  // MRC: kept for the connection's lifetime
+	__block bool dropped = false;      // a message, which the log says once for each connection
 	real_set_event_handler(c, ^(xpc_object_t e) {
 		if (xpc_get_type(e) != XPC_TYPE_DICTIONARY) { hc(e); return; }
 		xpc_connection_t r = xpc_dictionary_get_remote_connection(e);
@@ -181,9 +225,12 @@ static void guarded_set_event_handler(xpc_connection_t c, xpc_handler_t h) {
 		void** ctx = r ? (void**)xpc_connection_get_context(r) : NULL;
 		const bool init = xpc_dictionary_get_value(e, "connectionType") != NULL;
 		if (ctx && !ctx[2] && !init) {
-			fprintf(stderr, "metalhostd: pid %d messageType %llu on a connection without an application context: cancelled\n",
-				x86_xpc_connection_get_pid(r), xpc_dictionary_get_uint64(e, "messageType"));
-			xpc_connection_cancel(r);
+			const pid_t pid = x86_xpc_connection_get_pid(r);  // (before the connection is cancelled)
+			const bool cancelled = refuse(r, e);
+			if (cancelled || !dropped)
+				fprintf(stderr, "metalhostd: pid %d messageType %llu on a connection without an application context: %s\n", pid,
+					xpc_dictionary_get_uint64(e, "messageType"), cancelled ? "cancelled" : "dropped");
+			dropped |= !cancelled;
 			return;
 		}
 		pipeline_on_worker(e);
@@ -258,8 +305,8 @@ int main(int argc, char** argv) {
 		NSArray* names = [@(names_env ?: "com.apple.metal.simulator") componentsSeparatedByString:@","];
 		id<MTLDevice> dev = VKMTLCreateSystemDefaultDevice();
 		if (!dev) {
-			// x86Sim: no mtlvk (not started, or it died): keep the service names but cancel every client connection
-			// at once, so MTLSimDriver reports no device and CoreAnimation/apps use their software paths instead of
+			// x86Sim: no mtlvk (not started, or it died): keep the service names but refuse every client's first
+			// message, so MTLSimDriver reports no device and CoreAnimation/apps use their software paths instead of
 			// waiting on a service that never answers. mtlvk is looked for again every 10 s; when it is back we exit
 			// and launchd starts a serving metalhostd on the next lookup (processes already running stay software).
 			fprintf(stderr, "metalhostd: no device (is mtlvk running?): refusing clients\n");
@@ -269,9 +316,10 @@ int main(int argc, char** argv) {
 				if (!l) continue;
 				xpc_connection_set_event_handler(l, ^(xpc_object_t peer) {
 					if (xpc_get_type(peer) == XPC_TYPE_CONNECTION) {
-						xpc_connection_set_event_handler(peer, ^(xpc_object_t e) { (void)e; });
+						xpc_connection_set_event_handler(peer, ^(xpc_object_t e) {
+							if (xpc_get_type(e) == XPC_TYPE_DICTIONARY) refuse(peer, e);
+						});
 						xpc_connection_resume(peer);
-						xpc_connection_cancel(peer);
 					}
 				});
 				xpc_connection_resume(l);

@@ -303,7 +303,8 @@ layout in which every field Apple's kernel writes has room and no two fields ove
   command may have its pipeline state from the CPU and its draw from a kernel.
 * A stage-in region is in the memory too, where section 4 has it: a kernel's barrier calls leave the CPU's, its `reset`
   drops it, and its `set_stage_in_region` replaces it. A command that has none runs with none: neither the encoder's nor
-  the command's before it (read from the layout, where each command has its own words; `icb_region` checks it).
+  the command's before it (each command has its own words; `icb_region` on M3 Pro,
+  A18 Pro and M5 Pro, 23 December 2026).
 * What none of the allowed kernel calls writes stays beside the memory: per-command render state, a draw's `setBarrier`
   and an indexed draw. The last has the word `0x43505544` where the Index List begins, which a kernel's `draw_primitives`
   overwrites.

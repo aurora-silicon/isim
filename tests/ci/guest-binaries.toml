@@ -14,6 +14,7 @@ name = "simshim"
 build = "build/mac-build-arm64-shims.sh simshim (X86SIM_PLATFORM=ios|tvos|watchos|xros)"
 binaries = ["host/simshim/arm64*/compat/libsimshim.dylib"]
 sources = ["host/simshim/compat/*.[chm]", "host/simshim/diag/oslogdiag.m", "host/simshim/diag/diagpath.h",
+  "host/metalhostd/vkmtl_copy.h", "host/metalhostd/vkmtl_failtime.h", "host/metalhostd/vkmtl_fault.h",
   "host/metalhostd/vkmtl_ibcarry.h", "host/metalhostd/vkmtl_sparse_carrier.h", "host/metalhostd/vkmtl_sparse_shim.h",
   "linux/arm64jit/third_party/lzfse/*.[ch]"]
 

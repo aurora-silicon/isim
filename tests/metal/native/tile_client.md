@@ -25,7 +25,7 @@ Metal's own answer, NO.
 | `setRenderPipelineState:` with a tile state | MetalSerializer's own command (0x74, the state's `pipelineRef`) | binds the `VKMTLRenderPipelineState`, which is marked as a tile state; the encoder remembers it | `C_RE_PIPELINE` | - |
 | `setTileBuffer:` / `setTileBuffers:` / `setTileBufferOffset:` / `setTileBytes:` / `setTileTexture:` / `setTileTextures:` / `setTileSamplerState:` (four forms) | writes an `XT_*` command into the render stream | records it on the encoder (`vk_tile_record`: the last bind of each slot; an offset moves the buffer recorded there) | at the next tile dispatch: stage 4 binds | nothing: the bind is kept |
 | `setThreadgroupMemoryLength:offset:atIndex:` | `XT_TGMEM`, behind `XT_PASS` if it is the encoder's first use of tile memory | native: sends it at once, as draws read it too; plain: records it, and at the next tile dispatch sends it. An encoder that goes on with a pass (a parallel render encoder's later ones, a resumed Metal 4 pass) and sets one after an earlier encoder of the pass did sends 0 as the length: mtlvk then refuses by name what takes the argument, and an encoder that only sets one runs | native: kept for the tile dispatches and draws behind it, in 16-byte steps; a driver without DISPATCH version 4 has already refused the pipeline (`tile.md`). Plain: `TILE_PIPELINE_ERROR` | an encoder that only sets it completes; a tile dispatch whose argument is outside the pass's `threadgroupMemoryLength` fails its command buffer by name |
-| `dispatchThreadsPerTile:` with a tile state bound | `XT_PASS` before the encoder's first use of tile memory, if its pass names a tile size or length; `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
+| `dispatchThreadsPerTile:` with a tile state bound | `XT_PASS` before the encoder's first use of tile memory, if its pass names a tile size or length or has several samples a pixel; `XT_DISPATCH` | `vk_tile_send`: every slot set since the last dispatch, through its own `setTile*` / `setThreadgroupMemoryLength:offset:atIndex:` calls, then `dispatchThreadsPerTile:` | `C_RE_DISPATCH_TILE` (98): the tile function runs | the pixels |
 | `dispatchThreadsPerTile:` with no tile state bound | `XT_DISPATCH` | refuses: "dispatchThreadsPerTile:{w, h, d}: no tile render pipeline is bound", `VKMTL_C_RE_REFUSE` (94) | fails the command buffer with the text | the command buffer fails with that error; none of its work runs |
 | `requiredThreadsPerTileThreadgroup` | a tile state: the descriptor's; any other: `{0, 0, 0}` | - | - | `{0, 0, 0}`: this runtime's descriptor has no `requiredThreadsPerThreadgroup`, and a nonzero one is refused by name |
 | `threadgroupSizeMatchesTileSize` | Metal's own initializer keeps it | - | - | the descriptor's |
@@ -65,7 +65,7 @@ encoder is libsimshim's own and answers by the same function.
 
 - A descriptor that names `tileWidth` and `tileHeight` gets them. mtlvk takes 16x16 and 32x32 and refuses a pass with
   another size by name.
-- Otherwise 32x32 where a pixel holds at most 32 bytes, else 16x16. A pixel holds its colours, or the pass's
+- Otherwise, with one sample a pixel, 32x32 where a pixel holds at most 32 bytes, else 16x16. A pixel holds its colours, or the pass's
   `imageblockSampleLength` where that is more, in steps of 8 bytes. In tile memory a packed 16-bit format takes 6 or 8
   bytes, RGB10A2Uint 8, and R8Unorm_sRGB and RG8Unorm_sRGB 4 (`xt_tile_bytes`).
 
@@ -86,12 +86,30 @@ M5, and 32x16 on an M3 or M4. `tile_size.tsv` holds both ends to one list, and t
 each size. For every set of three formats and 800,000 random sets of up to eight, the answer was no larger than the tile
 of Borealis's layout, with 32 KB and with 64 KB of tile memory (`agx_tilebuffer.c` of Mesa a99e6baf, on the host).
 
-With more than one sample the answer is Borealis's own choice with 32 KB of tile memory: at most 32x32 at two samples,
-32x16 at four, 16x16 at eight. mtlvk begins a pass that uses its tiles with the same size. An M5 has 64 KB and can take a
-larger one of its own; where the two differ, a tile function that runs as a draw is refused by name (`tile.md`).
+With more than one sample a pixel Borealis takes a size of its own, whatever a pass asks for, and the answer is that size:
+the largest of 32x32, 32x16 and 16x16 whose colours fit the tile memory, with at most 2048 samples in a tile. So it is at most
+32x32 at two samples, 32x16 at four, 16x16 at eight. The tile memory differs: 64 KB on an M5, 48 KB on an M3 Pro, M4 or A18
+Pro with a kernel that offers it, else 32 KB. The driver says which (`isim_tile_memory`), mtlvk tells the client in its reply
+to HELLO, and both work the size out from that one number. A driver that does not say counts as 32 KB. Three RGBA16Float
+colours with two samples make 32x32 in 48 KB or more and 32x16 in 32. `imageblockSampleLength` changes nothing here, as
+Borealis reserves no more than the colours.
+
+Such a pass names the size its encoder answered to mtlvk, in `XT_PASS` with what the app's descriptor names. mtlvk cannot
+tell by itself: a libsimshim from before this, or one that carries nothing (`X86SIM_CARRY=0`), knows of no tile memory and
+answers for 32 KB. The first names no size, and mtlvk counts on 32 KB there (`open_sizes`). In a pass whose driver has larger
+tiles a function with a barrier then runs in threadgroups of the size the app was told, and one that runs as a draw is refused.
+That older libsimshim also answered a smaller tile for an `imageblockSampleLength` larger than the pass's colours. mtlvk does not
+follow it there, so a function with a barrier misses part of each tile. The two belong to one build: mtlvk's log says once that
+libsimshim named no size and is probably older (`older_client`).
+For every set of three of nine formats and 400,000 random sets of up to eight, at two, four and eight samples and with each of
+the three sizes of memory, the answer was the tile of Borealis's layout (`agx_tilebuffer.c`, on the host). One case is left
+where the two can differ: where Borealis keeps a pass's colours in memory instead of in the tile (more than 8 bytes a sample,
+loaded, on an M4 or A18 Pro), its tile can be larger. A tile function that runs as a draw is then refused by name (`tile.md`).
 
 Which sizes macOS answers has not been read from a Mac. A dispatch of another size than the pass's is refused by
-Borealis by name ("threadsPerTile is not the pass's tile size").
+Borealis by name, and the app's error has the pass's own size ("threadsPerTile is not the pass's tile size, 32x16"). Apple's
+Metal Feature Set Tables (October 2026) allow tiles of at most 32x32 at one and two samples, 32x16 at four and 16x16 at
+eight, which are the limits above. How many bytes a pixel macOS puts into a tile before it takes a smaller one they do not say.
 
 Gap: the tile state's `maxTotalThreadsPerThreadgroup` is the runtime's (0).
 

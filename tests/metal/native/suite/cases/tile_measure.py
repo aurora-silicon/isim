@@ -3,7 +3,9 @@ build.py OUT --family tile_measure. The checks named past_* expect one of the po
 and a mismatch leaves what was read in the run's dumps. The other checks have to pass.
 
   tile_measure_larger   a colour attachment larger than the pass, loaded and cleared
-  tile_measure_reread   the thread's own colour and struct after it stored them, in the same dispatch"""
+  tile_measure_reread   the thread's own colour and struct after it stored them, in the same dispatch
+  tile_measure_partial  whether every thread past the edge of a multisampled pass runs, once. The driver refuses a function that
+                        stores to memory there (tile.md), so this needs a test driver without that check"""
 from struct import pack
 
 import case as C
@@ -35,6 +37,15 @@ kernel void @FN@(imageblock<IB, imageblock_layout_explicit> img, ushort2 lid [[t
                  const device ushort2 *own [[buffer(1)]]) {
     img.data(lid)->n = 1u + at.x + (at.y << 16);
     out[at.y * 64u + at.x] = img.data(own[lid.y * 32u + lid.x])->n;
+}
+"""
+
+
+COUNT = """
+struct IB { float4 color [[color(0)]]; };
+kernel void @FN@(imageblock<IB, imageblock_layout_implicit> img, ushort2 lid [[thread_position_in_threadgroup]],
+                 uint2 at [[thread_position_in_grid]], device atomic_uint *out [[buffer(0)]]) {
+    atomic_fetch_add_explicit(&out[at.y * 64u + at.x], 1u, memory_order_relaxed);
 }
 """
 
@@ -95,4 +106,22 @@ def reread():
     return c
 
 
-CASES = [larger, reread]
+def partial(n):
+    def build():
+        c = Case(f"tile_measure_partial_{n}x", "modern", f"MEASURES which threads run past the edge of a 47x49 pass with {n} samples a "
+                 "pixel: each of the pass's whole tiles counts at its own place, and past_threads expects one everywhere", W, H)
+        fn = c.function(COUNT, "tile")
+        c.apple("tile_render", tile_function=fn, color_attachments=[{"pixel_format": FMT}], raster_sample_count=n,
+                threadgroup_size_matches_tile_size=True)
+        t, out = c.texture(FMT, W, H, samples=n), c.buffer(bytes(4 * SIDE * SIDE))
+        size = {2: (TILE, TILE), 4: (32, 16)}[n]
+        c.commit(target_pass(t, W, H, clear=COLOUR, samples=n), wire.pipeline(c.tile_pipeline(fn, [FMT], samples=n)),
+                 wire.buffer(wire.TILE_STAGE, 0, out), wire.dispatch_tile(*size), wire.end())
+        once = lambda x, y: pack("<I", 1)
+        judge(c, "threads", once, once, out=out)
+        return c
+    build.__name__ = f"partial_{n}x"
+    return build
+
+
+CASES = [larger, reread, partial(2), partial(4)]

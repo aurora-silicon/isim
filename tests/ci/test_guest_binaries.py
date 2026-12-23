@@ -127,13 +127,13 @@ class GuestBinaries(unittest.TestCase):
         self.bad("built from other sources")
 
     def test_compile_and_link_apart(self):
-        """each clang call of the shims script compiles or links: one that does both names its object at random, which
+        """each clang call of the shims script compiles, links or only preprocesses (-E): one that does both names its object at random, which
         reaches a -g binary's debug map (no two builds match), and ccache doesn't keep it"""
         with open(os.path.join(HERE, "../../build/mac-build-arm64-shims.sh")) as f:
             text = re.sub(r"(?m)^\s*#.*$", "", f.read()).replace("\\\n", " ")
         calls = [c for c in re.split(r"&&|[;|\n]", text) if re.search(r"(\$CC|\bclang|\bcc) ", c)]
         self.assertGreater(len(calls), 40)
-        self.assertEqual([c.strip() for c in calls if re.search(r"[\w}/]\.[cm]\b", c) and " -c " not in c], [])
+        self.assertEqual([c.strip() for c in calls if re.search(r"[\w}/]\.[cm]\b", c) and " -c " not in c and " -E " not in c], [])
 
     def test_include_that_no_group_lists(self):
         self.put("host/two/two.h", "#define TWO 2\n")

@@ -871,7 +871,9 @@ class HelperTests(unittest.TestCase):
             opts, _ = self.capture(True, ACCEPT + " TC TR TMS", samples)
             self.assertEqual(opts, {"matches": True, "helper": True})
             self.assertEqual(tile.dispatch_record(opts), b"\x01\x03")
-            opts, _ = self.capture(False, ACCEPT + " TC TR TMS", samples)
+            with self.assertRaisesRegex(ValueError, "would run twice"):
+                self.capture(False, ACCEPT + " TC TR TMS", samples)
+            opts, _ = self.capture(False, ACCEPT + " TC TR TMS TM1", samples)
             self.assertEqual((opts, tile.dispatch_record(opts)), ({"matches": True, "plain": True}, b"\x01\x01"))
         # And in every layer.
         for samples, record in ((1, b"\x02\x07"), (4, b"\x01\x07")):

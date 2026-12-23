@@ -55,8 +55,8 @@ pub(super) struct TilePass {
     pub threadgroup: u32,
 }
 
-/// The most threadgroup memory a pass may ask for here: the whole tile buffer of the smallest native
-/// chip (drm/aurora max_tile_buffer), of which the driver takes the imageblock's part.
+/// The most threadgroup memory a pass may ask for here, and what its tiles hold with one sample a pixel: the whole tile
+/// buffer of the smallest native chip (drm/aurora max_tile_buffer), of which the driver takes the imageblock's part.
 const TILE_BUFFER: u64 = 32768;
 /// The most samples a tile has where a pixel has several (mesa agx_select_tile_size).
 const TILE_SAMPLES: u64 = 2048;
@@ -95,27 +95,44 @@ fn tile_bytes(format: PixelFormat) -> u32 {
 }
 
 /// The tile a render encoder answers for a pass of `samples` a pixel that names no size, as libsimshim works it out
-/// (simshim_tilestream.h `xt_tile_size`): the largest whose pixels fit 32 KB, each sample holding its colours or the
-/// pass's imageblockSampleLength, whichever is more; 32 x 16 pixels only with several samples, of which it holds 2048.
-fn tile_size(formats: &[PixelFormat], samples: u32, sample: u64) -> [u32; 2] {
-    let (colors, samples) = (formats.iter().map(|&f| tile_bytes(f)).sum::<u32>(), u64::from(samples.max(1)));
-    let held = sample.max(u64::from(colors)).div_ceil(8).max(u64::from(samples > 1)).saturating_mul(8);
-    let fits = |pixels: u64| {
-        held.saturating_mul(samples * pixels) <= TILE_BUFFER && (samples == 1 || samples * pixels <= TILE_SAMPLES)
-    };
-    match samples {
-        _ if fits(32 * 32) => [32, 32],
-        2.. if fits(32 * 16) => [32, 16],
-        _ => [16, 16],
+/// (simshim_tilestream.h `xt_tile_size`): the largest whose pixels fit. With one sample that is 32 KB, a pixel holding its
+/// colours or the pass's imageblockSampleLength, whichever is more: the driver begins such a pass with the size it is given.
+/// With several samples the driver takes a size of its own, so this is its rule: the colours alone in `memory` bytes
+/// (offers.rs `tile_memory`), at most 2048 samples, and 32 x 16 pixels too.
+fn tile_size(formats: &[PixelFormat], samples: u32, sample: u64, memory: u32) -> [u32; 2] {
+    let (colors, samples) = (u64::from(formats.iter().map(|&f| tile_bytes(f)).sum::<u32>()), u64::from(samples.max(1)));
+    if samples == 1 {
+        let held = sample.max(colors).div_ceil(8).saturating_mul(8);
+        return if held.saturating_mul(32 * 32) <= TILE_BUFFER { [32, 32] } else { [16, 16] };
     }
+    let held = samples * colors.max(1).div_ceil(8) * 8;
+    let fits = |pixels: u64| held * pixels <= u64::from(memory) && samples * pixels <= TILE_SAMPLES;
+    if fits(32 * 32) {
+        [32, 32]
+    } else if fits(32 * 16) {
+        [32, 16]
+    } else {
+        [16, 16]
+    }
+}
+
+/// The size that the encoder of a pass answered which names none, and the size that the driver's tiles have. libsimshim names
+/// the one it answered where the pass has several samples a pixel, by the tile memory it was told of (HELLO). A pass that
+/// names none there comes from an older one, which counted on 32 KB (`older_client`).
+fn open_sizes(formats: &[PixelFormat], samples: u32, sample: u64, memory: u32) -> [[u32; 2]; 2] {
+    [TILE_BUFFER as u32, memory].map(|memory| tile_size(formats, samples, sample, memory))
 }
 
 /// The tiles of a render pass that leaves their size open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Open {
-    /// What its encoder answered (`tile_size`).
+    /// What its encoder answered (`open_sizes`).
     pub size: [u32; 2],
+    /// The driver's own.
+    pub driver: [u32; 2],
     pub samples: u32,
+    /// The bytes a tile holds.
+    pub memory: u32,
     /// Its commands go by that size, and the driver, or `pass_requirements`, would not come to it alone: with one sample
     /// a pixel for 16 x 16 pixels, with several always.
     pub needed: bool,
@@ -123,20 +140,31 @@ pub(super) struct Open {
 
 /// What a render pass has that leaves its tile size open. Its commands go by the size where the first tile dispatch behind
 /// it names it, or it has none and sets threadgroup memory, which its fragment functions share by the tile. `rest` holds
-/// the `count` commands behind the pass's own, and `sample` its imageblockSampleLength. Without either nothing sees the
-/// size, and the pass keeps the driver's. With several samples a pixel any tile dispatch goes by it: a kernel of one has a
-/// threadgroup for each tile, whatever size it names itself.
-pub(super) fn open_tile(pass: &RenderPassDescriptor, sample: u64, rest: &[u8], count: u32) -> Open {
-    let textures = || pass.color_attachments.iter().filter_map(|a| a.texture.as_ref());
-    let formats: Vec<_> = textures().map(|t| t.descriptor().pixel_format).collect();
-    let samples = textures().map(|t| t.descriptor().sample_count).max().unwrap_or(1).max(1);
-    let size = tile_size(&formats, samples, sample);
+/// the `count` commands behind the pass's own, `sample` its imageblockSampleLength, and `memory` the tile memory of a pass
+/// with several samples. Without either nothing sees the size, and the pass keeps the driver's. With several samples a pixel
+/// any tile dispatch goes by it: a kernel of one has a threadgroup for each tile, whatever size it names itself.
+pub(super) fn open_tile(pass: &RenderPassDescriptor, sample: u64, memory: u32, rest: &[u8], count: u32) -> Open {
+    let textures = pass.color_attachments.iter().filter_map(|a| a.texture.as_ref());
+    let formats: Vec<_> = textures.map(|t| t.descriptor().pixel_format).collect();
+    let samples = pass.samples();
+    let [size, driver] = open_sizes(&formats, samples, sample, memory);
     let seen = || tile_seen(rest, count, (size[0], size[1]));
     let needed = match samples {
         1 => size == [16, 16] && seen() == Some((16, 16)),
         _ => seen().is_some(),
     };
-    Open { size, samples, needed }
+    let memory = if samples == 1 { TILE_BUFFER as u32 } else { memory };
+    Open { size, driver, samples, memory, needed }
+}
+
+/// Whether the pass of `body` (C_RENDER_PASS or C_RENDER_PASS_TILE) comes from a libsimshim that is probably older than this
+/// mtlvk: its commands go by the size of its tiles, it has several samples a pixel, and it does not name the size, as
+/// simshim_tile.m does (`cb_render_encoder`), unless its hook could not be installed (`xt_install_tile_size`). `open_sizes`
+/// works out what such a client answered from the colours alone. An older one also went by an imageblockSampleLength larger
+/// than those, for which it may have answered a smaller tile.
+pub(super) fn older_client(body: &[u8], open: &Open) -> bool {
+    let named = body.get(PASS_BASE..PASS_BASE + 8).is_some_and(|width| width != [0; 8]);
+    open.samples > 1 && open.needed && !named
 }
 
 /// The tile size a render pass's commands go by (`rest` and `count` as `pass_block`): the one its first
@@ -214,9 +242,12 @@ pub(super) fn pass_requirements(body: &[u8], native: bool, colors: u32, block: u
         (32, 16) if several => [32, 16],
         _ => return refused("explicit tile layout not imported"),
     };
-    // The colours alone refuse nothing: the driver lays them out in tiles of its own, also where the smallest holds less.
-    if held * u64::from(size[0] * size[1] * open.samples) > TILE_BUFFER && !(several && size == [16, 16]) {
-        return refused("more than the 32 KB a tile holds");
+    // The colours alone refuse nothing: the driver lays them out in tiles of its own, also where the smallest holds less. With
+    // several samples it reserves nothing beside them, and only a size that no encoder answers is held to what a tile of it
+    // holds: the app named that one.
+    let own = several && [[16, 16], open.size, open.driver].contains(&size);
+    if held * u64::from(size[0] * size[1] * open.samples) > u64::from(open.memory) && !own {
+        return refused(&format!("more than the {} KB a tile holds", open.memory >> 10));
     }
     // Metal takes threadgroupMemoryLength in steps of 16 bytes.
     if !native || memory > TILE_BUFFER || memory % 16 != 0 {
@@ -473,7 +504,7 @@ mod tests {
     fn explicit_pass_preserves_all_four_properties_and_refuses_unsupported_layouts() {
         let tile = |v: [u64; 4]| [vec![0; 832], v.iter().flat_map(|v| v.to_le_bytes()).collect()].concat();
         let pass = |side, block, threadgroup| Ok(TilePass { size: [side; 2], block, threadgroup });
-        let large = Open { size: [32, 32], samples: 1, needed: false };
+        let large = Open { size: [32, 32], driver: [32, 32], samples: 1, memory: 32768, needed: false };
         let of = |v, colors, block| pass_requirements(&tile(v), true, colors, block, &large);
         let body = tile([16, 16, 8, 4096]);
         let message = pass_requirements(&body, false, 4, 4, &large).unwrap_err();
@@ -482,7 +513,7 @@ mod tests {
         assert!(pass_requirements(&body[..863], true, 4, 4, &large).unwrap_err().contains("size"));
         assert!(pass_requirements(&[&body[..], &[0]].concat(), true, 4, 4, &large).unwrap_err().contains("size"));
         // A pass whose tile dispatches need the smaller tile gets it where it names no size, and only there.
-        let open = Open { size: [16, 16], samples: 1, needed: true };
+        let open = Open { size: [16, 16], driver: [16, 16], samples: 1, memory: 32768, needed: true };
         let small = |v| pass_requirements(&tile(v), true, 48, 0, &open);
         assert_eq!(small([0, 0, 4, 0]), pass(16, 0, 0));
         assert_eq!(small([0, 0, 0, 4096]), pass(16, 0, 4096));
@@ -523,28 +554,67 @@ mod tests {
         }
     }
 
-    /// Several samples a pixel: the size its encoder answered, or one of three that the app names and 32 KB hold.
+    /// Several samples a pixel: the size its encoder answered, or one of three that the app names and the tile memory holds.
     #[test]
     fn a_multisampled_pass_has_tiles_that_need_not_be_square() {
-        let of = |v: [u64; 4], samples, size, colors, block| {
+        let within = |v: [u64; 4], samples, [size, driver]: [[u32; 2]; 2], colors, block, memory| {
             let body = [vec![0; PASS_BASE], v.iter().flat_map(|v| v.to_le_bytes()).collect()].concat();
-            pass_requirements(&body, true, colors, block, &Open { size, samples, needed: true }).map(|t| (t.size, t.threadgroup))
+            pass_requirements(&body, true, colors, block, &Open { size, driver, samples, memory, needed: true }).map(|t| (t.size, t.threadgroup))
         };
+        let of = |v, samples, size, colors, block| within(v, samples, [size; 2], colors, block, 32 << 10);
         for (v, samples, size, colors, want) in [
             ([0, 0, 0, 4096], 4, [32, 16], 4, ([32, 16], 4096)), ([0, 0, 8, 0], 2, [32, 32], 8, ([32, 32], 0)),
             ([0, 0, 64, 0], 8, [16, 16], 4, ([16, 16], 0)), ([16, 16, 0, 1024], 4, [32, 16], 24, ([16, 16], 1024)),
             ([32, 16, 0, 0], 2, [32, 32], 32, ([32, 16], 0)), ([32, 32, 0, 0], 4, [32, 16], 4, ([32, 32], 0)),
             // more colours than a tile of the named size holds, as with one sample a pixel
             ([32, 32, 0, 0], 4, [32, 16], 16, ([32, 32], 0)), ([32, 16, 0, 0], 4, [16, 16], 20, ([32, 16], 0)),
+            // a length to reserve that the driver's own tile does not hold: it keeps the colours alone
+            ([0, 0, 40, 0], 4, [32, 16], 4, ([32, 16], 0)), ([0, 0, 24, 512], 2, [32, 32], 4, ([32, 32], 512)),
+            // also where the client names that tile, as its encoder answered it
+            ([32, 16, 40, 0], 4, [32, 16], 4, ([32, 16], 0)), ([32, 32, 24, 512], 2, [32, 32], 4, ([32, 32], 512)),
         ] {
             assert_eq!(of(v, samples, size, colors, 0), Ok(want), "{v:?} {samples}");
         }
         for (v, samples, colors, block, why) in [
-            ([32, 32, 16, 0], 4, 4, 0, "more than the 32 KB a tile holds"), ([32, 16, 20, 0], 4, 4, 0, "more than the 32 KB a tile holds"),
+            ([32, 32, 16, 0], 4, 4, 0, "more than the 32 KB a tile holds"), ([32, 32, 12, 0], 4, 4, 0, "more than the 32 KB a tile holds"),
             ([16, 32, 0, 0], 4, 4, 0, "explicit tile layout not imported"), ([8, 8, 0, 0], 2, 4, 0, "explicit tile layout not imported"),
             ([0, 0, 0, 1024], 2, 4, 4, "an explicit imageblock with several samples a pixel"),
         ] {
             assert!(of(v, samples, [32, 16], colors, block).unwrap_err().ends_with(why), "{v:?} {samples}");
+        }
+        let small = [[32, 16]; 2];
+        assert_eq!(within([32, 32, 24, 0], 2, small, 24, 0, 48 << 10), Ok(([32, 32], 0)));
+        assert!(within([32, 32, 25, 0], 2, small, 24, 0, 48 << 10).unwrap_err().ends_with("more than the 48 KB a tile holds"));
+        assert_eq!(within([32, 32, 25, 0], 2, small, 24, 0, 64 << 10), Ok(([32, 32], 0)));
+        // Either answer is a tile that reserves the colours alone: the driver's, and the one of a client that counted on 32 KB.
+        let both = [[32, 16], [32, 32]];
+        assert_eq!(within([32, 32, 40, 0], 2, both, 24, 0, 48 << 10), Ok(([32, 32], 0)));
+        assert_eq!(within([32, 16, 64, 0], 2, both, 24, 0, 48 << 10), Ok(([32, 16], 0)));
+        // A pass that names no size has the second one's, whatever the driver has.
+        assert_eq!(within([0, 0, 0, 1024], 2, both, 24, 0, 48 << 10), Ok(([32, 16], 1024)));
+    }
+
+    /// Three RGBA16Float colours with two samples: an older client told the app 32x16, where the driver has 32x32.
+    #[test]
+    fn a_pass_that_names_no_tile_counts_on_32_kilobytes() {
+        let three = [PixelFormat::RGBA16Float; 3];
+        for (memory, driver) in [(32, [32, 16]), (48, [32, 32]), (64, [32, 32])] {
+            assert_eq!(open_sizes(&three, 2, 0, memory << 10), [[32, 16], driver], "{memory} KB");
+        }
+        assert_eq!(open_sizes(&three, 1, 40, 64 << 10), [[16, 16]; 2]);
+    }
+
+    #[test]
+    fn a_multisampled_pass_that_uses_its_tiles_and_names_none_is_an_older_clients() {
+        let open = |samples, needed| Open { size: [32, 16], driver: [32, 16], samples, memory: 32768, needed };
+        let tile = |v: [u64; 4]| [vec![0; PASS_BASE], v.iter().flat_map(|v| v.to_le_bytes()).collect()].concat();
+        for (body, samples, needed, older) in [
+            (vec![0; PASS_BASE], 4, true, true), (tile([0, 0, 64, 0]), 4, true, true), (tile([0, 0, 0, 4096]), 2, true, true),
+            (tile([32, 16, 64, 0]), 4, true, false), (tile([16, 16, 0, 0]), 8, true, false),
+            // nothing sees the tiles, or they do not depend on what the client knows
+            (vec![0; PASS_BASE], 4, false, false), (tile([0, 0, 64, 0]), 1, true, false),
+        ] {
+            assert_eq!(older_client(&body, &open(samples, needed)), older, "{samples} {needed} {:?}", &body[PASS_BASE..]);
         }
     }
 
@@ -559,18 +629,19 @@ mod tests {
                     assert_eq!(tile_bytes(format(f)).to_string(), bytes, "{line}");
                     formats += 1;
                 }
-                ["pass", colors, samples, sample, "0x0", size] => {
+                ["pass", colors, samples, memory, sample, "0x0", size] => {
                     let colors: Vec<_> = colors.split(',').filter(|&f| f != "-").map(format).collect();
-                    let [w, h] = tile_size(&colors, samples.parse().unwrap(), sample.parse().unwrap());
+                    let memory = memory.parse::<u32>().unwrap() << 10;
+                    let [w, h] = tile_size(&colors, samples.parse().unwrap(), sample.parse().unwrap(), memory);
                     assert_eq!(format!("{w}x{h}"), size, "{line}");
                     passes += 1;
                 }
                 // A size the descriptor names: libsimshim's alone.
-                ["pass", _, _, _, _, _] => {}
+                ["pass", _, _, _, _, _, _] => {}
                 _ => assert!(line.starts_with('#'), "{line}"),
             }
         }
-        assert!(formats > 40 && passes > 15);
+        assert!(formats > 40 && passes > 40);
     }
 
     #[test]

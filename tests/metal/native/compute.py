@@ -164,7 +164,10 @@ LITERAL_ADDRESS = 9
 MAX_LITERAL_BYTES = 1024
 METADATA_FIELDS = frozenset({0, 1, 2, 3, 4, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 26, 27, 28, 29,
                              30, 31, 32, 33, 37, 38, 41, 42})
-LINKER_FIELDS = frozenset({2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 18, 23, 29, 30, 31, 38,
+# Field 1 numbers the programs one process of the compiler has made, from 0, which a FlatBuffer omits (measured: a script
+# with three kernels gives 2, 1, 0; a kernel's intersection functions follow it, intersection.numbered; a render
+# pipeline's stages count too). In a fork of a parked tool a kernel has 1: the tool made one before it parked (oncc.py).
+LINKER_FIELDS = frozenset({1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 18, 23, 29, 30, 31, 38,
                            39, 40, 43, 44})
 # The matrix unit (16x16x16 products; only the AGX3C targets have it: Apple's compiler emits none
 # for the others). Measured on compiled kernels with a known number of products and inputs

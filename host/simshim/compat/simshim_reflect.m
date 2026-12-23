@@ -12,8 +12,13 @@
 // - -[MTLLibrary reflectionForFunctionWithName:] (iOS 26), which this runtime's library class does not have: an app
 //   that called it died on an unrecognized selector. Metal's own reader of the reflection a library file holds for each
 //   function makes the object. nil, as documented, for a name the library does not have and for a library built
-//   without reflection (a deployment target before iOS 16).
-// The last two only in a user-installed app (simshim_userapp.h): Apple's client processes keep the runtime's classes.
+//   without reflection (a deployment target before iOS 16);
+// - the alignment of a buffer in the constant address space. Metal's readers give the shader's or the device's smallest
+//   offset alignment, whichever is larger. The simulator's device says 256, as a Mac with an Intel GPU does, where an
+//   Apple GPU has 4 (Metal feature set tables): an app that lays out its buffers by the reflection got other sizes than on
+//   an iPhone. metal2vulkan takes a buffer at every multiple of its argument's own alignment (docs/API.md there), so the
+//   device says 4. Nothing else in Metal's framework asks for it.
+// The last three only in a user-installed app (simshim_userapp.h): Apple's client processes keep the runtime's classes.
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include <mach-o/dyld.h>
@@ -136,8 +141,14 @@ static id lib_reflection(id self, SEL _cmd, NSString* name)
 	return [r autorelease];
 }
 
+static NSUInteger dev_constant_alignment(id self, SEL _cmd)
+{
+	(void)self, (void)_cmd;
+	return 4;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
-// Setup: once Metal's library class and MTLSimDriver's pipeline states are there
+// Setup: once Metal's library class and MTLSimDriver's device and pipeline states are there
 
 static void rf_added(const struct mach_header* mh, intptr_t slide)
 {
@@ -145,8 +156,8 @@ static void rf_added(const struct mach_header* mh, intptr_t slide)
 	(void)mh, (void)slide;
 	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
 	Class rps = objc_getClass("MTLSimRenderPipelineState"), cps = objc_getClass("MTLSimComputePipelineState"),
-	      lib = objc_getClass("_MTLLibrary");
-	if (!rps || !cps || !lib) return;
+	      lib = objc_getClass("_MTLLibrary"), dev = objc_getClass("MTLSimDevice");
+	if (!rps || !cps || !lib || !dev) return;
 	if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
 	SEL s = sel_registerName("reflection");
 	Method r = class_getInstanceMethod(rps, s), q = class_getInstanceMethod(cps, s);
@@ -156,6 +167,11 @@ static void rf_added(const struct mach_header* mh, intptr_t slide)
 	class_addMethod(objc_getClass("MTLSimRenderPipelineState"), sel_registerName("reflection"), (IMP)rps_reflection, "@16@0:8");
 	class_addMethod(objc_getClass("MTLSimComputePipelineState"), sel_registerName("reflection"), (IMP)cps_reflection, "@16@0:8");
 	class_addMethod(objc_getClass("_MTLLibrary"), sel_registerName("reflectionForFunctionWithName:"), (IMP)lib_reflection, "@24@0:8@16");
+	// the driver's device inherits it in this runtime; one of its own would be replaced
+	if (class_getInstanceMethod(dev, sel_registerName("minConstantBufferAlignmentBytes")))
+		class_replaceMethod(objc_getClass("MTLSimDevice"), sel_registerName("minConstantBufferAlignmentBytes"), (IMP)dev_constant_alignment, "Q16@0:8");
+	else
+		rf_say("no -[MTLSimDevice minConstantBufferAlignmentBytes]: a constant buffer's alignment may be 256, not an iPhone's");
 }
 
 // whether this process installs them (simshim.c shim_hooks_report)

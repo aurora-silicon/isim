@@ -463,6 +463,12 @@ def tile_samples(chip, accept):
     return tile_plain(chip, accept) and "TMS" in accept[0]
 
 
+def tile_samples_once(chip, accept):
+    """Whether that draw runs the function once for each pixel: form TM1. With an older driver the hardware cuts the
+    triangle inside the pass, and the function runs twice in some pixels (tile.md, "Several samples a pixel")."""
+    return tile_samples(chip, accept) and "TM1" in accept[0]
+
+
 def tile_layers(chip, accept):
     """Whether a driver draws a tile function in every layer of a layered pass: form TLA, DISPATCH flag 4. Such a driver
     has tile_plain() too, so tile_air.py has seen every function that needs its threads together."""

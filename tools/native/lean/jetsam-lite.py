@@ -12,20 +12,16 @@ to those marks and reclaims with SIGKILL, as a device's jetsam does. launchd sta
   - apps suspended in the background: reclaimed after APP s (30). The most recent one waits LAST s (90). SpringBoard
     and the other UI shells are never reclaimed.
   - Spotlight / DockFolderViewService while suspended: reclaimed after UISVC s (60), unless ISIM_PARK parks them.
-  - a memory warning (a touch of <dev>/data/var/run/memory_warning_simulation) when an app goes to the background, at
-    most every WARN_EVERY s (10). libdispatch's SIMULATOR_MEMORY_WARNINGS source turns this into
-    UIApplicationDidReceiveMemoryWarning and purges caches (CA, image, URL, malloc zone pressure relief).
 Each relaunch within 60 s of a kill doubles that executable's grace (up to MAX s, 1800).
 
 usage: jetsam-lite.py <devdir> [--prefix $DPREFIX (default $ISIM_WORK/dprefix)] [--status] [--once] [-v]
-knobs: ISIM_JETSAM_<IDLE|IDLE_HOT|APP|LAST|UISVC|WARN_EVERY|MAX|INPUT>=seconds; ISIM_JETSAM_APPS=0 leaves apps alone;
-       ISIM_JETSAM_WARN=0 sends no memory warnings.
+knobs: ISIM_JETSAM_<IDLE|IDLE_HOT|APP|LAST|UISVC|MAX|INPUT>=seconds; ISIM_JETSAM_APPS=0 leaves apps alone.
 Only processes in the container's pid namespace are considered, so other containers' processes are never touched.
 """
 import argparse, os, signal, sys, time
 
 POLL, CPU_WIN, CPU_IDLE, RELAUNCH = 2.0, 10.0, 0.2, 60.0
-KNOBS = dict(IDLE=30.0, IDLE_HOT=600.0, APP=30.0, LAST=90.0, UISVC=60.0, WARN_EVERY=10.0, MAX=1800.0, INPUT=60.0)
+KNOBS = dict(IDLE=30.0, IDLE_HOT=600.0, APP=30.0, LAST=90.0, UISVC=60.0, MAX=1800.0, INPUT=60.0)
 HOT = set("containermanagerd containermanagerd_system trustd securityd iconservicesagent fontservicesd pkd appprotectiond "
           "tccd systemstatusd usernotificationsd sleepd diagnosticd mobilegestalt UserEventAgent nsurlsessiond cloudd".split())
 DEMAND = set("passd financed locationd geod accountsd healthd healthappd calaccessd contactsd assetsd "
@@ -122,14 +118,11 @@ def procs(ns):
 class Jetsam:
     def __init__(self, dev, prefix, k):
         self.k = k
-        self.warnf = os.path.join(dev, "data/var/run/memory_warning_simulation")
         self.jdir = os.path.join(prefix, "private/var/run/x86sim-jetsam")
         self.sdir = os.path.join(prefix, "private/var/run/x86sim-suspended")
         self.input = os.path.join(dev, "data/simhid.sock")    # its atime moves with input (best effort)
         self.cpu, self.clean, self.bg, self.kills, self.killed_at = {}, {}, {}, {}, {}
-        self.warned = 0.0
         self.apps = os.environ.get("ISIM_JETSAM_APPS", "1") != "0"
-        self.warn = os.environ.get("ISIM_JETSAM_WARN", "1") != "0"
         self.start = time.time()
 
     def grace(self, exe, base):
@@ -146,15 +139,6 @@ class Jetsam:
         now = time.time()
         for dpid, (lpid, exe, start, cpu) in ps.items():
             self.idle((dpid, start), now, cpu)
-
-    def memory_warning(self, now):
-        if self.warn and now - self.warned >= self.k["WARN_EVERY"]:
-            self.warned = now
-            try:
-                os.utime(self.warnf, None)
-                log("memory warning")
-            except OSError:
-                pass
 
     def sweep(self, ps, status=False):
         now = time.time()
@@ -189,8 +173,6 @@ class Jetsam:
                     continue
                 if key not in self.bg:
                     self.bg[key] = sm[0]
-                    if not any(u in exe for u in UISVC) and not status:
-                        self.memory_warning(now)
                 apps_bg.append((self.bg[key], dpid, lpid, exe))
                 continue
             if ".appex/" in exe:

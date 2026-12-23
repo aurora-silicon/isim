@@ -20,6 +20,28 @@ native_env() {
 		esac
 	done < "$NATIVE_FILE"
 }
+# native_helpers: one line when the native compiler can't be as fast as this version makes it, because the two libraries
+# that `x86sim dev setup metal` builds for it are missing or another version's. An update doesn't renew them, and the
+# server works with the old ones too, so a boot and the doctor say it. The setup keeps the source of each library beside
+# it (SHIMS in metal.rs); up to v15 it kept none. Nothing is said about a toolchain that the setup didn't install: the
+# command would not change it.
+native_helpers() {
+	[ -n "${ISIM_AGX_SOCKET:-}" ] || return 0
+	local root=${N%/*/*} metal tc lib src what=
+	metal=$(realpath -e "${XDG_DATA_HOME:-$HOME/.local/share}/omarchy-apple-dev/metal" 2> /dev/null) || return 0
+	# the server names the toolchain it uses. One from v15 doesn't, nor one that isn't up; one that was killed may have
+	# left the name of a toolchain that is gone
+	tc=$(realpath -e "$ISIM_AGX_SOCKET.toolchain" 2> /dev/null) || tc=$(realpath -e "$metal/current" 2> /dev/null) || return 0
+	[ "${tc%/*}" = "$metal" ] || return 0
+	for lib in metalshim:metal-shim oncczygote:oncc-zygote; do
+		src=$root/build/${lib#*:}.c lib=$tc/lib${lib%:*}.dylib
+		[ -r "$src" ] || return 0
+		if [ ! -f "$lib" ]; then what=missing; break; fi
+		{ [ "$(< "$src")" = "$(< "$lib.source")" ]; } 2> /dev/null || what="from another isim version"
+	done
+	# the launcher first: it has the libraries' source in it, and an update of the checkout doesn't build it
+	[ -z "$what" ] || printf '%s\n' "the native compiler is slower than it could be: its helper libraries are $what. To renew them: (cd $(printf %q "$root") && tools/native/build.sh launcher && cli/x86sim dev setup metal --native), then restart the compiler server"
+}
 # native_settings: the settings in effect, one KEY=VALUE a line, sorted
 native_settings() {
 	local k
