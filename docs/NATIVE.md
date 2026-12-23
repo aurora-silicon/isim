@@ -15,6 +15,20 @@ with translation disabled. Unsupported pipelines still fail.
 it refuses every shader for now. Use the default build there: it has no such list of chips, but v13's has only been started
 on M3 Pro and M5 Pro so far. M4 Pro and M4 Max are untested.
 
+**On an M3 Pro, the native build needs the GPU firmware of macOS 27.2 or newer.** It comes with the small macOS that the
+Aurora installer puts next to Linux, not with your own macOS, and an installation from before 16 December 2026 can have an
+older one. This shows the version:
+
+```sh
+cat /proc/device-tree/chosen/*,os-fw-version | tr '\0' '\n'
+```
+
+If it is below 27.2, use the default build or upgrade. To upgrade, first update your own macOS to 27.2 if the Mac's system
+firmware is older (the same command with `system-fw-version`), then run `sudo aurora-stub upgrade-stub --version beta` in
+Linux. With `--dry-run` added, it only shows what it would do. The upgrade takes at least one visit to Recovery; read
+[its guide](https://github.com/aurora-silicon/apfs/blob/main/docs/upgrade-stub.md) before. With older firmware the driver
+refuses compute shaders, and drawing is untested.
+
 ## Quick start
 
 After a build (see "Building and running"), on the aarch64 Mac. Before the first `isim view`, run `tools/native/build.sh viewer`.
@@ -212,6 +226,8 @@ was built on that Mac. No other Mac has been through these steps yet, and this w
 With six fast cores at low priority, the commands took about 45 minutes added up: 9 for isim's sources, 21 for Darling, 7 for
 the rest of isim, 6 for Mesa and 1 for Apple's compiler. The first native boot, with nothing compiled yet, reached Home after
 33 seconds.
+
+**On an M3 Pro, check the GPU firmware before you start:** it has to be 27.2 or newer ("Which Macs" at the top says how).
 
 1. **Build isim** with `tools/native/build.sh` and boot it once ("Building and running").
 2. **Borealis with the native import.** It is a tag of its own in aurora-silicon/mesa, for this version of isim: the branch
